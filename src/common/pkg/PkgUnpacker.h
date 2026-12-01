@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -51,6 +52,15 @@ struct PkgInfo {
 	std::vector<std::string>     pfs_files;
 	std::vector<PfsFileSummary>  pfs_file_entries;
 };
+
+// Read-only PS5 archive. Callers serialize reads because the decoder caches a block.
+class FihReader {
+public:
+	virtual ~FihReader() = default;
+	virtual const std::vector<PfsFileSummary>& Files() const = 0;
+	virtual bool Read(size_t id, uint64_t offset, void* data, size_t size) = 0;
+};
+std::unique_ptr<FihReader> OpenFihReader(const std::filesystem::path& path, std::string& error);
 
 struct PkgUnpackOptions {
 	std::string              passcode         = std::string(kDefaultFpkgPasscode);

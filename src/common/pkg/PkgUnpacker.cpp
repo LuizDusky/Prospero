@@ -2504,6 +2504,41 @@ bool PeekPkgMagic(const std::filesystem::path& pkg_path, uint32_t& out_magic, st
 
 } // namespace
 
+namespace {
+class NativeFihReader final : public FihReader {
+public:
+	bool Open(const std::filesystem::path& path, std::string& error) {
+		if (!ParsePs5FihPkg(path, parsed, error)) return false;
+		image = OpenPs5InnerImage(parsed, error);
+		if (!image || !image->CollectFiles(members, error)) return false;
+		for (const auto& f : members) index.push_back({f.rel_path.generic_string(), f.size});
+		for (const auto& f : parsed.cnt_files) index.push_back({"sce_sys/" + f.rel_path.generic_string(), f.size});
+		return true;
+	}
+	const std::vector<PfsFileSummary>& Files() const override { return index; }
+	bool Read(size_t id, uint64_t offset, void* data, size_t size) override {
+		if (id >= index.size() || offset > index[id].size || size > index[id].size - offset) return false;
+		if (id < members.size()) {
+			std::string error;
+			return image->ReadAt(members[id].logical + offset, data, size, error);
+		}
+		FileSliceSource source(parsed.file, 0, parsed.file_size);
+		return source.ReadAt(parsed.cnt_files[id - members.size()].file_offset + offset, data, size);
+	}
+private:
+	ParsedPs5Fih parsed;
+	std::unique_ptr<Ps5NapsImage> image;
+	std::vector<Ps5InnerFile> members;
+	std::vector<PfsFileSummary> index;
+};
+} // namespace
+
+std::unique_ptr<FihReader> OpenFihReader(const std::filesystem::path& path, std::string& error) {
+	auto reader = std::make_unique<NativeFihReader>();
+	if (!reader->Open(path, error)) return {};
+	return reader;
+}
+
 PkgUnpackResult InspectPkg(const std::filesystem::path& pkg_path, std::string_view passcode) {
 	PkgUnpackResult res {};
 	uint32_t        magic = 0;

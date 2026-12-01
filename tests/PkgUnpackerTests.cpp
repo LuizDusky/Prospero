@@ -675,6 +675,20 @@ void TestSyntheticPs5FihUnpack() {
 		std::fclose(f);
 	}
 
+	std::string open_error;
+	auto reader = Common::Pkg::OpenFihReader(pkg_path, open_error);
+	Check(reader != nullptr, open_error.c_str());
+	for (size_t id = 0; id < reader->Files().size(); ++id) {
+		const auto& member = reader->Files()[id];
+		const auto& expected = member.path == "sce_sys/param.json" ? param :
+		                       member.path == "eboot.bin" ? eboot : test_data;
+		if (member.path != "sce_sys/param.json" && member.path != "eboot.bin" && member.path != "Data/test.bin") continue;
+		std::array<uint8_t, 4> tail {};
+		Check(reader->Read(id, expected.size() - tail.size(), tail.data(), tail.size()) &&
+		      std::equal(tail.begin(), tail.end(), expected.end() - tail.size()), "FIH range read mismatch");
+		Check(!reader->Read(id, member.size, tail.data(), 1), "FIH read past EOF");
+	}
+
 	// 1. Inspect succeeds and reports FIH v3 + both files + block stats
 	const auto inspected = Common::Pkg::InspectPkg(pkg_path);
 	Check(inspected.success, inspected.error.c_str());
