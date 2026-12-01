@@ -342,6 +342,7 @@ list(REMOVE_DUPLICATES kyty_emulator_src)
 # arm64 macOS: guest x86-64 code runs under FEXCore (FEX-darwin, MIT), embedded in-process.
 # See src/loader/guest_cpu/guest_cpu.h. x86-64 builds call guest code directly and skip this.
 if(APPLE AND CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
+	option(KYTY_FEX_ALAMSHAFIL_API "Use the alamshafil/fexcore-darwin guest CPU API" OFF)
 	set(KYTY_FEX_DIR "$ENV{HOME}/Developer/fex-darwin" CACHE PATH "FEX-darwin source tree")
 	set(KYTY_FEX_BUILD_DIR "${KYTY_FEX_DIR}/build-arm64" CACHE PATH "FEX-darwin arm64 build tree")
 	set(KYTY_FEX_SHIMS_DIR "$ENV{HOME}/Developer/fex-spike/shims" CACHE PATH "Linux header shims used to build FEX-darwin")
@@ -353,6 +354,8 @@ if(APPLE AND CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
 		"${KYTY_SOURCE_DIR}/loader/guest_cpu/fex_guest_cpu.cpp"
 		"${KYTY_FEX_DIR}/FEXCore/Source/Utils/AllocatorHooks.cpp"
 	)
+	set_property(SOURCE "${KYTY_SOURCE_DIR}/loader/guest_cpu/fex_guest_cpu.cpp" APPEND PROPERTY
+		COMPILE_DEFINITIONS KYTY_FEX_ALAMSHAFIL_API=$<BOOL:${KYTY_FEX_ALAMSHAFIL_API}>)
 	set_source_files_properties(${kyty_fex_sources} PROPERTIES
 		COMPILE_OPTIONS "${kyty_fex_flags};-I${KYTY_FEX_SHIMS_DIR};-I${KYTY_SOURCE_DIR};-fno-strict-aliasing;-Wno-everything")
 	list(APPEND kyty_emulator_src ${kyty_fex_sources} "${KYTY_SOURCE_DIR}/loader/guest_cpu/guest_cpu.h")
@@ -666,6 +669,7 @@ if(BUILD_TESTING)
 	set_tests_properties(emulator_present_mode_invalid PROPERTIES WILL_FAIL TRUE)
 	add_test(NAME ime_dialog COMMAND $<TARGET_FILE:ime_dialog_tests>)
 	add_test(NAME shader_cfg COMMAND $<TARGET_FILE:shader_cfg_tests>)
+	add_test(NAME shader_embedded_vertex_fetch COMMAND $<TARGET_FILE:shader_cfg_tests> --embedded-vertex-fetch)
 	add_test(NAME shader_optimizer COMMAND $<TARGET_FILE:shader_optimizer_tests>)
 	add_test(NAME scalar_provenance COMMAND $<TARGET_FILE:scalar_provenance_tests>)
 	add_test(NAME image_page_table COMMAND $<TARGET_FILE:image_page_table_tests>)

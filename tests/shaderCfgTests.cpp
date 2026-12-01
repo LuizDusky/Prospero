@@ -14448,10 +14448,18 @@ static bool DumpComputeIrFromEnv() {
   return true;
 }
 
-int main() {
+int main(int argc, char **argv) {
   using namespace Libs::Graphics;
 
   EnsureConfigInitialized();
+  if (argc > 1) {
+    if (argc == 2 && std::strcmp(argv[1], "--embedded-vertex-fetch") == 0) {
+      TestEmbeddedFetchPreservesSharedScalarLoad();
+      return 0;
+    }
+    std::fprintf(stderr, "Usage: %s [--embedded-vertex-fetch]\n", argv[0]);
+    return 2;
+  }
   if (DumpComputeIrFromEnv()) {
     return 0;
   }

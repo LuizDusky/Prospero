@@ -13,7 +13,9 @@
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/ArchHelpers/Arm64.h>
+#if KYTY_FEX_ALAMSHAFIL_API
 #include <FEXCore/Utils/AllocatorHooks.h>
+#endif
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/LongJump.h>
 
@@ -225,6 +227,16 @@ bool SysctlFlag(const char* name) {
 	return sysctlbyname(name, &v, &s, nullptr, 0) == 0 && v != 0;
 }
 
+// FEX-2611 moved the per-process code generation flags into ProcessFeatures.
+template <typename Features>
+auto& GetProcessFeatures(Features& features) {
+	if constexpr (requires { features.ProcessFeatures.HostType; }) {
+		return features.ProcessFeatures;
+	} else {
+		return features;
+	}
+}
+
 // FEX::FetchHostFeatures reads ID registers / sysfs (Linux only); derive the bits from sysctl.
 FEXCore::HostFeatures MakeHostFeatures() {
 	FEXCore::HostFeatures f {};
@@ -233,8 +245,12 @@ FEXCore::HostFeatures MakeHostFeatures() {
 	if (sysctlbyname("hw.cachelinesize", &line, &size, nullptr, 0) != 0 || line == 0) {
 		line = 64;
 	}
-	f.DCacheLineSize               = static_cast<uint32_t>(line);
-	f.ICacheLineSize               = static_cast<uint32_t>(line);
+#if KYTY_FEX_ALAMSHAFIL_API
+	f.DCacheLineSize = static_cast<uint32_t>(line);
+	f.ICacheLineSize = static_cast<uint32_t>(line);
+#else
+	f.DCacheLineLog2 = static_cast<uint32_t>(std::log2(static_cast<double>(line) / 4.0));
+#endif
 	f.SupportsCacheMaintenanceOps  = 0;
 	f.SupportsAES                  = SysctlFlag("hw.optional.arm.FEAT_AES");
 	f.SupportsCRC                  = SysctlFlag("hw.optional.arm.FEAT_CRC32");
@@ -247,11 +263,12 @@ FEXCore::HostFeatures MakeHostFeatures() {
 	f.SupportsFlagM2               = SysctlFlag("hw.optional.arm.FEAT_FlagM2");
 	f.SupportsFRINTTS              = SysctlFlag("hw.optional.arm.FEAT_FRINTTS");
 	f.SupportsRAND                 = false;
-	f.SupportsSVE128               = false;
-	f.SupportsSVE256               = false;
-	f.SupportsAVX                  = true; // NEON host: AVX emulated as two 128-bit halves
 	f.SupportsCPUIndexInTPIDRRO    = false;
-	f.HostType                     = FEXCore::HostFeatures::HostTypeEnum::Linux; // no Darwin enum value
+	auto& process = GetProcessFeatures(f);
+	process.SupportsSVE128 = false;
+	process.SupportsSVE256 = false;
+	process.SupportsAVX    = true; // NEON host: AVX emulated as two 128-bit halves
+	process.HostType       = FEXCore::HostFeatures::HostTypeEnum::Linux; // no Darwin enum value
 	// CPUID leaf 1/4/0xB report one logical CPU per MIDR entry. EL0 cannot read MIDR on Darwin;
 	// use a uniform Apple-implementer value (hybrid P/E cores are hidden from the guest anyway).
 	int    ncpu     = 0;
@@ -349,7 +366,11 @@ ThreadState* GetThreadState() {
 	st.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(*cs);
 	st.mxcsr     = 0x1F80;
 
+#if KYTY_FEX_ALAMSHAFIL_API
 	ts->thread = g->ctx->CreateThread(st.rip, st.gregs[X86::REG_RSP], &st);
+#else
+	ts->thread = g->ctx->CreateThread(&st);
+#endif
 	if (ts->thread == nullptr) {
 		std::fprintf(stderr, "[fex] CreateThread failed\n");
 		std::abort();
@@ -602,32 +623,40 @@ void DispatchHle(FEXCore::Core::CpuStateFrame* frame, uint64_t index) {
 	// `syscall` set RCX/R11 to the return RIP / RFLAGS; both are caller-saved, so leave them.
 }
 
+void DispatchGuestSyscall(FEXCore::Core::CpuStateFrame* frame) {
+	auto&          st  = frame->State;
+	const uint64_t rip = st.rip;
+	if (__builtin_expect(InStubRegion(rip), 1)) {
+		const uint64_t index = (rip - reinterpret_cast<uint64_t>(g->stub_base)) / kStubSlotSize;
+		if (__builtin_expect(index < g->stub_count.load(std::memory_order_acquire), 1)) {
+			DispatchHle(frame, index);
+			return;
+		}
+	}
+	// A raw `syscall` in guest code. PS5 games reach the kernel through libkernel (HLE), so
+	// this is unexpected: report it and fail the call.
+	const auto n = g->guest_syscalls.fetch_add(1, std::memory_order_relaxed);
+	if (n < 32) {
+		std::fprintf(stderr, "[fex] guest raw syscall %llu at rip=0x%llx: returning -ENOSYS\n",
+		             static_cast<unsigned long long>(st.gregs[X86::REG_RAX]),
+		             static_cast<unsigned long long>(rip));
+	}
+	st.gregs[X86::REG_RAX] = static_cast<uint64_t>(-38);
+	st.rip                 = rip + 2;
+}
+
 class KytySyscallHandler final : public FEXCore::HLE::SyscallHandler {
 public:
+#if KYTY_FEX_ALAMSHAFIL_API
 	KytySyscallHandler() { OSABI = FEXCore::HLE::SyscallOSABI::OS_GENERIC; }
 
 	uint64_t HandleSyscall(FEXCore::Core::CpuStateFrame* frame, FEXCore::HLE::SyscallArguments*) override {
-		auto&          st  = frame->State;
-		const uint64_t rip = st.rip;
-		if (__builtin_expect(InStubRegion(rip), 1)) {
-			const uint64_t index = (rip - reinterpret_cast<uint64_t>(g->stub_base)) / kStubSlotSize;
-			if (__builtin_expect(index < g->stub_count.load(std::memory_order_acquire), 1)) {
-				DispatchHle(frame, index);
-				return st.gregs[X86::REG_RAX];
-			}
-		}
-		// A raw `syscall` in guest code. PS5 games reach the kernel through libkernel (HLE), so
-		// this is unexpected: report it and fail the call.
-		const auto n = g->guest_syscalls.fetch_add(1, std::memory_order_relaxed);
-		if (n < 32) {
-			std::fprintf(stderr, "[fex] guest raw syscall %llu at rip=0x%llx: returning -ENOSYS\n",
-			             static_cast<unsigned long long>(st.gregs[X86::REG_RAX]),
-			             static_cast<unsigned long long>(rip));
-		}
-		st.gregs[X86::REG_RAX] = static_cast<uint64_t>(-38);
-		st.rip                 = rip + 2;
-		return st.gregs[X86::REG_RAX];
+		DispatchGuestSyscall(frame);
+		return frame->State.gregs[X86::REG_RAX];
 	}
+#else
+	void HandleSyscall(FEXCore::Core::CpuStateFrame* frame) override { DispatchGuestSyscall(frame); }
+#endif
 
 	FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* /*thread*/,
 	                                                            uint64_t address) override {
@@ -896,7 +925,9 @@ bool HandleHostFault(int /*sig*/, void* siginfo, void* ucontext) {
 		const uint64_t pc_now = mc->__ss.__pc;
 		if (align && ts != nullptr && ts->thread != nullptr && g->ctx->IsAddressInCodeBuffer(ts->thread, pc_now)) {
 			// __x[0..28], __fp, __lr are contiguous: the 31-entry GPR array FEX expects.
+#if KYTY_FEX_ALAMSHAFIL_API
 			const FEXCore::Allocator::ScopedJITWriteProtect allow_backpatch;
+#endif
 			const auto result = FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(
 			    ts->thread, FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::HalfBarrier, pc_now, &mc->__ss.__x[0]);
 			if (result.has_value()) {
