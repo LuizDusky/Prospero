@@ -104,6 +104,22 @@ static id<MTLSamplerState> StageSampler(const ShaderStageRuntime& stage, uint32_
 	if (info.force_point_filtering) sampler.SetPointFiltering();
 	return GetSampler(MetalContext::Instance().GetDevice(), sampler);
 }
+static void FillSamplerComparisons(const ShaderStageRuntime& stage, uint32_t* functions) {
+	using namespace ShaderRecompiler::Msl;
+	std::fill_n(functions, SamplerCount, static_cast<uint32_t>(MTLCompareFunctionLessEqual));
+	static const bool legacy_compare = std::getenv("KYTY_LEGACY_DEPTH_COMPARE") != nullptr;
+	if (legacy_compare || !stage.program || !stage.resources) return;
+	const auto& samplers = stage.program->info.samplers;
+	for (size_t i = 0; i < std::min<size_t>(SamplerCount, samplers.size()); ++i) {
+		const auto index = samplers[i].snapshot_index;
+		if (!samplers[i].depth_compare || index >= stage.resources->samplers.size()) continue;
+		const auto& words = stage.resources->samplers[index];
+		if (words.dword_count < 4) continue;
+		ShaderSamplerResource descriptor {};
+		std::copy_n(words.dwords.begin(), 4, descriptor.fields);
+		functions[i] = descriptor.DepthCompareFunc();
+	}
+}
 // Size in bytes the V# declares (num_records, times stride for strided buffers). RDNA returns 0 for any access
 // past it, so this - not the largest extent the shader statically uses - is the bound the shader must honour.
 template <typename Dwords>
@@ -5006,8 +5022,10 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 	// 2. Buffer 25: spvBufferSizeConstants (buffer bounds)
 	// Separate vertex and fragment stage buffer size arrays so vertex buffer extents
 	// do not truncate pixel shader uniform buffer bounds checks.
-	uint32_t vs_sizes[64];
-	uint32_t ps_sizes[64];
+	uint32_t vs_sizes[ShaderRecompiler::Msl::StageMetadataWords];
+	uint32_t ps_sizes[ShaderRecompiler::Msl::StageMetadataWords] {};
+	FillSamplerComparisons(vs_info.stage, vs_sizes + ShaderRecompiler::Msl::SamplerCompareBase);
+	if (pixel_active) FillSamplerComparisons(ps_info.stage, ps_sizes + ShaderRecompiler::Msl::SamplerCompareBase);
 	for (size_t i = 0; i < 64; ++i) {
 		vs_sizes[i] = 65536;
 		ps_sizes[i] = 65536;
@@ -6217,7 +6235,9 @@ static bool DumpRtBeforeDraw(const HW::Context& context, uint64_t ps_hash,
 	const uint64_t flip = Libs::Graphics::TraceWindow::g_flip.load();
 	const char* min_env = KYTY_ENV("KYTY_DUMP_RT_MIN_FLIP");
 	const uint64_t min_flip = min_env ? std::strtoull(min_env, nullptr, 10) : 0;
-	if (!started && (want_ps == 0 || ps_hash == want_ps) && flip >= min_flip) {
+	const auto* program = pixel_info.stage.program;
+	const uint64_t guest_hash = program ? program->guest_hash : 0;
+	if (!started && (want_ps == 0 || ps_hash == want_ps || guest_hash == want_ps) && flip >= min_flip) {
 		started = true; count = 0; flip0 = flip;
 	}
 	if (!started || flip != flip0) return false;
@@ -6239,6 +6259,7 @@ static bool DumpRtBeforeDraw(const HW::Context& context, uint64_t ps_hash,
 		             mask, context.GetShaderRegisters().m_cbShaderMask,
 		             bc.enable ? 1 : 0, (unsigned)bc.color_srcblend, (unsigned)bc.color_destblend, path);
 		if (k == 0 && pixel_info.stage.resources) {
+			std::fprintf(stderr, "[RtGuestShader] %016llx\n", static_cast<unsigned long long>(guest_hash));
 			const auto& snap = *pixel_info.stage.resources;
 			if (!snap.buffers.empty()) {
 				const auto& desc = snap.buffers.front().dwords;
@@ -7581,7 +7602,8 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 		MetalDrawExecutor::Instance().SetComputeBytes(&push_data, sizeof(push_data), 1);
 
 		// 2. Buffer 25: spvBufferSizeConstants (real sizes, so bounds checks work)
-		uint32_t sizes[64];
+		uint32_t sizes[ShaderRecompiler::Msl::StageMetadataWords];
+		FillSamplerComparisons(compute_info.stage, sizes + ShaderRecompiler::Msl::SamplerCompareBase);
 		for (size_t i = 0; i < 64; ++i) {
 			sizes[i] = 65536;
 		}
@@ -8754,6 +8776,13 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 				}
 			}
 			std::fputc('\n', stderr);
+		}
+		uint32_t functions[ShaderRecompiler::Msl::SamplerCount] {};
+		FillSamplerComparisons(compute_info.stage, functions);
+		const auto& samplers = compute_info.stage.program->info.samplers;
+		for (size_t i = 0; i < std::min<size_t>(samplers.size(), std::size(functions)); ++i) {
+			if (samplers[i].depth_compare) std::fprintf(stderr, "[DepthCompare] hash=%016llx sampler=%zu func=%u\n",
+			                                           (unsigned long long)cs_hash, i, functions[i]);
 		}
 		const auto& words = compute_info.stage.resources->flattened_srt;
 		std::fprintf(stderr, "[VolumeConstants] hash=%016llx words:", (unsigned long long)cs_hash);

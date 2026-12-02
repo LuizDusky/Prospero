@@ -11,6 +11,10 @@
 namespace Libs::Graphics::ShaderRecompiler::Msl {
 
 inline constexpr uint32_t DeviceLdsBufferIndex = 29;
+// Stage metadata at buffer 25 starts with 64 buffer lengths and draw controls.
+inline constexpr uint32_t SamplerCompareBase = 64;
+inline constexpr uint32_t SamplerCount = 32;
+inline constexpr uint32_t StageMetadataWords = SamplerCompareBase + SamplerCount;
 
 // Direct RDNA (IR) -> Metal Shading Language translation. Bypasses SPIR-V and
 // SPIRV-Cross: the IR already carries typed memory, image and export semantics.

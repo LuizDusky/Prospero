@@ -1596,9 +1596,9 @@ struct Emitter {
 					call = tex + ".sample(" + sampler + ", " + coord + array_arg + ")";
 				}
 				if (layout.dref >= 0) {
-					// Depth-compare sample: the depth is sampled as a float and compared with the reference (LESS_EQUAL,
-					// no percentage-closer filtering).
-					call = "kyty_sample_cmp(" + call + ", " + AddressF32(*address, mem, static_cast<uint32_t>(layout.dref)) + ")";
+					// Float texture views use the guest comparison function after sampling.
+					call = "kyty_depth_compare((" + call + ").xxxx, " + AddressF32(*address, mem, static_cast<uint32_t>(layout.dref)) +
+					       ", sizes[" + std::to_string(SamplerCompareBase + *sampler_slot) + "])";
 				}
 				EmitAssignment(inst, TexelBits(image, call, &mem));
 				return;
@@ -1634,8 +1634,9 @@ struct Emitter {
 				                   std::to_string(*sampler_slot) + "], " + coord + array_arg +
 				                   ", int2(0), component::" + component + ")";
 				if ((mem.image_sample_flags & Decoder::ImageSampleFlagCompare) != 0u && layout.dref >= 0) {
-					// Depth-compare gather: compare the reference with each gathered texel (LESS_EQUAL).
-					call = "kyty_gather_cmp(" + call + ", " + AddressF32(*address, mem, static_cast<uint32_t>(layout.dref)) + ")";
+					// Depth-compare gather: compare the reference with each gathered texel using the guest sampler.
+					call = "kyty_depth_compare(" + call + ", " + AddressF32(*address, mem, static_cast<uint32_t>(layout.dref)) +
+					       ", sizes[" + std::to_string(SamplerCompareBase + *sampler_slot) + "])";
 				}
 				EmitAssignment(inst, TexelBits(image, call, &mem));
 				return;
@@ -3138,10 +3139,19 @@ inline float kyty_med3f(float a, float b, float c) {
 	return (isnan(a) || isnan(b) || isnan(c)) ? minimum : median;
 }
 )";
-	out << "inline float4 kyty_sample_cmp(float4 s, float ref) {\n";
-	out << "\treturn float4(ref <= s.x ? 1.0f : 0.0f);\n}\n\n";
-	out << "inline float4 kyty_gather_cmp(float4 g, float ref) {\n";
-	out << "\treturn float4(ref <= g.x ? 1.0f : 0.0f, ref <= g.y ? 1.0f : 0.0f, ref <= g.z ? 1.0f : 0.0f, ref <= g.w ? 1.0f : 0.0f);\n}\n\n";
+	out << R"(inline float4 kyty_depth_compare(float4 samples, float ref, uint func) {
+	switch (func) {
+		case 0: return float4(0.0f);
+		case 1: return float4(ref < samples);
+		case 2: return float4(ref == samples);
+		case 3: return float4(ref <= samples);
+		case 4: return float4(ref > samples);
+		case 5: return float4(ref != samples);
+		case 6: return float4(ref >= samples);
+		default: return float4(1.0f);
+	}
+}
+)";
 	// D16 image data: two 16-bit components per dword. `mask` is the dmask (enabled texel components in order).
 	out << "inline uint4 kyty_d16_pack(uint4 t, uint mask, bool is_float) {\n";
 	out << "\tuint v[4] = {0u, 0u, 0u, 0u};\n\tuint n = 0u;\n";

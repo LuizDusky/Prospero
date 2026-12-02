@@ -159,6 +159,7 @@ static void ImageSampling() {
 		uint32_t expected_layer;
 		bool cube = false;
 		bool read_mip = false;
+		int compare = -1;
 	};
 	const Case cases[] = {
 	    {"2D explicit LOD", Dimension::Dim2D, 0, false, -1, 0},
@@ -177,6 +178,14 @@ static void ImageSampling() {
 	    {"array gather blue", Dimension::Dim2DArray, 1, false, 2, 1},
 	    {"array gather alpha", Dimension::Dim2DArray, 0.51f, false, 3, 1},
 	    {"compute cube face", Dimension::Dim2DArray, 2, false, -1, 2, true},
+	    {"depth less (equal texel)", Dimension::Dim2D, 0, false, -1, 0, false, false, 1},
+	    {"depth equal", Dimension::Dim2D, 0, false, -1, 0, false, false, 2},
+	    {"depth less equal", Dimension::Dim2D, 0, false, -1, 0, false, false, 3},
+	    {"depth not equal", Dimension::Dim2D, 0, false, -1, 0, false, false, 5},
+	    {"depth always", Dimension::Dim2D, 0, false, -1, 0, false, false, 7},
+	    {"depth greater equal", Dimension::Dim2D, 0, false, -1, 0, false, false, 6},
+	    {"depth gather greater", Dimension::Dim2D, 0, false, 0, 0, false, false, 4},
+	    {"depth gather never", Dimension::Dim2D, 0, false, 0, 0, false, false, 0},
 	};
 	unsigned failures = 0;
 	for (const auto& test: cases) {
@@ -184,6 +193,7 @@ static void ImageSampling() {
 			const bool arrayed = test.dimension == Dimension::Dim2DArray;
 			const bool volume = test.dimension == Dimension::Dim3D;
 			const bool gather = test.gather_component >= 0;
+			const bool compare = test.compare >= 0;
 			const uint32_t spatial = volume ? 3 : 2;
 			Fixture f;
 			IR::ImageResource image {};
@@ -208,6 +218,7 @@ static void ImageSampling() {
 			address.fill(Value(0u));
 			uint32_t cursor = 0;
 			const auto coordinate = [&](float value) { address[cursor++] = Value(std::bit_cast<uint32_t>(value)); };
+			if (compare) coordinate(21.0f);
 			if (test.derivative) {
 				for (uint32_t i = 0; i < spatial; ++i) coordinate(i == 0 ? 0.25f : 0.0f);
 				for (uint32_t i = 0; i < spatial; ++i) coordinate(i == 1 ? 0.25f : 0.0f);
@@ -230,6 +241,7 @@ static void ImageSampling() {
 			memory.dmask = gather ? (1u << test.gather_component) : 0xfu;
 			memory.image_sample_flags = test.derivative ? Decoder::ImageSampleFlagDerivative
 			    : gather ? 0u : Decoder::ImageSampleFlagLod;
+			if (compare) memory.image_sample_flags |= Decoder::ImageSampleFlagCompare;
 			memory.image_has_mip = test.read_mip;
 			memory.image_dimension = test.dimension;
 			memory.image_address_components = cursor;
@@ -279,7 +291,8 @@ static void ImageSampling() {
 			[arguments setBuffer:output offset:0 atIndex:0];
 			[arguments setTexture:texture atIndex:64];
 			[arguments setSamplerState:sampler atIndex:128];
-			uint32_t push[32] {}, sizes[64] {16};
+			uint32_t push[32] {}, sizes[Msl::StageMetadataWords] {16};
+			if (compare) sizes[Msl::SamplerCompareBase] = static_cast<uint32_t>(test.compare);
 			id<MTLCommandBuffer> command = [[device newCommandQueue] commandBuffer];
 			id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
 			[encoder setComputePipelineState:pipeline]; [encoder setBuffer:argbuf offset:0 atIndex:0];
@@ -290,7 +303,14 @@ static void ImageSampling() {
 			Check(command.status == MTLCommandBufferStatusCompleted, "image sampling dispatch failed");
 			const auto* actual = static_cast<const float*>(output.contents);
 			for (uint32_t i = 0; i < 4; ++i) {
-				const float expected = 1 + test.expected_layer * 100 + (gather ? test.gather_component : 20 + i);
+				float expected = 1 + test.expected_layer * 100 + (gather ? test.gather_component : 20 + i);
+				if (compare) {
+					// The sample equals the reference at mip 2. The gather reads 1 at mip 0.
+					const float depth = gather ? 1.0f : 21.0f;
+					const bool matches[] = {false, 21 < depth, 21 == depth, 21 <= depth,
+					                        21 > depth, 21 != depth, 21 >= depth, true};
+					expected = matches[test.compare] ? 1.0f : 0.0f;
+				}
 				if (actual[i] != expected) {
 					std::fprintf(stderr, "%s: component %u expected %g, got %g\n", test.name, i, expected, actual[i]);
 					throw std::runtime_error("image sampling result mismatch");

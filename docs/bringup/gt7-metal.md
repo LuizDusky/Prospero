@@ -223,3 +223,19 @@ frame shows the expected scene and menu; it was used as a visual reference.
   saw −3498, −488.25 and +254.5 down the centerline (1/8, 4/8, 7/8 of height).
   The integration shader takes the absolute value. The three magnitudes
   decrease from the horizon toward the foreground.
+
+### Guest sampler depth comparisons on Metal
+
+The native MSL backend uses the bound sampler descriptor's comparison function for
+depth samples and depth gathers on float views. Sampling compares the red channel
+and broadcasts the result. Gathering compares the four returned depths separately.
+This path compares after sampling; filtered shadow lookups still need a separate
+test for percentage-closer filtering.
+
+Run `bash tools/test_metal_msl.sh <build-directory>` on a Metal device. On the M4
+all 24 image-sampling cases passed, including all eight depth comparison functions.
+For a game comparison, set `KYTY_LEGACY_DEPTH_COMPARE=1` in the control run to
+force less-or-equal. The two instrumented GT7 runs hit the GPU watchdog before
+the map. The effect on the map's lighting remains unverified. The render-target
+dump accepts the guest pixel shader hash and reports it as `[RtGuestShader]`
+so equivalent passes can be identified across compiler changes.
