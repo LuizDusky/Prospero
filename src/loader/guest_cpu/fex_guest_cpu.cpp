@@ -137,10 +137,6 @@ constexpr uint64_t kOwnStackSize   = 0x200000; // per host thread, for top-level
 constexpr int      kMaxBridgeDepth = 64;
 constexpr uint64_t kRedZone        = 128;
 constexpr uint64_t kHostPage       = 0x4000;
-// FEX's call-ret prediction stack (x25). Allocated by the frontend, as in Linux ThreadManager.cpp.
-constexpr uint64_t kCallRetSize      = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
-constexpr uint64_t kCallRetAllocSize = kCallRetSize + 2 * kHostPage;
-constexpr uint64_t CallRetDefault(uint64_t alloc) { return alloc + kHostPage + kCallRetSize / 4; }
 
 // ---------------------------------------------------------------------------------------------
 // Configuration knobs (environment), for A/B measurements.
@@ -313,7 +309,7 @@ struct ThreadState {
 	int                                         continuation_depth = 0;
 	HostCallFrame                               bridge[kMaxBridgeDepth] {};
 	int                                         bridge_depth = 0;
-	uint64_t                                    callret_alloc = 0; // call-ret stack incl. guard pages
+	uint64_t                                    initial_callret_sp = 0;
 
 	~ThreadState() {
 		if (thread != nullptr && g != nullptr && g->ctx) {
@@ -321,9 +317,6 @@ struct ThreadState {
 		}
 		if (own_stack != nullptr) {
 			munmap(own_stack, kOwnStackSize);
-		}
-		if (callret_alloc != 0) {
-			munmap(reinterpret_cast<void*>(callret_alloc), kCallRetAllocSize);
 		}
 	}
 };
@@ -359,15 +352,12 @@ ThreadState* GetThreadState() {
 	}
 	ts->thread->CurrentFrame->Pointers.ThunkCallbackRet = reinterpret_cast<uintptr_t>(g->callback_ret);
 
-	void* callret = mmap(nullptr, kCallRetAllocSize, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-	if (callret == MAP_FAILED) {
+	// FEX owns the allocation, including guard pages, until DestroyThread.
+	ts->initial_callret_sp = ts->thread->CurrentFrame->State.callret_sp;
+	if (!ts->thread->CallRetStackBase || !ts->initial_callret_sp) {
 		std::fprintf(stderr, "[fex] call-ret stack allocation failed\n");
 		std::abort();
 	}
-	ts->callret_alloc = reinterpret_cast<uint64_t>(callret);
-	mprotect(static_cast<uint8_t*>(callret) + kHostPage, kCallRetSize, PROT_READ | PROT_WRITE);
-	ts->thread->CallRetStackBase = static_cast<uint8_t*>(callret) + kHostPage;
-	ts->thread->CurrentFrame->State.callret_sp = CallRetDefault(ts->callret_alloc);
 	t_state = ts;
 	return ts;
 }
@@ -619,7 +609,7 @@ void DispatchHle(FEXCore::Core::CpuStateFrame* frame, uint64_t index) {
 		st.mxcsr              = resume.mxcsr;
 		st.FCW                = resume.fcw;
 		// Predicted native return addresses belong to the previous guest stack.
-		st.callret_sp = CallRetDefault(ts->callret_alloc);
+		st.callret_sp = ts->initial_callret_sp;
 		ts->continuation_depth = 0;
 		return;
 	}
@@ -962,10 +952,15 @@ bool HandleHostFault(int /*sig*/, void* siginfo, void* ucontext) {
 	}
 
 	// 3. Call-ret stack over/underflow into its guard pages: reset it (SyscallsSMCTracking.cpp).
-	if (ts != nullptr && ts->callret_alloc != 0 && addr >= ts->callret_alloc &&
-	    addr < ts->callret_alloc + kCallRetAllocSize) {
-		mc->__ss.__x[25] = CallRetDefault(ts->callret_alloc);
-		return true;
+	if (ts != nullptr && ts->thread != nullptr && ts->thread->CallRetStackGuardSize != 0) {
+		const auto base = reinterpret_cast<uint64_t>(ts->thread->CallRetStackBase);
+		const auto end = base + ts->thread->CallRetStackAllocSize;
+		const auto guard = ts->thread->CallRetStackGuardSize;
+		if (((addr >= base - guard && addr < base) || (addr >= end && addr - end < guard)) &&
+		    g->ctx->IsAddressInCodeBuffer(ts->thread, mc->__ss.__pc)) {
+			mc->__ss.__x[25] = ts->initial_callret_sp;
+			return true;
+		}
 	}
 
 	// 4. Host code called a guest function pointer directly: instruction fetch from a readable,
