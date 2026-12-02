@@ -35,6 +35,7 @@ void CountDispatchStat(int) {}
 }
 namespace Log {
 bool IsSilent() { return true; }
+void Write(std::string_view text) { std::fprintf(stderr, "%.*s", int(text.size()), text.data()); }
 void Write(fmt::text_style, std::string_view text) { std::fprintf(stderr, "%.*s", int(text.size()), text.data()); }
 }
 
