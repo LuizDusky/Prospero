@@ -144,7 +144,7 @@ static MetalBufferAllocation SnapshotBytes(const MetalBufferAllocation& src, uin
 	return dyn.IsValid() ? dyn : src;
 }
 
-static bool SnapshotGt7LightingConstants(uint64_t shader_hash, size_t slot, size_t size,
+static bool SnapshotGt7LightingConstants(uint64_t guest_hash, size_t slot, size_t size,
                                          const ShaderRecompiler::IR::BufferResource& resource) {
 	static const bool enabled = [] {
 		const char* value = KYTY_ENV("KYTY_SNAPSHOT_GT7_LIGHT_CONSTANTS");
@@ -152,7 +152,7 @@ static bool SnapshotGt7LightingConstants(uint64_t shader_hash, size_t slot, size
 	}();
 	// GT7's lighting pass receives 92 dwords of scalar constants in a recycled
 	// guest upload ring. A queued read of dword 72 can see the next upload's data.
-	return enabled && shader_hash == 0x5b8c099adc368053ull && slot == 0 && size == 92 * sizeof(uint32_t) &&
+	return enabled && guest_hash == 0x638927c13ebca246ull && slot == 0 && size == 92 * sizeof(uint32_t) &&
 	       resource.read && !resource.written && !resource.atomic;
 }
 
@@ -7726,7 +7726,7 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 					const bool skin_upload = (s_skin_snapshot && cs_hash == 0x0cf7218b746c22e4ull && b == 1) || s_staging_snapshot;
 					const uint64_t live_gpu = alloc.gpu_addr;
 					alloc = SnapshotBytes(alloc, addr, size != 0 ? size : 4096, skin_upload);
-					if (SnapshotGt7LightingConstants(cs_hash, b, size, compute_info.stage.program->info.buffers[b])) {
+					if (SnapshotGt7LightingConstants(compute_info.stage.program->guest_hash, b, size, compute_info.stage.program->info.buffers[b])) {
 						if (auto copy = MetalBufferManager::Instance().SnapshotReadOnly(alloc, size); copy.IsValid()) {
 							alloc = copy;
 							lighting_snapshot = true;
@@ -8472,10 +8472,12 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 				}
 			}
 		}
-		// KYTY_CS_ARGENC=1 (probe kernel only): build buffer 0 through MTLArgumentEncoder instead of raw
-		// handle writes. The GPU reads argument buffers by MSL layout, not by [[id(N)]] numbers.
-		// Default for all compute dispatches; KYTY_CS_ARGENC_OFF=1 restores the raw handle writes.
-		const bool cs_argenc_here = KYTY_ENV("KYTY_CS_ARGENC_OFF") == nullptr && compute_info.stage.program != nullptr;
+		// Native MSL uses the fixed slot table assembled above, including sampler states,
+		// mip views, the flattened SRT and GDS. Reconstructing a SPIRV-Cross argument
+		// buffer here would discard these bindings and resolve storage images twice.
+		const bool cs_argenc_here = compute_info.stage.program != nullptr &&
+		                            !compute_info.stage.program->native_msl &&
+		                            KYTY_ENV("KYTY_CS_ARGENC_OFF") == nullptr;
 		bool cs_encoder_used = false; // buffer 0 must be bound exactly once: by the encoder or by the bytes
 		if (cs_argenc_here) {
 			id<MTLFunction> fn = MetalShaderManager::Instance().GetFunction(compute_info.stage.program->shader_hash);
@@ -8553,9 +8555,7 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 							if (ShaderRecompiler::IR::ImageBindingResourceClass(b.kind) == ShaderRecompiler::IR::ImageResourceClass::Storage) {
 								RegisterComputeWrittenImage(tx.Base40(), (__bridge void*)tt);
 							}
-							// Native MSL: direct layout (images at 64 + resource), matching the emitter's declarations.
-							const uint32_t slot = compute_info.stage.program->native_msl ? 64u + res
-							    : cs_abi ? cs_layout.BaseOf(b.kind) + static_cast<uint32_t>(r)
+							const uint32_t slot = cs_abi ? cs_layout.BaseOf(b.kind) + static_cast<uint32_t>(r)
 							    : ShaderRecompiler::IR::NativeBinding(compute_info.stage.program->stage, b.kind) +
 							          static_cast<uint32_t>(r);
 							tt = ConformToDeclaredArray(tt, res < compute_info.stage.program->info.images.size() &&

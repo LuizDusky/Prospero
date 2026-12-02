@@ -239,3 +239,22 @@ force less-or-equal. The two instrumented GT7 runs hit the GPU watchdog before
 the map. The effect on the map's lighting remains unverified. The render-target
 dump accepts the guest pixel shader hash and reports it as `[RtGuestShader]`
 so equivalent passes can be identified across compiler changes.
+
+### Native compute binding regression on the M4
+
+The direct MSL emitter pads argument-buffer gaps to match the host's fixed slot
+table. After native functions began reporting buffer 0, compute dispatches also
+entered the SPIRV-Cross argument encoder. That path rebuilt the image bindings
+and omitted native sampler and auxiliary slots. Native kernels now submit the
+table assembled with the selected GPU writer and mip views.
+
+At presentation 1276, the depth integration consumer previously read zero at
+all three mip-3 probes. Using the native table restored −3498, −488.25 and
+254.5. With identical compute synchronization settings, mean luminance in the
+9,504-point mountain region rose from 0 to 32.98/255. Mountain ridges and tree
+silhouettes returned. The sky remained black and the shoreline pale.
+
+The lighting constant snapshot now recognizes guest shader 638927c13ebca246,
+which produced both Metal function keys 5b8c099adc368053 and c33c863755eb3382.
+In the latter permutation, the bind trace confirmed a 368-byte snapshot and
+a loop bound of 8. Keeping this snapshot alone left the mountain region black.
