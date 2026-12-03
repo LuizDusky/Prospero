@@ -517,7 +517,7 @@ void MetalShaderManager::ClearCache() {
 
 // MSL disk cache key: schema version (bump when translator/sanitizer output changes) and
 // probe mode, so stale or probed entries are never reused across builds or experiments.
-static constexpr const char* kMslCacheSchema = "msl-s3";
+static constexpr const char* kMslCacheSchema = "msl-s4";
 
 static bool MslDiskCacheDisabled() {
 	return KYTY_ENV("KYTY_MSL_ONLY") != nullptr ||
@@ -533,7 +533,7 @@ static NSString* MslCacheDir() {
 	if (probe == nullptr && MetalBinaryCache::Instance().IsEnabled()) {
 		const auto dir = MetalBinaryCache::Instance().MslDir();
 		if (!dir.empty()) {
-			return [NSString stringWithUTF8String:dir.c_str()];
+			return [[NSString stringWithUTF8String:dir.c_str()] stringByAppendingPathComponent:@(kMslCacheSchema)];
 		}
 	}
 	NSString* base = [NSString stringWithFormat:@"_PipelineCache/msl/%s", kMslCacheSchema];

@@ -9,6 +9,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <span>
 #include <stdexcept>
 
 using namespace Libs::Graphics;
@@ -78,7 +79,8 @@ static id<MTLFunction> Compile(Fixture& fixture, const ShaderPixelInputInfo* pix
 	return [library newFunctionWithName:@"main0"];
 }
 
-static std::array<uint8_t, 32> Run(Fixture& fixture, uint32_t size0 = 32) {
+static std::array<uint8_t, 32> Run(Fixture& fixture, uint32_t size0 = 32,
+                                   std::span<const uint32_t> srt = {}) {
 	id<MTLFunction> function = Compile(fixture);
 	NSError* error = nil;
 	id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:function error:&error];
@@ -121,6 +123,12 @@ static std::array<uint8_t, 32> Run(Fixture& fixture, uint32_t size0 = 32) {
 		[arguments setBuffer:root offset:0 atIndex:162];
 		address_resources = {root, leaves, physical};
 	}
+	if (!srt.empty()) {
+		id<MTLBuffer> table = [device newBufferWithBytes:srt.data() length:srt.size_bytes()
+		                                      options:MTLResourceStorageModeShared];
+		[arguments setBuffer:table offset:0 atIndex:160];
+		address_resources.push_back(table);
+	}
 	uint32_t sizes[64] {};
 	sizes[0] = size0;
 	sizes[1] = 32;
@@ -143,6 +151,28 @@ static std::array<uint8_t, 32> Run(Fixture& fixture, uint32_t size0 = 32) {
 	std::array<uint8_t, 32> output;
 	std::memcpy(output.data(), fixture.program.info.buffers.size() > 1 ? b.contents : a.contents, 32);
 	return output;
+}
+
+static void FlattenedSrtReads() {
+	Fixture fixture;
+	std::array<uint32_t, 265> words {};
+	fixture.program.srt_reads.resize(words.size());
+	fixture.program.bindings.descriptors.push_back({IR::DescriptorBindingKind::FlattenedSrt, {}});
+	const auto table = fixture.Emit(0, ValueOpcode::GetSrtResource, {});
+	const auto output = fixture.Buffer(0);
+	const auto memory = fixture.Memory(0);
+	constexpr std::array slots {255u, 256u, 262u, 263u, 264u};
+	for (uint32_t i = 0; i < slots.size(); ++i) {
+		words[slots[i]] = 0x12340000u + slots[i];
+		const auto value = fixture.Emit(0, ValueOpcode::ReadConst, {table, Value(slots[i])});
+		fixture.Store(0, output, i * sizeof(uint32_t), value, memory);
+	}
+	const auto result = Run(fixture, 32, words);
+	for (uint32_t i = 0; i < slots.size(); ++i) {
+		uint32_t actual;
+		std::memcpy(&actual, result.data() + i * sizeof(actual), sizeof(actual));
+		Check(actual == words[slots[i]], "flattened SRT slot aliases another word");
+	}
 }
 
 // Exercise texture address interpretation and overloads on the GPU. Each mip and
@@ -1061,7 +1091,7 @@ int main() {
 	@autoreleasepool {
 		try {
 			device = MTLCreateSystemDefaultDevice(); Check(device != nil, "Metal device unavailable");
-			ImageSampling(); StorageImageChannelMapping(); PixelInterpolation(); LocalAppendConsume(); FloatClasses(); PackFloat2x16Rtz(); Shifts64(); FormattedStores(); RawBufferBounds(); DeclaredLds(); LargeLdsEmission(); DeviceBackedLds(); DeviceBackedLds(true); SubwordLoads(); GuestAddressLoads(); DualSourceOutput(); VertexReadFirstLane();
+			FlattenedSrtReads(); ImageSampling(); StorageImageChannelMapping(); PixelInterpolation(); LocalAppendConsume(); FloatClasses(); PackFloat2x16Rtz(); Shifts64(); FormattedStores(); RawBufferBounds(); DeclaredLds(); LargeLdsEmission(); DeviceBackedLds(); DeviceBackedLds(true); SubwordLoads(); GuestAddressLoads(); DualSourceOutput(); VertexReadFirstLane();
 			IndirectRectList(); LoopPhiSwap(); DiamondPhi(true); DiamondPhi(false); NestedLoops();
 			setenv("KYTY_MSL_DISPATCHER", "1", 1);
 			LoopPhiSwap(); DiamondPhi(true); DiamondPhi(false); NestedLoops();

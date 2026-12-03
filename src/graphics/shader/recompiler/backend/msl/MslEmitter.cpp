@@ -1917,15 +1917,19 @@ struct Emitter {
 			case IR::ValueOpcode::GetBuiltin: EmitBuiltin(inst); return;
 			case IR::ValueOpcode::GetAttribute: EmitGetAttribute(inst); return;
 			case IR::ValueOpcode::SetAttribute: EmitSetAttribute(inst); return;
-			case IR::ValueOpcode::ReadConst:
-				if (HasDescriptor(IR::DescriptorBindingKind::FlattenedSrt)) {
-					EmitAssignment(inst, "ab.flattened_srt[min(" + Expr(inst.Arg(1)) +
-					                        ", 255u)]");
-				} else {
+			case IR::ValueOpcode::ReadConst: {
+				const auto slot = ImmU32(inst.Arg(1).Resolve());
+				if (!HasDescriptor(IR::DescriptorBindingKind::FlattenedSrt)) {
 					Unsupported(inst, "SRT read without flattened SRT binding");
 					EmitAssignment(inst, "0u");
+				} else if (!slot || *slot >= program.srt_reads.size()) {
+					Unsupported(inst, "SRT read outside the flattened read table");
+					EmitAssignment(inst, "0u");
+				} else {
+					EmitAssignment(inst, "ab.flattened_srt[" + U32Literal(*slot) + "]");
 				}
 				return;
+			}
 			case IR::ValueOpcode::CompositeConstructU32x2:
 				EmitAssignment(inst, "uint2(" + Expr(inst.Arg(0)) + ", " + Expr(inst.Arg(1)) + ")");
 				return;
