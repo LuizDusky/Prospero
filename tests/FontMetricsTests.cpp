@@ -35,5 +35,12 @@ int main() {
 		std::fprintf(stderr, "Incorrect layout or bitmap metrics at large independent scales.\n");
 		return 1;
 	}
+	FontGlyphMetrics missing = large;
+	if (FontGetCharGlyphMetrics(&font, 0x10ffffu, &missing) != SCE_FONT_ERROR_NO_SUPPORT_CODE ||
+	    missing.horizontal.advance != 0 || missing.width != 0 ||
+	    FontGetCharGlyphMetrics(&font, '?', &missing) != OK || missing.horizontal.advance <= 0) {
+		std::fprintf(stderr, "Font coverage must distinguish a missing character from a literal question mark.\n");
+		return 1;
+	}
 	return 0;
 }
