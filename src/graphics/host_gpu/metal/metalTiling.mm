@@ -18,6 +18,37 @@ MTLPixelFormat TileElementFormat(uint32_t element_bytes) {
 	}
 }
 
+std::vector<uint8_t> DecodeBc4Volume(std::span<const uint8_t> blocks, uint32_t width,
+                                     uint32_t height, uint32_t depth) {
+	if (!width || !height || !depth) return {};
+	const size_t slice_pixels = size_t(width) * height;
+	if (slice_pixels > (64u << 20) / depth) return {};
+	const size_t columns = (size_t(width) + 3) / 4;
+	const size_t rows = (size_t(height) + 3) / 4;
+	if (blocks.size() != columns * rows * depth * 8) return {};
+	std::vector<uint8_t> pixels(slice_pixels * depth);
+	for (size_t block_index = 0; block_index < blocks.size() / 8; ++block_index) {
+		const auto* block = blocks.data() + block_index * 8;
+		const unsigned steps = block[0] > block[1] ? 7 : 5;
+		uint8_t palette[8] = {block[0], block[1], 0, 0, 0, 0, 0, 255};
+		for (unsigned i = 1; i < steps; ++i) {
+			palette[i + 1] = ((steps - i) * block[0] + i * block[1] + steps / 2) / steps;
+		}
+		uint64_t indices = 0;
+		for (unsigned i = 0; i < 6; ++i) indices |= uint64_t(block[i + 2]) << (8 * i);
+		const size_t x = (block_index % columns) * 4;
+		const size_t y = (block_index / columns % rows) * 4;
+		const size_t z = block_index / (columns * rows);
+		for (unsigned dy = 0; dy < 4 && y + dy < height; ++dy) {
+			for (unsigned dx = 0; dx < 4 && x + dx < width; ++dx) {
+				const unsigned shift = 3 * (4 * dy + dx);
+				pixels[z * slice_pixels + (y + dy) * width + x + dx] = palette[(indices >> shift) & 7];
+			}
+		}
+	}
+	return pixels;
+}
+
 bool DecodeTiledVolume(std::span<const uint8_t> source, const TileSurfaceLayout& layout, std::vector<uint8_t>& linear) {
 	linear.clear();
 	const auto& block = layout.texture.block;

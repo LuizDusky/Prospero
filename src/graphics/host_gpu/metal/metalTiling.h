@@ -38,6 +38,10 @@ bool BuildTileTables(const TileBlockLayout& block, uint32_t pitch, uint32_t heig
 // Output rows contain addressable elements (BC blocks for compressed formats).
 // Level 0 of a volume (tile.h Dim3D layout) as tightly packed linear voxels (width * height * depth elements).
 bool DecodeTiledVolume(std::span<const uint8_t> source, const TileSurfaceLayout& layout, std::vector<uint8_t>& linear);
+// Expand tightly packed BC4 UNorm blocks into an R8 volume in the same slice order.
+std::vector<uint8_t> DecodeBc4Volume(std::span<const uint8_t> blocks, uint32_t width,
+                                     uint32_t height, uint32_t depth);
+
 
 bool DecodeTiledTextureLevel(std::span<const uint8_t> source, const TileSurfaceLayout& layout,
                              uint32_t level, uint32_t layer, std::vector<uint8_t>& linear,

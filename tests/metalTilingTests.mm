@@ -19,7 +19,21 @@ static void Check(bool ok, const char* what, const char* family, uint32_t eb, ui
 	}
 }
 
+static void TestBc4Volume() {
+	// Selectors 0 through 7 in each pair of rows. The second slice uses the
+	// palette with explicit black and white. Crop both blocks to three rows.
+	const std::vector<uint8_t> blocks = {210, 0, 0x88, 0xc6, 0xfa, 0x88, 0xc6, 0xfa,
+	                                    10, 110, 0x88, 0xc6, 0xfa, 0x88, 0xc6, 0xfa};
+	const std::vector<uint8_t> expected = {210, 0, 180, 120, 90, 60, 210, 0, 180,
+	                                      10, 110, 30, 70, 90, 0, 10, 110, 30};
+	Check(DecodeBc4Volume(blocks, 3, 3, 2) == expected, "cropped BC4 volume", "BC4", 8);
+	const auto full = DecodeBc4Volume(blocks, 4, 4, 2);
+	Check(full.size() == 32 && full[23] == 255, "BC4 white endpoint", "BC4", 8);
+	Check(DecodeBc4Volume(blocks, 5, 4, 2).empty(), "truncated BC4 blocks", "BC4", 8);
+}
+
 int main() {
+	TestBc4Volume();
 	@autoreleasepool {
 		id<MTLDevice> device = MTLCreateSystemDefaultDevice();
 		if (device == nil) { std::fprintf(stderr, "Metal device unavailable\n"); return 1; }

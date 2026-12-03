@@ -4636,13 +4636,14 @@ static id<MTLTexture> GuestTexture3D(uint64_t addr, uint32_t width, uint32_t hei
 		const MTLPixelFormat src_mtl = MetalFormatFromBufferFormat(format);
 		// RG11B10Float volumes are stored as RGBA32Float (Metal cannot write the packed format): the voxels are widened on upload.
 		const bool widen = src_mtl == MTLPixelFormatRG11B10Float && mtl == MTLPixelFormatRGBA32Float;
+		const bool bc4 = src_mtl == MTLPixelFormatBC4_RUnorm && mtl == MTLPixelFormatR8Unorm;
 		if (vol.tex == nil || vol.gpu_written || tile == Prospero::TileMode::kLinear || src_mtl == MTLPixelFormatInvalid ||
-		    (mtl != src_mtl && !widen)) return;
+		    (mtl != src_mtl && !widen && !bc4)) return;
 		TileSurfaceLayout            layout {};
 		// The whole mip chain is described: level 0 sits after the smaller levels in guest memory (tile.h), only level 0 is uploaded.
 		const TileSurfaceDescription desc {format, tile, TileSurfaceDimension::Dim3D, width, height, depth, std::clamp(levels, 1u, 16u), 1};
 		if (!TileGetTiledTextureLayout(desc, layout) || layout.total_size > (64ull << 20)) return;
-		const size_t bpp = BytesPerPixel(src_mtl);
+		const size_t bpp = bc4 ? 8 : BytesPerPixel(src_mtl);
 		if (bpp == 0 || bpp != layout.texture.block.bytes_per_element) return;
 		std::vector<uint8_t> source(layout.total_size);
 		if (!Libs::LibKernel::Memory::TryReadBacking(addr, source.data(), source.size())) return;
@@ -4665,9 +4666,13 @@ static id<MTLTexture> GuestTexture3D(uint64_t addr, uint32_t width, uint32_t hei
 		}
 		std::vector<uint8_t> linear;
 		if (!DecodeTiledVolume(source, layout, linear)) return;
+		if (bc4) {
+			linear = DecodeBc4Volume(linear, width, height, depth);
+			if (linear.empty()) return;
+		}
 		std::vector<float> widened;
 		const void*        upload_bytes = linear.data();
-		size_t             upload_bpp   = bpp;
+		size_t             upload_bpp   = bc4 ? 1 : bpp;
 		if (widen) {
 			widened.resize(static_cast<size_t>(width) * height * depth * 4);
 			for (size_t v = 0; v < static_cast<size_t>(width) * height * depth; ++v) {
@@ -4685,9 +4690,12 @@ static id<MTLTexture> GuestTexture3D(uint64_t addr, uint32_t width, uint32_t hei
 		           bytesPerRow:static_cast<NSUInteger>(width) * upload_bpp bytesPerImage:static_cast<NSUInteger>(width) * height * upload_bpp];
 		vol.hash = hash;
 		static std::atomic<uint32_t> s_up_log {0};
-		if (s_up_log.fetch_add(1) < 12)
+		if (s_up_log.fetch_add(1) < 12) {
+			uint8_t first[4] {};
+			std::memcpy(first, linear.data(), std::min(sizeof(first), linear.size()));
 			std::fprintf(stderr, "[Tex3D] upload addr=0x%llx %ux%ux%u fmt=%lu tile=%u levels=%u hash=%016llx first=%02x%02x%02x%02x\n", (unsigned long long)addr, width,
-			             height, depth, (unsigned long)mtl, (unsigned)tile, levels, (unsigned long long)hash, linear[0], linear[1], linear[2], linear[3]);
+			             height, depth, (unsigned long)mtl, (unsigned)tile, levels, (unsigned long long)hash, first[0], first[1], first[2], first[3]);
+		}
 	};
 	auto it = s_tex3d.find(addr);
 	if (it != s_tex3d.end()) {
@@ -4718,6 +4726,7 @@ static id<MTLTexture> GuestTexture3D(uint64_t addr, uint32_t width, uint32_t hei
 	}
 	// Metal rejects writes to formats outside the storage-writable set (e.g. RG11B10Float): writes
 	// would be dropped silently. Use a writable float format for such 3D storage images.
+	if (mtl == MTLPixelFormatBC4_RUnorm) mtl = MTLPixelFormatR8Unorm;
 	if ((GuestTextureUsage(mtl) & MTLTextureUsageShaderWrite) == 0) {
 		std::fprintf(stderr, "[Tex3D] fmt=%lu not storage-writable -> RGBA32Float\n", (unsigned long)mtl);
 		mtl = MTLPixelFormatRGBA32Float;
@@ -4736,7 +4745,7 @@ static id<MTLTexture> GuestTexture3D(uint64_t addr, uint32_t width, uint32_t hei
 	GuestVolume& vol = s_tex3d[addr];
 	vol.tex = tex;
 	vol.gpu_written = storage;
-	if (!storage && voxels <= (1u << 18)) upload(vol, mtl);
+	if (!storage && (voxels <= (1u << 18) || format == Prospero::BufferFormat::kBc4UNorm)) upload(vol, mtl);
 	std::fprintf(stderr, "[Tex3D] addr=0x%llx %ux%ux%u fmt=%lu\n", (unsigned long long)addr, width, height,
 	             depth, (unsigned long)mtl);
 	return tex;
