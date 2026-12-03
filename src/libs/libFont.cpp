@@ -78,6 +78,7 @@ constexpr int SCE_FONT_TEXT_PARSER_RESULT_FONT_CODE = 1;
 constexpr int SCE_FONT_TEXT_PARSER_RESULT_TERMINATE = 0;
 constexpr int SCE_FONT_TEXT_PARSER_RESULT_ERROR     = -1;
 constexpr int SCE_FONT_WRITING_FORM_HORIZONTAL      = 0x10;
+constexpr int SCE_FONT_ERROR_NO_SUPPORT_CODE = static_cast<int>(0x80460041u);
 constexpr int FONT_BITMAP_MAX_DIM                   = 128;
 
 struct FontMemory {
@@ -2121,7 +2122,15 @@ int KYTY_SYSV_ABI FontGetCharGlyphMetrics(FontHandle font_handle, uint32_t code,
 	LOGF("\t handle = 0x%016" PRIx64 ", code = 0x%08" PRIx32 ", metrics = 0x%016" PRIx64 "\n",
 	     reinterpret_cast<uint64_t>(font_handle), code, reinterpret_cast<uint64_t>(metrics));
 
-	fill_layout_metrics(metrics, static_cast<FontState*>(font_handle), code);
+	auto* font = static_cast<FontState*>(font_handle);
+	if (font == nullptr || metrics == nullptr) return -1;
+	// A metrics query is also a coverage query: callers try another face
+	// when a code point is missing. A synthesized '?' would claim coverage.
+	if (ensure_stb_font(font) && (code > 0x10ffffu || stbtt_FindGlyphIndex(&font->font_info, static_cast<int>(code)) == 0)) {
+		*metrics = {};
+		return SCE_FONT_ERROR_NO_SUPPORT_CODE;
+	}
+	fill_layout_metrics(metrics, font, code);
 
 	return OK;
 }
