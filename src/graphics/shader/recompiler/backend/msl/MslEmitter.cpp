@@ -594,6 +594,15 @@ struct Emitter {
 		return value;
 	}
 
+	// Metal applies a texel offset at the sampled mip, after LOD selection.
+	std::string SampleOffset(const Inst& address, const IR::MemoryInfo& mem,
+	                         const SampleLayout& layout, uint32_t spatial) {
+		if (layout.offset < 0) return {};
+		const auto packed = AddressU32(address, mem, static_cast<uint32_t>(layout.offset));
+		const char* channels = spatial == 1 ? ".x" : spatial == 2 ? ".xy" : "";
+		return ", kyty_texel_offset(" + packed + ")" + channels;
+	}
+
 	std::string AddressF32(const Inst& address, const IR::MemoryInfo& mem, uint32_t component) {
 		const auto layout = Decoder::ImageAddressComponentLayout(mem.image_sample_flags, component);
 		const std::string raw = AddressU32(address, mem, component);
@@ -1514,6 +1523,7 @@ struct Emitter {
 		switch (op) {
 			case IR::ValueOpcode::ImageSampleRaw: {
 				const auto layout = LayoutOf(mem);
+				const auto offset = SampleOffset(*address, mem, layout, dim.spatial);
 				if (image.cube) {
 					if (dim.components < 2u || dim.components > 3u || dim.spatial != 2u || (mem.image_sample_flags & Decoder::ImageSampleFlagDerivative) != 0u ||
 					    layout.dref >= 0) {
@@ -1538,12 +1548,12 @@ struct Emitter {
 					if (lod_flag_c || level_zero_c || program.stage != ShaderType::Pixel) {
 						const std::string lod = (lod_flag_c && layout.lod >= 0)
 						                            ? AddressF32(*address, mem, static_cast<uint32_t>(layout.lod)) : "0.0f";
-						call = tex + ".sample(" + sampler + ", " + c3 + ".xy, " + face + ", level(" + lod + "))";
+						call = tex + ".sample(" + sampler + ", " + c3 + ".xy, " + face + ", level(" + lod + ")" + offset + ")";
 					} else if (layout.bias >= 0) {
 						call = tex + ".sample(" + sampler + ", " + c3 + ".xy, " + face + ", bias(" +
-						       AddressF32(*address, mem, static_cast<uint32_t>(layout.bias)) + "))";
+						       AddressF32(*address, mem, static_cast<uint32_t>(layout.bias)) + ")" + offset + ")";
 					} else {
-						call = tex + ".sample(" + sampler + ", " + c3 + ".xy, " + face + ")";
+						call = tex + ".sample(" + sampler + ", " + c3 + ".xy, " + face + offset + ")";
 					}
 					EmitAssignment(inst, TexelBits(image, call, &mem));
 					return;
@@ -1581,19 +1591,19 @@ struct Emitter {
 					    CoordF32(*address, mem, static_cast<uint32_t>(layout.grad_y), spatial, false);
 					const std::string gradient = spatial == 3u ? "gradient3d" : "gradient2d";
 					call = tex + ".sample(" + sampler + ", " + coord + array_arg + ", " + gradient +
-					       "(" + dx + ", " + dy + "))";
+					       "(" + dx + ", " + dy + ")" + offset + ")";
 				} else if (explicit_lod) {
 					const std::string lod = (lod_flag && layout.lod >= 0)
 					                            ? AddressF32(*address, mem,
 					                                         static_cast<uint32_t>(layout.lod))
 					                            : "0.0f";
 					call = tex + ".sample(" + sampler + ", " + coord + array_arg + ", level(" +
-					       lod + "))";
+					       lod + ")" + offset + ")";
 				} else if (layout.bias >= 0) {
 					call = tex + ".sample(" + sampler + ", " + coord + array_arg + ", bias(" +
-					       AddressF32(*address, mem, static_cast<uint32_t>(layout.bias)) + "))";
+					       AddressF32(*address, mem, static_cast<uint32_t>(layout.bias)) + ")" + offset + ")";
 				} else {
-					call = tex + ".sample(" + sampler + ", " + coord + array_arg + ")";
+					call = tex + ".sample(" + sampler + ", " + coord + array_arg + offset + ")";
 				}
 				if (layout.dref >= 0) {
 					// Float texture views use the guest comparison function after sampling.
@@ -3143,6 +3153,16 @@ inline float kyty_med3f(float a, float b, float c) {
 	return (isnan(a) || isnan(b) || isnan(c)) ? minimum : median;
 }
 )";
+	if (std::ranges::any_of(program.memory_info, [](const IR::MemoryInfo& mem) {
+		    return (mem.image_sample_flags & Decoder::ImageSampleFlagOffset) != 0u;
+	    })) {
+		out << R"(inline int3 kyty_texel_offset(uint packed) {
+	// Each byte carries a signed six-bit component in its low bits.
+	int3 bits = int3(uint3(packed, packed >> 8u, packed >> 16u) & 63u);
+	return (bits ^ 32) - 32;
+}
+)";
+	}
 	out << R"(inline float4 kyty_depth_compare(float4 samples, float ref, uint func) {
 	switch (func) {
 		case 0: return float4(0.0f);

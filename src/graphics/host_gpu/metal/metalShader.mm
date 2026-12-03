@@ -517,7 +517,7 @@ void MetalShaderManager::ClearCache() {
 
 // MSL disk cache key: schema version (bump when translator/sanitizer output changes) and
 // probe mode, so stale or probed entries are never reused across builds or experiments.
-static constexpr const char* kMslCacheSchema = "msl-s4";
+static constexpr const char* kMslCacheSchema = "msl-s5";
 
 static bool MslDiskCacheDisabled() {
 	return KYTY_ENV("KYTY_MSL_ONLY") != nullptr ||

@@ -190,9 +190,13 @@ static void ImageSampling() {
 		bool cube = false;
 		bool read_mip = false;
 		int compare = -1;
+		bool offset = false;
 	};
 	const Case cases[] = {
 	    {"2D explicit LOD", Dimension::Dim2D, 0, false, -1, 0},
+	    {"2D signed texel offset at mip 2", Dimension::Dim2D, 0, false, -1, 0, false, false, -1, true},
+	    {"array signed texel offset at mip 2", Dimension::Dim2DArray, 1, false, -1, 1, false, false, -1, true},
+	    {"3D signed texel offset at mip 2", Dimension::Dim3D, 0, false, -1, 0, false, false, -1, true},
 	    {"2D integer mip read", Dimension::Dim2D, 0, false, -1, 0, false, true},
 	    {"array integer mip read", Dimension::Dim2DArray, 1, false, -1, 1, false, true},
 	    {"2D gradients", Dimension::Dim2D, 0, true, -1, 0},
@@ -248,6 +252,9 @@ static void ImageSampling() {
 			address.fill(Value(0u));
 			uint32_t cursor = 0;
 			const auto coordinate = [&](float value) { address[cursor++] = Value(std::bit_cast<uint32_t>(value)); };
+			if (test.offset) {
+				address[cursor++] = f.Emit(0, ValueOpcode::GetUserData, {Value(IR::ScalarReg(0))});
+			}
 			if (compare) coordinate(21.0f);
 			if (test.derivative) {
 				for (uint32_t i = 0; i < spatial; ++i) coordinate(i == 0 ? 0.25f : 0.0f);
@@ -271,6 +278,7 @@ static void ImageSampling() {
 			memory.dmask = gather ? (1u << test.gather_component) : 0xfu;
 			memory.image_sample_flags = test.derivative ? Decoder::ImageSampleFlagDerivative
 			    : gather ? 0u : Decoder::ImageSampleFlagLod;
+			if (test.offset) memory.image_sample_flags |= Decoder::ImageSampleFlagOffset;
 			if (compare) memory.image_sample_flags |= Decoder::ImageSampleFlagCompare;
 			memory.image_has_mip = test.read_mip;
 			memory.image_dimension = test.dimension;
@@ -304,6 +312,9 @@ static void ImageSampling() {
 					const uint32_t size = 16 >> mip, depth = volume ? size : 1;
 					std::vector<float> pixels(size * size * depth * 4);
 					for (size_t i = 0; i < pixels.size(); ++i) pixels[i] = 1 + layer * 100 + mip * 10 + i % 4;
+					if (test.offset) {
+						for (size_t i = 0; i < pixels.size(); ++i) pixels[i] += (i / 4) * 4;
+					}
 					[texture replaceRegion:MTLRegionMake3D(0,0,0,size,size,depth) mipmapLevel:mip slice:layer
 					    withBytes:pixels.data() bytesPerRow:size * 16 bytesPerImage:size * size * 16];
 				}
@@ -322,6 +333,7 @@ static void ImageSampling() {
 			[arguments setTexture:texture atIndex:64];
 			[arguments setSamplerState:sampler atIndex:128];
 			uint32_t push[32] {}, sizes[Msl::StageMetadataWords] {16};
+			if (test.offset) push[0] = 0x003f013fu; // x = -1, y = +1, z = -1
 			if (compare) sizes[Msl::SamplerCompareBase] = static_cast<uint32_t>(test.compare);
 			id<MTLCommandBuffer> command = [[device newCommandQueue] commandBuffer];
 			id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
@@ -334,6 +346,10 @@ static void ImageSampling() {
 			const auto* actual = static_cast<const float*>(output.contents);
 			for (uint32_t i = 0; i < 4; ++i) {
 				float expected = 1 + test.expected_layer * 100 + (gather ? test.gather_component : 20 + i);
+				if (test.offset) {
+					// Mip 2 is 4x4 (or 4x4x4). Shift its center to (1,3) or (1,3,1).
+					expected += (1 + 3 * 4 + (volume ? 16 : 0)) * 4;
+				}
 				if (compare) {
 					// The sample equals the reference at mip 2. The gather reads 1 at mip 0.
 					const float depth = gather ? 1.0f : 21.0f;
