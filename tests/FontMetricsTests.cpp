@@ -42,5 +42,11 @@ int main() {
 		std::fprintf(stderr, "Font coverage must distinguish a missing character from a literal question mark.\n");
 		return 1;
 	}
+	FontKerning kern {1, 2, 3, 4};
+	const float expected = stbtt_GetCodepointKernAdvance(&font.font_info, 'A', 'V') *
+	                       stbtt_ScaleForPixelHeight(&font.font_info, font.scale_w);
+	if (FontGetKerning(&font, 'A', 'V', &kern) != OK || kern.offset_x != expected ||
+	    kern.offset_y || kern.position_x || kern.position_y) return 1;
+	if (FontGetKerning(&font, 0x10ffffu, 'V', &kern) != OK || kern.offset_x != 0) return 1;
 	return 0;
 }

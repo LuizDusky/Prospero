@@ -2115,6 +2115,26 @@ int KYTY_SYSV_ABI FontGetRenderCharGlyphMetrics(FontHandle font_handle, uint32_t
 	return OK;
 }
 
+struct FontKerning {
+	float offset_x, offset_y, position_x, position_y;
+};
+
+int KYTY_SYSV_ABI FontGetKerning(FontHandle handle, uint32_t previous, uint32_t current,
+                                 FontKerning* result) {
+	auto* font = static_cast<FontState*>(handle);
+	if (font == nullptr || result == nullptr) return -1;
+	*result = {};
+	if (!ensure_stb_font(font) || previous > 0x10ffffu || current > 0x10ffffu) return OK;
+	const int left = stbtt_FindGlyphIndex(&font->font_info, static_cast<int>(previous));
+	const int right = stbtt_FindGlyphIndex(&font->font_info, static_cast<int>(current));
+	if (left && right) {
+		const float width = layout_dimension(font->scale_w, layout_dimension(font->scale_h, 16.0f));
+		result->offset_x = stbtt_GetGlyphKernAdvance(&font->font_info, left, right) *
+		                   stbtt_ScaleForPixelHeight(&font->font_info, width);
+	}
+	return OK;
+}
+
 int KYTY_SYSV_ABI FontGetCharGlyphMetrics(FontHandle font_handle, uint32_t code,
                                           FontGlyphMetrics* metrics) {
 	PRINT_NAME();
@@ -2294,6 +2314,7 @@ LIB_DEFINE(InitFont_1) {
 	LIB_FUNC("LHDoRWVFGqk", Font::FontDeleteGlyph);
 	LIB_FUNC("FXP359ygujs", Font::FontDestroyLibrary);
 	LIB_FUNC("C-4Qw5Srlyw", Font::FontGenerateCharGlyph);
+	LIB_FUNC("sDuhHGNhHvE", Font::FontGetKerning);
 	LIB_FUNC("L97d+3OgMlE", Font::FontGetCharGlyphMetrics);
 	LIB_FUNC("IQtleGLL5pQ", Font::FontGetRenderCharGlyphMetrics);
 	LIB_FUNC("8-zmgsxkBek", Font::FontGlyphDefineAttribute);
