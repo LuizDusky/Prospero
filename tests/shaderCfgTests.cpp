@@ -1102,6 +1102,15 @@ constexpr uint32_t EncodeSopp(uint32_t opcode, uint32_t simm = 0) {
 
 void TestShaderBufferResourceSize() {
   ShaderBufferResource descriptor;
+  descriptor.fields[2] = 1;
+  descriptor.fields[3] = 2u << 28;
+  Check(descriptor.VertexFetchSize(16) == 16 && descriptor.GetSize() == 1,
+        "unchecked constant vertex attribute needs the complete element");
+  descriptor.fields[2] = 0;
+  Check(descriptor.VertexFetchSize(16) == 0, "null vertex attribute must stay empty");
+  descriptor.fields[2] = 1;
+  descriptor.fields[3] = 3u << 28;
+  Check(descriptor.VertexFetchSize(16) == 1, "raw vertex bounds must stay in bytes");
   descriptor.fields[2] = UINT32_MAX;
   Check(descriptor.GetSize() == UINT32_MAX,
         "zero-stride buffer records must count bytes");

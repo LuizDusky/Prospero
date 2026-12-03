@@ -5368,7 +5368,7 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 		    stage.program->info.buffers.size() <= 32) {
 			for (int i = 0; i < vs_info.resources_num && i < 27; ++i) {
 				const auto& resource = vs_info.resources[i];
-				const auto bytes = static_cast<size_t>(resource.GetSize());
+				const auto bytes = static_cast<size_t>(resource.VertexFetchSize(Prospero::NumBytesPerElement(resource.Format())));
 				const auto slot = 32u + static_cast<uint32_t>(i);
 				vs_sizes[slot] = static_cast<uint32_t>(std::min<size_t>(bytes, UINT32_MAX));
 				if (bytes != 0) BindGuestBuffer(slot, resource.Base48(), bytes, bytes);
