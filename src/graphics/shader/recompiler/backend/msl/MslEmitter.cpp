@@ -1919,11 +1919,16 @@ struct Emitter {
 			case IR::ValueOpcode::Identity:
 				EmitAssignment(inst, Expr(inst.Arg(0)));
 				return;
-			case IR::ValueOpcode::GetUserData:
-				// Push data is bound at buffer(1); user SGPRs model that block.
-				EmitAssignment(inst, "pc_data.dwords[" +
-				                        std::to_string(IR::RegIndex(inst.Arg(0).ScalarRegister())) + "u]");
+			case IR::ValueOpcode::GetUserData: {
+				const uint32_t reg = IR::RegIndex(inst.Arg(0).ScalarRegister());
+				if (reg < program.user_data_base || reg - program.user_data_base >= IR::PushData::DwordCount) {
+					Unsupported(inst, "user SGPR outside stage user data");
+					EmitAssignment(inst, "0u");
+				} else {
+					EmitAssignment(inst, "pc_data.dwords[" + std::to_string(reg - program.user_data_base) + "u]");
+				}
 				return;
+			}
 			case IR::ValueOpcode::GetBuiltin: EmitBuiltin(inst); return;
 			case IR::ValueOpcode::GetAttribute: EmitGetAttribute(inst); return;
 			case IR::ValueOpcode::SetAttribute: EmitSetAttribute(inst); return;

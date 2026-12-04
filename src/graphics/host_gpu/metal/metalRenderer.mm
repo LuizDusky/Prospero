@@ -4911,6 +4911,16 @@ static MetalBufferAllocation GuestGpuAllocation(uint64_t vaddr, size_t size) {
 	return alloc;
 }
 
+// Direct MSL indexes user data relative to the stage's first user SGPR.
+static bool BindNativeUserData(const ShaderStageRuntime& stage, ShaderRecompiler::IR::PushData& out) {
+	if (!stage.program || !stage.program->native_msl) return false;
+	if (stage.resources) {
+		const auto& words = stage.resources->user_data;
+		std::copy_n(words.begin(), std::min(words.size(), out.dwords.size()), out.dwords.begin());
+	}
+	return true;
+}
+
 static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
                                      const ShaderPixelInputInfo& ps_info,
                                      bool pixel_active,
@@ -4947,7 +4957,7 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 	// 1. Buffer 1: Push constants / user data registers. Each stage gets its own block: the VS and
 	// PS user-data layouts are independent and must not overwrite each other.
 	const auto fill_push_data = [](const ShaderStageRuntime& si, ShaderRecompiler::IR::PushData& out) {
-		if (!si.program || !si.resources) {
+		if (BindNativeUserData(si, out) || !si.program || !si.resources) {
 			return;
 		}
 		const auto& prog = *si.program;
@@ -5022,7 +5032,9 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 		MetalDrawExecutor::Instance().SetVertexBytes(&vs_push_data, sizeof(vs_push_data), 1);
 	} else {
 		std::copy(mesh_draw.begin(), mesh_draw.end(), vs_push_data.dwords.begin());
-		std::copy(mesh_draw.begin(), mesh_draw.end(), ps_push_data.dwords.begin());
+		if (ps_info.stage.program && !ps_info.stage.program->native_msl) {
+			std::copy(mesh_draw.begin(), mesh_draw.end(), ps_push_data.dwords.begin());
+		}
 		[MetalContext::Instance().GetActiveRenderEncoder() setMeshBytes:&vs_push_data
 		                                                        length:sizeof(vs_push_data) atIndex:1];
 	}
@@ -7590,7 +7602,7 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 
 		// 1. Push constants / user data registers (buffer 1)
 		ShaderRecompiler::IR::PushData push_data {};
-		if (compute_info.stage.program && compute_info.stage.resources) {
+		if (!BindNativeUserData(compute_info.stage, push_data) && compute_info.stage.program && compute_info.stage.resources) {
 			const auto& prog = *compute_info.stage.program;
 			const auto& snap = *compute_info.stage.resources;
 			for (size_t i = 0; i < prog.bindings.user_data_registers.size(); ++i) {

@@ -258,3 +258,25 @@ The lighting constant snapshot now recognizes guest shader 638927c13ebca246,
 which produced both Metal function keys 5b8c099adc368053 and c33c863755eb3382.
 In the latter permutation, the bind trace confirmed a 368-byte snapshot and
 a loop bound of 8. Keeping this snapshot alone left the mountain region black.
+
+### World Map on Apple M4, GT7 1.71
+
+Enter **World Map** from the poster screen and open the GT Menu sidebar.
+The coastline, water, mountains and buildings became visible after fixing direct
+MSL reads from flattened resource-table slots above 255 (5d2fc25). The beach
+material uses slots 262–264. Signed, per-axis texture offsets at the selected mip
+have a separate GPU regression test (de472b0).
+
+The vertical lines across both land and water were already in the 3840×2160 R8
+input of guest pixel shader 939a0b13ee9531c5. The compute shader that fills
+this allocation (Metal key e55c15aeacc2e598) reads guest registers 4 through 8.
+The Metal runtime placed compacted register values in the block that direct MSL
+indexed by register number. Native shaders now receive the original register
+order, with indices relative to the first user register of their stage. A mesh
+draw also leaves the native fragment stage’s register block intact.
+
+On M4, the repeating dark columns disappeared from the map. In the mask
+readback, 24 consecutive pixels beginning at x=2208 on rows 480 and 1200 were
+all 255 after the change. The sky was still nearly black, with stretched
+triangles across the mountain and marina. To exercise the register layout on
+a Metal device, run `bash tools/test_metal_msl.sh <build-directory>`.

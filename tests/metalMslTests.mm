@@ -80,7 +80,7 @@ static id<MTLFunction> Compile(Fixture& fixture, const ShaderPixelInputInfo* pix
 }
 
 static std::array<uint8_t, 32> Run(Fixture& fixture, uint32_t size0 = 32,
-                                   std::span<const uint32_t> srt = {}) {
+                                   std::span<const uint32_t> srt = {}, IR::PushData push = {}) {
 	id<MTLFunction> function = Compile(fixture);
 	NSError* error = nil;
 	id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:function error:&error];
@@ -132,13 +132,12 @@ static std::array<uint8_t, 32> Run(Fixture& fixture, uint32_t size0 = 32,
 	uint32_t sizes[64] {};
 	sizes[0] = size0;
 	sizes[1] = 32;
-	uint32_t push[32] {};
 	id<MTLCommandQueue> queue = [device newCommandQueue];
 	id<MTLCommandBuffer> command = [queue commandBuffer];
 	id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
 	[encoder setComputePipelineState:pipeline];
 	[encoder setBuffer:argbuf offset:0 atIndex:0];
-	[encoder setBytes:push length:sizeof(push) atIndex:1];
+	[encoder setBytes:&push length:sizeof(push) atIndex:1];
 	[encoder setBytes:sizes length:sizeof(sizes) atIndex:25];
 	[encoder useResource:a usage:MTLResourceUsageRead | MTLResourceUsageWrite];
 	[encoder useResource:b usage:MTLResourceUsageRead | MTLResourceUsageWrite];
@@ -151,6 +150,22 @@ static std::array<uint8_t, 32> Run(Fixture& fixture, uint32_t size0 = 32,
 	std::array<uint8_t, 32> output;
 	std::memcpy(output.data(), fixture.program.info.buffers.size() > 1 ? b.contents : a.contents, 32);
 	return output;
+}
+
+static void StageUserData() {
+	Fixture f;
+	f.program.user_data_base = 8;
+	auto handle = f.Buffer(0);
+	auto mem = f.Memory(0);
+	auto reg = f.Emit(0, ValueOpcode::GetUserData, {Value(IR::ScalarReg(15))});
+	f.Store(0, handle, 0, reg, mem);
+	IR::PushData input {};
+	input.dwords[7] = 0x01234567;
+	input.dwords[15] = 0xfedcba98;
+	const auto result = Run(f, 32, {}, input);
+	uint32_t actual;
+	std::memcpy(&actual, result.data(), sizeof(actual));
+	Check(actual == input.dwords[7], "user SGPR must be relative to the stage user-data base");
 }
 
 static void FlattenedSrtReads() {
@@ -1107,7 +1122,7 @@ int main() {
 	@autoreleasepool {
 		try {
 			device = MTLCreateSystemDefaultDevice(); Check(device != nil, "Metal device unavailable");
-			FlattenedSrtReads(); ImageSampling(); StorageImageChannelMapping(); PixelInterpolation(); LocalAppendConsume(); FloatClasses(); PackFloat2x16Rtz(); Shifts64(); FormattedStores(); RawBufferBounds(); DeclaredLds(); LargeLdsEmission(); DeviceBackedLds(); DeviceBackedLds(true); SubwordLoads(); GuestAddressLoads(); DualSourceOutput(); VertexReadFirstLane();
+			StageUserData(); FlattenedSrtReads(); ImageSampling(); StorageImageChannelMapping(); PixelInterpolation(); LocalAppendConsume(); FloatClasses(); PackFloat2x16Rtz(); Shifts64(); FormattedStores(); RawBufferBounds(); DeclaredLds(); LargeLdsEmission(); DeviceBackedLds(); DeviceBackedLds(true); SubwordLoads(); GuestAddressLoads(); DualSourceOutput(); VertexReadFirstLane();
 			IndirectRectList(); LoopPhiSwap(); DiamondPhi(true); DiamondPhi(false); NestedLoops();
 			setenv("KYTY_MSL_DISPATCHER", "1", 1);
 			LoopPhiSwap(); DiamondPhi(true); DiamondPhi(false); NestedLoops();
