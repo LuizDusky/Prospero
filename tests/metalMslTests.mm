@@ -1059,6 +1059,34 @@ static void LocalAppendConsume() {
     std::puts("LDS append/consume: 6 GPU cases passed (full/partial/empty masks and wraparound)");
 }
 
+static void TrigCycles() {
+	struct Case { float turns, sine, cosine; };
+	const Case cases[] = {
+	    {0.25f, 1.0f, 0.0f}, {-0.25f, -1.0f, 0.0f}, {12.5f, 0.0f, -1.0f},
+	    {-0.0f, -0.0f, 1.0f}, {-0x1.fffffep127f, 0.0f, 1.0f},
+	};
+	for (const auto& c: cases) {
+		Fixture f;
+		auto handle = f.Buffer(0);
+		auto mem = f.Memory(0);
+		auto reg = f.Emit(0, ValueOpcode::GetUserData, {Value(IR::ScalarReg(0))});
+		auto turns = f.Emit(0, ValueOpcode::BitCastF32U32, {reg});
+		IR::PushData push {};
+		push.dwords[0] = std::bit_cast<uint32_t>(c.turns);
+		auto sine = f.Emit(0, ValueOpcode::FPSin, {turns});
+		auto cosine = f.Emit(0, ValueOpcode::FPCos, {turns});
+		f.Store(0, handle, 0, f.Emit(0, ValueOpcode::BitCastU32F32, {sine}), mem);
+		f.Store(0, handle, 4, f.Emit(0, ValueOpcode::BitCastU32F32, {cosine}), mem);
+		const auto bytes = Run(f, 32, {}, push);
+		std::array<float, 2> actual;
+		std::memcpy(actual.data(), bytes.data(), sizeof(actual));
+		Check(std::abs(actual[0] - c.sine) < 1e-6f && std::abs(actual[1] - c.cosine) < 1e-6f,
+		      "V_SIN_F32 and V_COS_F32 take angles in turns");
+		if (c.turns == 0.0f || std::abs(c.turns) >= 0x1p23f)
+			Check(std::signbit(actual[0]) == std::signbit(c.sine), "incorrect sign of zero in V_SIN_F32");
+	}
+}
+
 static void FloatClasses() {
     // sNaN, qNaN, -inf, -normal, -subnormal, -zero, +zero, +subnormal, +normal, +inf.
     const uint32_t bits[] = {0x7f800001u, 0xffc12345u, 0xff800000u, 0xbf800000u, 0x80000001u,
@@ -1122,7 +1150,7 @@ int main() {
 	@autoreleasepool {
 		try {
 			device = MTLCreateSystemDefaultDevice(); Check(device != nil, "Metal device unavailable");
-			StageUserData(); FlattenedSrtReads(); ImageSampling(); StorageImageChannelMapping(); PixelInterpolation(); LocalAppendConsume(); FloatClasses(); PackFloat2x16Rtz(); Shifts64(); FormattedStores(); RawBufferBounds(); DeclaredLds(); LargeLdsEmission(); DeviceBackedLds(); DeviceBackedLds(true); SubwordLoads(); GuestAddressLoads(); DualSourceOutput(); VertexReadFirstLane();
+			TrigCycles(); StageUserData(); FlattenedSrtReads(); ImageSampling(); StorageImageChannelMapping(); PixelInterpolation(); LocalAppendConsume(); FloatClasses(); PackFloat2x16Rtz(); Shifts64(); FormattedStores(); RawBufferBounds(); DeclaredLds(); LargeLdsEmission(); DeviceBackedLds(); DeviceBackedLds(true); SubwordLoads(); GuestAddressLoads(); DualSourceOutput(); VertexReadFirstLane();
 			IndirectRectList(); LoopPhiSwap(); DiamondPhi(true); DiamondPhi(false); NestedLoops();
 			setenv("KYTY_MSL_DISPATCHER", "1", 1);
 			LoopPhiSwap(); DiamondPhi(true); DiamondPhi(false); NestedLoops();

@@ -2741,8 +2741,20 @@ void Emitter::EmitAlu(const Inst& inst) {
 		case IR::ValueOpcode::FPRoundEven32:
 			EmitAssignment(inst, "rint(" + Expr(inst.Arg(0)) + ")");
 			return;
-		case IR::ValueOpcode::FPSin: EmitAssignment(inst, "sin(" + Expr(inst.Arg(0)) + ")"); return;
-		case IR::ValueOpcode::FPCos: EmitAssignment(inst, "cos(" + Expr(inst.Arg(0)) + ")"); return;
+		case IR::ValueOpcode::FPSin:
+		case IR::ValueOpcode::FPCos: {
+			// RDNA measures angles in turns. Reduce before doubling so large finite
+			// inputs remain integral turns and small negative phases keep their precision.
+			const auto x = Expr(inst.Arg(0));
+			const auto phase = "((" + x + " - trunc(" + x + ")) * 2.0f)";
+			if (inst.GetOpcode() == IR::ValueOpcode::FPSin) {
+				EmitAssignment(inst, "((as_type<uint>(" + x + ") & 0x7fffffffu) == 0u ? " +
+				                     x + " : sinpi(" + phase + "))");
+			} else {
+				EmitAssignment(inst, "cospi(" + phase + ")");
+			}
+			return;
+		}
 		case IR::ValueOpcode::FPExp2: EmitAssignment(inst, "exp2(" + Ftz(Expr(inst.Arg(0))) + ")"); return;
 		case IR::ValueOpcode::FPLog2: EmitAssignment(inst, "log2(" + Ftz(Expr(inst.Arg(0))) + ")"); return;
 		case IR::ValueOpcode::FPAbs32: EmitAssignment(inst, "fabs(" + Expr(inst.Arg(0)) + ")"); return;
