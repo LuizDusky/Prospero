@@ -6812,10 +6812,11 @@ void MetalRenderer::DrawIndex(uint64_t submit_id, const HW::Context& context, co
 		MetalDrawExecutor::Instance().DrawIndexed(
 		    prim_type, index_count, index_snapshot.buffer, index_snapshot.offset, idx_type,
 		    instance_count > 0 ? instance_count : 1, base_vertex, first_instance);
-	} else 	MetalDrawExecutor::Instance().DrawIndexed(
-	    prim_type, index_count,
-	    index_buffer.GetHandle(), 0, idx_type,
-	    instance_count > 0 ? instance_count : 1, base_vertex, first_instance);
+	} else {
+		MetalDrawExecutor::Instance().DrawIndexed(
+		    prim_type, index_count, index_buffer.GetHandle(), index_buffer.GetOffset(), idx_type,
+		    instance_count > 0 ? instance_count : 1, base_vertex, first_instance);
+	}
 	}
 	{
 		static std::mutex                            s_exec_mutex;

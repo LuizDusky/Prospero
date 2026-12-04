@@ -280,3 +280,17 @@ readback, 24 consecutive pixels beginning at x=2208 on rows 480 and 1200 were
 all 255 after the change. The sky was still nearly black, with stretched
 triangles across the mountain and marina. To exercise the register layout on
 a Metal device, run `bash tools/test_metal_msl.sh <build-directory>`.
+
+Native Metal sine and cosine now take angles in turns (4a392c2). An M4 GPU
+test failed on the previous translation and passed on the corrected one. In
+the World Map capture, the sky still had median RGB (3, 3, 3) in the strip
+x=350..549, y=44..56 at 960×540. The same strip in the PS5 reference had
+median RGB (219, 209, 213).
+
+Large direct index buffers wrap host memory starting at a page boundary.
+Metal draws now include the byte offset from that boundary to the guest's
+first index. The M4 trace included a 17,061-index draw at offset 8,848 and
+a 22,446-index draw at offset 6,546. With the trigonometric fix present in
+both runs, adding the index offset removed the long triangles across the
+ridge and the marina. The mountain crest, bridges and coastline now have
+recognizable silhouettes. The sky remained dark.
