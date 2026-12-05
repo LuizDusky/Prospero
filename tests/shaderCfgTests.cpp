@@ -9312,6 +9312,19 @@ void TestCfgSiblingSharedExit() {
   CheckSpirvBinaryValidates(result.spirv);
 }
 
+// Upstream KytyPS5 658374cf3c: nested else-if selections must not route-dispatch.
+void TestUpstreamElseIfChain() {
+  using namespace Libs::Graphics::ShaderRecompiler;
+  const auto sopp=[](uint32_t op,uint32_t n=0){return 0xbf800000u|(op<<16u)|n;};
+  const auto less=[](uint32_t sgpr){return 0xbf0a0000u|(130u<<8u)|sgpr;};
+  const auto move=[](uint32_t sgpr,uint32_t n){return 0xbe800300u|(sgpr<<16u)|(128u+n);};
+  const uint32_t code[]={less(0),sopp(4,6),less(1),sopp(4,2),move(2,1),sopp(2,3),move(2,2),sopp(2,1),move(2,3),sopp(1)};
+  Decoder::Program program;Decoder::DecodeProgram(code,program);
+  const auto graph=CFG::Structurize(CFG::BuildGraph(program));
+  Check(graph.failure_kind==CFG::FailureKind::None,"upstream else-if failed to structurize");
+  Check(std::ranges::count(graph.blocks,CFG::TerminatorKind::ConditionalBranch,[](const auto& b){return b.terminator.kind;})==2,"upstream else-if introduced route dispatcher");
+}
+
 void TestNewShaderRecompilerCfgNestedTailEarlyExit() {
   const uint32_t shader[] = {
       EncodeSopc(0x06, 0, 0), // preceding outer condition
@@ -15365,6 +15378,7 @@ int main(int argc,char** argv) {
   TestNativeGuardedSamplerSource();
   TestNativeDescriptorProvenancePreservesGpuSelection();
   TestCfgSiblingSharedExit();
+  TestUpstreamElseIfChain();
   TestNewShaderRecompilerCfgNestedTailEarlyExit();
   TestNewShaderRecompilerCfgSharedReturnAfterNestedSelections();
   TestNewShaderRecompilerCfgAlternatingSharedReturns();

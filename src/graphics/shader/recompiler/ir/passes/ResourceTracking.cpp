@@ -13,6 +13,7 @@
 #include <span>
 #include <tuple>
 #include <utility>
+#include <unordered_map>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 namespace {
@@ -687,6 +688,18 @@ private:
 					CollectScalarRead(Value(&inst), inst.Flags<MemoryFlags>().pc);
 			}
 		}
+        // KytyPS5 008da5fee4: index direct descriptor words by scalar read.
+        // Preserve the old scan for identity/forwarded values which can change
+        // their resolution when users are retargeted during flattening.
+        std::unordered_multimap<const Inst*,Value*> read_dwords;
+        std::vector<Value*> forwarded_dwords;
+        for(auto& entry:m_resolved_handles)for(uint32_t word=0;word<entry.source.dword_count;++word) {
+            auto& dword=entry.source.dwords[word];
+            auto* inst=dword.Resolve().TryInstruction();
+            if(!inst)continue;
+            if(dword.TryInstruction()==inst)read_dwords.emplace(inst,&dword);
+            else forwarded_dwords.push_back(&dword);
+        }
 		for (auto* read: m_scalar_reads) {
 			const auto flags = read->Flags<MemoryFlags>();
 			auto& memory = m_program.memory_info[flags.index];
@@ -721,11 +734,9 @@ private:
 			    {resource, Value(slot)}, read->Flags<uint64_t>()));
 			const auto uses = read->Uses();
 			for (const auto& use: uses) use.user->SetArg(use.operand, flat);
-			for (auto& entry: m_resolved_handles) {
-				for (uint32_t word = 0; word < entry.source.dword_count; ++word)
-					if (entry.source.dwords[word].Resolve() == Value(read))
-						entry.source.dwords[word] = flat;
-			}
+            for(auto [it,end]=read_dwords.equal_range(read);it!=end;++it)
+                if(it->second->Resolve()==Value(read))*it->second=flat;
+            for(auto* word:forwarded_dwords)if(word->Resolve()==Value(read))*word=flat;
 			for (auto& info: m_program.block_info) {
 				if (info.condition.Resolve() == Value(read)) info.condition = flat;
 				if (info.indirect_target.Resolve() == Value(read)) info.indirect_target = flat;
