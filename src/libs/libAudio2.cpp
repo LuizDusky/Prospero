@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -192,6 +193,13 @@ struct AudioOut2ContextState {
 	uint64_t               last_update = 0;
 };
 
+// Object ports share a stereo fallback until spatial speaker rendering is available.
+struct AudioOut2ObjectBus {
+	int handle;
+	explicit AudioOut2ObjectBus(int value): handle(value) {}
+	~AudioOut2ObjectBus() { AudioInternal::AudioOutClose(handle); }
+};
+
 struct AudioOut2PortStateEntry {
 	bool                   used          = false;
 	AudioOut2PortHandle    handle        = 0;
@@ -203,6 +211,7 @@ struct AudioOut2PortStateEntry {
 	uint32_t               samples_num   = 512;
 	AudioInternal::Format  audio_format  = AudioInternal::Format::Unknown;
 	int                    audio_handle  = 0;
+	std::shared_ptr<AudioOut2ObjectBus> object_bus;
 	std::vector<uint8_t>   pcm_data;
 };
 
@@ -375,6 +384,29 @@ static bool audioout2_context_has_queueable_device(AudioOut2ContextHandle ctx) {
 	return false;
 }
 
+static void audioout2_mix_object(const AudioOut2PortStateEntry& port, std::vector<float>& stereo) {
+	const auto channels = audioout2_data_format_channels(port.data_format);
+	const bool signed16 = (port.data_format & 0x7fu) == 1;
+	stereo.resize(static_cast<size_t>(port.samples_num) * 2);
+	for (size_t i = 0; i < static_cast<size_t>(port.samples_num) * channels; ++i) {
+		float value;
+		if (signed16) {
+			int16_t sample;
+			std::memcpy(&sample, port.pcm_data.data() + i * sizeof(sample), sizeof(sample));
+			value = sample / 32768.0f;
+		} else {
+			std::memcpy(&value, port.pcm_data.data() + i * sizeof(value), sizeof(value));
+		}
+		if (channels == 1) {
+			constexpr float center_gain = 0.70710678f;
+			stereo[2 * i] += value * center_gain;
+			stereo[2 * i + 1] += value * center_gain;
+		} else {
+			stereo[i] += value;
+		}
+	}
+}
+
 static void audioout2_queue_context_audio(AudioOut2ContextHandle ctx, bool blocking) {
 	// The backend consumes the buffers synchronously, but can block while pacing SDL's queue.
 	// Keep both PCM storage and port handles alive until it returns.
@@ -385,11 +417,16 @@ static void audioout2_queue_context_audio(AudioOut2ContextHandle ctx, bool block
 	mixed.reserve(AudioInternal::OUT_PORTS_MAX);
 
 	Common::LockGuard lock(g_audioout2_port_mutex);
+	std::unordered_map<int, std::vector<float>> object_mixes;
 	bool tapped = false;
 	const bool tap_enabled = !Ajm::AjmAt9TapDisabled();
 	for (const auto& state: g_audioout2_ports) {
 		if (!state.used || state.context != ctx || state.audio_handle <= 0 ||
 			state.pcm_data.empty() || params.size() >= AudioInternal::OUT_PORTS_MAX) {
+			continue;
+		}
+		if (state.object_bus) {
+			audioout2_mix_object(state, object_mixes[state.audio_handle]);
 			continue;
 		}
 		const uint8_t* pcm      = state.pcm_data.data();
@@ -408,6 +445,12 @@ static void audioout2_queue_context_audio(AudioOut2ContextHandle ctx, bool block
 		params.push_back(AudioInternal::OutputParam {state.audio_handle, pcm});
 	}
 
+	for (auto& [handle, stereo]: object_mixes) {
+		for (float& sample: stereo) {
+			sample = std::clamp(sample, -1.0f, 1.0f);
+		}
+		params.push_back({handle, stereo.data()});
+	}
 	if (!params.empty()) {
 		(void)AudioInternal::AudioOutOutputs(params.data(), static_cast<uint32_t>(params.size()),
 		                                     blocking);
@@ -512,7 +555,7 @@ int KYTY_SYSV_ABI AudioOut2ContextDestroy(AudioOut2ContextHandle ctx) {
 	g_audioout2_port_mutex.Lock();
 	for (auto& port_state: g_audioout2_ports) {
 		if (port_state.used && port_state.context == ctx) {
-			if (port_state.audio_handle > 0 && audio_handles_num < audio_handles.size()) {
+			if (!port_state.object_bus && port_state.audio_handle > 0 && audio_handles_num < audio_handles.size()) {
 				audio_handles[audio_handles_num++] = port_state.audio_handle;
 			}
 			port_state = AudioOut2PortStateEntry {};
@@ -668,7 +711,23 @@ int KYTY_SYSV_ABI AudioOut2PortCreate(AudioOut2ContextHandle ctx, const AudioOut
 	g_audioout2_port_mutex.Lock();
 	const bool reserved = port_state->used && port_state->handle == next_port;
 	if (reserved) {
-		port_state->audio_handle = audio_handle;
+		if (audioout2_port_type_is_object(params->port_type) &&
+		    audio_format != AudioInternal::Format::Unknown &&
+		    audioout2_data_format_channels(params->data_format) <= 2) {
+			for (const auto& peer: g_audioout2_ports) {
+				if (peer.object_bus && peer.context == ctx && peer.user == params->user_handle &&
+				    peer.port_type == params->port_type && peer.sampling_freq == params->sampling_freq) {
+					port_state->object_bus = peer.object_bus;
+					break;
+				}
+			}
+			if (!port_state->object_bus) {
+				int handle = AudioInternal::AudioOutOpen(audio_type, samples_num, params->sampling_freq,
+				                                         AudioInternal::Format::FloatStereo);
+				if (handle > 0) port_state->object_bus = std::make_shared<AudioOut2ObjectBus>(handle);
+			}
+		}
+		port_state->audio_handle = port_state->object_bus ? port_state->object_bus->handle : audio_handle;
 	}
 	g_audioout2_port_mutex.Unlock();
 	if (!reserved) {
@@ -698,7 +757,7 @@ int KYTY_SYSV_ABI AudioOut2PortDestroy(AudioOut2PortHandle port) {
 	int audio_handle = 0;
 	g_audioout2_port_mutex.Lock();
 	if (auto* state = audioout2_find_port_locked(port); state != nullptr) {
-		audio_handle = state->audio_handle;
+		audio_handle = state->object_bus ? 0 : state->audio_handle;
 		*state       = AudioOut2PortStateEntry {};
 	}
 	g_audioout2_port_mutex.Unlock();
