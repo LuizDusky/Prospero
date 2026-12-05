@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/cpWriteTrace.h"
+#include "graphics/guest_gpu/command_processor/pm4WriteCandidates.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/presentation/traceWindow.h"
 #if defined(__APPLE__)
@@ -374,6 +375,46 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 	done.acquire();
 }
 
+static bool Pm4ProvenanceEnabled() {
+    static const bool enabled = [] {
+        const char* value=std::getenv("KYTY_PM4_PROVENANCE");
+        return value && value[0]=='1';
+    }();
+    return enabled;
+}
+
+Pm4Execution::TraceEntry Pm4Execution::Capture(std::span<const uint32_t> commands) {
+    TraceEntry entry{};
+    entry.address=reinterpret_cast<uint64_t>(commands.data());
+    entry.dwords=static_cast<uint32_t>(commands.size());
+    entry.prefix_count=static_cast<uint32_t>(std::min(commands.size(),entry.prefix.size()));
+    if(entry.prefix_count)
+        entry.readable=Libs::LibKernel::Memory::TryReadBacking(entry.address,entry.prefix.data(),entry.prefix_count*sizeof(uint32_t));
+    return entry;
+}
+
+void Pm4Execution::DumpTrace(uint64_t submit_id,uint32_t offset) const {
+    std::fprintf(stderr,"[Pm4Provenance] submit=%llu queue=%u offset=%u stack=%zu transitions=%u\n",
+        (unsigned long long)submit_id,m_trace_queue,offset,m_buffer_stack.size(),m_indirect_count);
+    const auto print=[](const char* label,const TraceEntry& e) {
+        std::fprintf(stderr,"[Pm4Provenance] %s addr=0x%llx dw=%u readable=%d parent=0x%llx+%u chain=%d prefix=",
+            label,(unsigned long long)e.address,e.dwords,e.readable,(unsigned long long)e.parent_address,e.parent_offset,e.chain);
+        if(e.readable)for(uint32_t i=0;i<e.prefix_count;++i)std::fprintf(stderr," %08x",e.prefix[i]);
+        if(e.parent_count){std::fprintf(stderr," parent_words=");for(uint32_t i=0;i<e.parent_count;++i)std::fprintf(stderr," %08x",e.parent[i]);}
+        std::fprintf(stderr,"\n");
+    };
+    print("enqueue",m_submitted);print("root-fetch",m_initial_fetch);
+    const uint32_t count=std::min<uint32_t>(m_indirect_count,m_indirect_history.size());
+    for(uint32_t i=m_indirect_count-count;i<m_indirect_count;++i)print("indirect-fetch",m_indirect_history[i%m_indirect_history.size()]);
+    for(const auto& cursor:m_buffer_stack) {
+        if(!m_root_snapshot.Words().empty() && cursor.commands.data()==m_root_snapshot.Words().data()) {
+            print("active-owned-root",m_submitted);
+            std::fprintf(stderr,"[Pm4Provenance] owned cursor words remain immutable\n");
+        } else print("active-backing",Capture(cursor.commands));
+        std::fprintf(stderr,"[Pm4Provenance] active cursor offset=%u\n",cursor.offset_dw);
+    }
+}
+
 void GuestGpu::Submit(std::span<const uint32_t> draw_commands,
                       std::span<const uint32_t> constant_commands) {
 	if (draw_commands.empty()) {
@@ -384,6 +425,12 @@ void GuestGpu::Submit(std::span<const uint32_t> draw_commands,
 	submission.queue_id          = 0;
 	submission.commands          = draw_commands;
 	submission.constant_commands = constant_commands;
+    if(Pm4ProvenanceEnabled()) {
+        submission.command_execution.m_submitted=Pm4Execution::Capture(draw_commands);
+        submission.constant_execution.m_submitted=Pm4Execution::Capture(constant_commands);
+        submission.command_execution.m_trace_queue=0;
+        submission.constant_execution.m_trace_queue=0;
+    }
 	Enqueue(std::move(submission));
 }
 
@@ -397,6 +444,31 @@ void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands)
 	submission.type     = SubmissionType::Compute;
 	submission.queue_id = 1 + compute_queue;
 	submission.commands = commands;
+    // The observed corruption was in a CPU-submitted compute root, not an
+    // indirect command buffer. Limit this experiment to that submission class.
+    static const bool snapshot_roots = [] {
+        const char* value=std::getenv("KYTY_PM4_SNAPSHOT_COMPUTE_ROOT");
+        return value && value[0]=='1';
+    }();
+    if(snapshot_roots) {
+        submission.command_execution.m_submitted.address=reinterpret_cast<uint64_t>(commands.data());
+        if(!submission.command_execution.m_root_snapshot.Capture(commands,Libs::LibKernel::Memory::TryReadBacking)) {
+            static std::atomic<uint32_t> rejected{0};
+            if(rejected.fetch_add(1)<24) std::fprintf(stderr,"[Pm4Snapshot] live root retained: invalid initial header, unavailable backing or over budget addr=0x%llx dw=%zu queue=%u\n",
+                (unsigned long long)reinterpret_cast<uint64_t>(commands.data()),commands.size(),submission.queue_id);
+        }
+    }
+    if(Pm4ProvenanceEnabled()) {
+        auto& exec=submission.command_execution;
+        exec.m_submitted=Pm4Execution::Capture(commands);
+        const auto owned=exec.m_root_snapshot.Words();
+        if(!owned.empty()) {
+            exec.m_submitted.readable=true;
+            exec.m_submitted.prefix_count=std::min(owned.size(),exec.m_submitted.prefix.size());
+            std::copy_n(owned.data(),exec.m_submitted.prefix_count,exec.m_submitted.prefix.begin());
+        }
+        exec.m_trace_queue=submission.queue_id;
+    }
 	Enqueue(std::move(submission));
 }
 
@@ -1377,7 +1449,30 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 	EXIT_IF(g_current_execution != nullptr);
 	EXIT_IF(commands.size() > UINT32_MAX);
 	if (execution.m_buffer_stack.empty() && !commands.empty()) {
-		execution.m_buffer_stack.push_back({commands});
+        const auto root=execution.m_root_snapshot.Fetch(commands);
+        execution.m_buffer_stack.push_back({root});
+        if(Pm4ProvenanceEnabled()) {
+            execution.m_initial_fetch=Pm4Execution::Capture(commands);
+            execution.m_indirect_count=0;
+            if(root.data()!=commands.data()) {
+                static uint64_t owned_count=0, changed_count=0;
+                ++owned_count;
+                const auto& submitted=execution.m_submitted;
+                const auto& live=execution.m_initial_fetch;
+                const bool changed=live.readable && submitted.readable && live.prefix!=submitted.prefix;
+                if(changed) {
+                    ++changed_count;
+                    if(changed_count<=24 || (changed_count&(changed_count-1))==0) {
+                        std::fprintf(stderr,"[Pm4Snapshot] preserved changed root submit=%llu queue=%u addr=0x%llx dw=%zu submitted=%08x live=%08x changed_total=%llu\n",
+                            (unsigned long long)GetSubmitId(),execution.m_trace_queue,(unsigned long long)submitted.address,
+                            root.size(),submitted.prefix[0],live.prefix[0],(unsigned long long)changed_count);
+                        DumpPm4WriteCandidates(submitted.address,commands.size_bytes());
+                    }
+                }
+                if(owned_count%2000==0) std::fprintf(stderr,"[Pm4Snapshot] owned=%llu changed_prefix=%llu\n",
+                    (unsigned long long)owned_count,(unsigned long long)changed_count);
+            }
+        }
 	}
 	execution.m_suspended     = false;
 	execution.m_made_progress = false;
@@ -1448,6 +1543,21 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			continue;
 		}
 
+        // Never interpret a float/data word as a TYPE3 command or let an
+        // incomplete packet reach a handler. Do not search forward for a
+        // plausible header: that would silently discard required GPU work.
+        if ((packet_header>>30u)!=3u || KYTY_PM4_LEN(packet_header)>remaining_dw) {
+            if (Pm4ProvenanceEnabled()) execution.DumpTrace(GetSubmitId(),cursor.offset_dw);
+            const bool owned=!execution.m_root_snapshot.Words().empty() && cursor.commands.data()==execution.m_root_snapshot.Words().data();
+            const auto addr=execution.m_root_snapshot.GuestBase(cursor.commands,execution.m_submitted.address)+uint64_t(cursor.offset_dw)*4u;
+            std::fprintf(stderr,"[Pm4Provenance] invalid header=%08x guest=0x%llx remaining=%u owned=%d gpu_dirty_prefix=%d\n",
+                packet_header,(unsigned long long)addr,remaining_dw,owned,m_renderer.GetBufferCache().HasGpuDirtyBytes(addr,4));
+            DumpPm4WriteCandidates(addr,uint64_t(remaining_dw)*4u);
+            std::fprintf(stderr,"[Pm4Provenance] fetched words:");
+            for(uint32_t i=0;i<std::min(remaining_dw,16u);++i)std::fprintf(stderr," %08x",packet[i]);
+            std::fprintf(stderr,"\n");
+            EXIT("invalid PM4 header or truncated packet: header=%08x remaining=%u\n",packet_header,remaining_dw);
+        }
 		EXIT_NOT_IMPLEMENTED(remaining_dw < 2);
 
 		if (GraphicsRunDebugDumpEnabled()) {
@@ -1486,6 +1596,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		auto handler = g_cp_op_func[opcode];
 
 		if (handler == nullptr) {
+            if(Pm4ProvenanceEnabled()) execution.DumpTrace(GetSubmitId(),cursor.offset_dw);
 			static std::atomic<uint32_t> s_unknown_pm4 {0};
 			if (s_unknown_pm4.fetch_add(1) < 20) {
 				std::fprintf(stderr, "[PM4] unknown opcode=0x%02x", opcode);
@@ -1509,6 +1620,15 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			     total_dw - remaining_dw, packet_header);
 		}
 
+        // Save the parent before invoking a handler that may yield or change memory.
+        Pm4Execution::TraceEntry origin{};
+        const bool record_parent=Pm4ProvenanceEnabled() && opcode==Pm4::IT_INDIRECT_BUFFER;
+        if(record_parent) {
+            origin.parent_address=execution.m_root_snapshot.GuestBase(cursor.commands,execution.m_submitted.address);
+            origin.parent_offset=cursor.offset_dw;
+            origin.parent_count=std::min<uint32_t>(std::min(KYTY_PM4_LEN(packet_header),remaining_dw),origin.parent.size());
+            std::copy_n(packet,origin.parent_count,origin.parent.begin());
+        }
 		const auto packet_dw =
 		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
 		EXIT_IF(packet_dw > remaining_dw);
@@ -1518,6 +1638,15 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		cursor.offset_dw += packet_dw;
 		execution.m_made_progress = true;
 		if (!execution.m_next_buffer.empty()) {
+            if(Pm4ProvenanceEnabled()) {
+                auto entry=Pm4Execution::Capture(execution.m_next_buffer);
+                entry.parent_address=origin.parent_address;
+                entry.parent_offset=origin.parent_offset;
+                entry.parent_count=origin.parent_count;
+                entry.parent=origin.parent;
+                entry.chain=execution.m_chain;
+                execution.m_indirect_history[execution.m_indirect_count++ % execution.m_indirect_history.size()]=entry;
+            }
 			// Chains and taken branches reuse the fetcher; only calls retain a return cursor.
 			if (execution.m_chain) {
 				cursor = {execution.m_next_buffer};

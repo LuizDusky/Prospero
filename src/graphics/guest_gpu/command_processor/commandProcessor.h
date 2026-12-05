@@ -3,9 +3,11 @@
 
 #include "common/assert.h"
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/guest_gpu/command_processor/pm4RootSnapshot.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -28,7 +30,23 @@ public:
 	[[nodiscard]] bool MadeProgress() const noexcept { return m_made_progress; }
 
 private:
-	friend class CommandProcessor;
+    friend class GuestGpu;
+    friend class CommandProcessor;
+    struct TraceEntry {
+        uint64_t address=0, parent_address=0;
+        uint32_t dwords=0, parent_offset=0, prefix_count=0, parent_count=0;
+        bool readable=false, chain=false;
+        std::array<uint32_t,8> prefix{};
+        std::array<uint32_t,14> parent{};
+    };
+    Pm4RootSnapshot m_root_snapshot;
+    TraceEntry m_submitted{};
+    TraceEntry m_initial_fetch{};
+    std::array<TraceEntry,16> m_indirect_history{};
+    uint32_t m_indirect_count=0;
+    uint32_t m_trace_queue=UINT32_MAX;
+    static TraceEntry Capture(std::span<const uint32_t> commands);
+    void DumpTrace(uint64_t submit_id, uint32_t offset) const;
 
 	struct BufferCursor {
 		std::span<const uint32_t> commands;

@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/metal/metalTiling.h"
 #include "graphics/host_gpu/metal/metalAddressSpace.h"
 #include "graphics/guest_gpu/tile.h"
+#include "graphics/guest_gpu/command_processor/pm4WriteCandidates.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
@@ -7773,6 +7774,9 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 					// allocation actually covers from this offset, or an in-shader access faults on the GPU.
 					const size_t avail = static_cast<size_t>([alloc.buffer length]) - alloc.offset;
 					sizes[b] = static_cast<uint32_t>(std::min<size_t>(sizes[b], avail));
+                    if(b<buffer_program.info.buffers.size() && buffer_program.info.buffers[b].written) {
+                        RecordPm4WriteCandidate(addr,sizes[b],buffer_program.guest_hash,cs_hash,submit_id,static_cast<uint32_t>(b));
+                    }
 				}
 				if (word_trace.id != 0 && b == word_trace.slot) {
 					uint32_t words[4] {};

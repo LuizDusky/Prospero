@@ -450,6 +450,10 @@ endfunction()
 
 add_kyty_full_emulator_test(shader_cfg_tests "${KYTY_TESTS_DIR}/shaderCfgTests.cpp")
 
+add_executable(pm4_root_snapshot_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/Pm4RootSnapshotTests.cpp")
+target_include_directories(pm4_root_snapshot_tests PRIVATE "${KYTY_SOURCE_DIR}")
+target_compile_features(pm4_root_snapshot_tests PRIVATE cxx_std_20)
+
 add_executable(shader_optimizer_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ShaderOptimizerTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/backend/spirv/SpirvOptimizer.cpp"
@@ -682,6 +686,7 @@ if(BUILD_TESTING)
 	set_tests_properties(emulator_present_mode_invalid PROPERTIES WILL_FAIL TRUE)
 	add_test(NAME ime_dialog COMMAND $<TARGET_FILE:ime_dialog_tests>)
 	add_test(NAME shader_cfg COMMAND $<TARGET_FILE:shader_cfg_tests>)
+	add_test(NAME pm4_root_snapshot COMMAND $<TARGET_FILE:pm4_root_snapshot_tests>)
 	add_test(NAME shader_optimizer COMMAND $<TARGET_FILE:shader_optimizer_tests>)
 	add_test(NAME scalar_provenance COMMAND $<TARGET_FILE:scalar_provenance_tests>)
 	add_test(NAME image_page_table COMMAND $<TARGET_FILE:image_page_table_tests>)
