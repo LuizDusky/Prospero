@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/metal/metalEnv.h"
+#include "graphics/host_gpu/metal/metalCompileStatus.h"
 #include "graphics/host_gpu/metal/metalShader.h"
 #include "graphics/host_gpu/metal/metalShaderAbi.h"
 #include "graphics/host_gpu/metal/metalShaderCache.h"
@@ -17,6 +18,14 @@
 #include <sstream>
 #include <regex>
 #include <xxhash.h>
+#include <CommonCrypto/CommonDigest.h>
+#include <sys/sysctl.h>
+#include <sys/wait.h>
+#include <spawn.h>
+#include <crt_externs.h>
+#include <unistd.h>
+#include <filesystem>
+#include <cerrno>
 
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
@@ -368,6 +377,26 @@ static void ApplyPsProbe(std::string& msl, uint64_t hash) {
 	}
 }
 
+// The emitter adds this marker only when a shader requires device-scope
+// coherent memory. Keep ordinary sources and their persistent libraries at 3.0.
+static constexpr std::string_view kMslDeviceCoherence32Marker = "// KYTY_MSL_DEVICE_COHERENCE_3_2";
+
+static bool MslNeedsDeviceCoherence32(std::string_view source) {
+    return source.find(kMslDeviceCoherence32Marker) != std::string_view::npos;
+}
+
+static bool ApplyMslLanguageVersion(MTLCompileOptions* opts, std::string_view source,
+                                    std::string* error) {
+    opts.languageVersion = MTLLanguageVersion3_0;
+    if (!MslNeedsDeviceCoherence32(source)) return true;
+    if (@available(macOS 15.0, *)) {
+        opts.languageVersion = MTLLanguageVersion3_2;
+        return true;
+    }
+    if (error) *error = "MSL 3.2 device coherence requires macOS 15 or newer";
+    return false;
+}
+
 // GCN shaders rely on IEEE semantics (inf/NaN propagation, 0*inf, x/0); Metal's default fast-math lets the compiler assume
 // they never occur. KYTY_MSL_MATH=fast|relaxed overrides the default (safe).
 static void ApplyMslMathMode(MTLCompileOptions* opts) {
@@ -517,7 +546,7 @@ void MetalShaderManager::ClearCache() {
 
 // MSL disk cache key: schema version (bump when translator/sanitizer output changes) and
 // probe mode, so stale or probed entries are never reused across builds or experiments.
-static constexpr const char* kMslCacheSchema = "msl-s5";
+static constexpr const char* kMslCacheSchema = "msl-s7";
 
 static bool MslDiskCacheDisabled() {
 	return KYTY_ENV("KYTY_MSL_ONLY") != nullptr ||
@@ -580,16 +609,17 @@ id<MTLFunction> MetalShaderManager::GetFunction(uint64_t hash) {
 				device = MetalContext::Instance().GetDevice();
 			}
 			MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-#if defined(MTLLanguageVersion4_0)
-			opts.languageVersion = MTLLanguageVersion4_0;
-#elif defined(MTLLanguageVersion3_2)
-			opts.languageVersion = MTLLanguageVersion3_2;
-#else
-			opts.languageVersion = MTLLanguageVersion3_0;
-#endif
+            std::string language_error;
+            if (!ApplyMslLanguageVersion(opts, source_str.UTF8String, &language_error)) {
+                std::fprintf(stderr, "[MetalShaderManager] Cannot load MSL 0x%016llx: %s\n",
+                    (unsigned long long)hash, language_error.c_str());
+                return nil;
+            }
 			ApplyMslMathMode(opts);
 			NSError* err = nil;
+			CompileActivity compiling(CompileKind::Shader);
 			id<MTLLibrary> lib = [device newLibraryWithSource:source_str options:opts error:&err];
+			compiling.Finish(lib != nil);
 			if (lib) {
 				id<MTLFunction> fn = [lib newFunctionWithName:@"main0"];
 				if (!fn) {
@@ -873,20 +903,17 @@ MetalShaderCompileResult MetalShaderManager::CompileSpirvToFunction(
 		}
 
 		MTLCompileOptions* compile_options = [[MTLCompileOptions alloc] init];
-#if defined(MTLLanguageVersion4_0)
-		compile_options.languageVersion    = MTLLanguageVersion4_0;
-#elif defined(MTLLanguageVersion3_2)
-		compile_options.languageVersion    = MTLLanguageVersion3_2;
-#else
-		compile_options.languageVersion    = MTLLanguageVersion3_0;
-#endif
+        if (!ApplyMslLanguageVersion(compile_options, result.msl_source, &result.error_log))
+            return result;
 		ApplyMslMathMode(compile_options);
 
 		NSError*  error      = nil;
 		NSString* source_str = [NSString stringWithUTF8String:result.msl_source.c_str()];
 		DumpMslSource(source_str, shader_hash);
+		CompileActivity compiling(CompileKind::Shader);
 		id<MTLLibrary> library =
 		    [device newLibraryWithSource:source_str options:compile_options error:&error];
+		compiling.Finish(library != nil);
 		if (!library) {
 			result.error_log =
 			    error ? [[error localizedDescription] UTF8String] : "Library compilation failed";
@@ -939,6 +966,98 @@ MetalShaderCompileResult MetalShaderManager::CompileSpirvToFunction(
 	result.error_log = "Compiled without Objective-C support";
 	return result;
 #endif
+}
+
+// Independent of the legacy MTLBinaryArchive path (which is unsafe on some
+// drivers). Store final, exact MSL and optionally compile a persistent AIR
+// library using the installed Metal toolchain, with matching language/math
+// options. A content address, OS build and explicit schema prevent stale
+// native shader variants from sharing a library. Pipeline creation is still
+// performed by Metal for the actual GPU and pipeline descriptor.
+struct NativeLibraryPaths {
+    NSString* source=nil;
+    NSString* binary=nil;
+    const char* compiler_standard=nullptr;
+};
+static NativeLibraryPaths GetNativeLibraryPaths(std::string_view source,MTLCompileOptions* options) {
+    const char* root=KYTY_ENV("KYTY_METAL_NATIVE_CACHE_DIR");
+    const char* math=KYTY_ENV("KYTY_MSL_MATH");
+    if(!root || !*root || (math && std::string_view(math)!="safe") ||
+       KYTY_ENV("KYTY_MSL_NO_DISK_CACHE") || KYTY_ENV("KYTY_PS_PROBE") ||
+       KYTY_ENV("KYTY_VS_PROBE") || KYTY_ENV("KYTY_MESH_CAPTURE_HASH") ||
+       KYTY_ENV("KYTY_MSL_PS_RED") || KYTY_ENV("KYTY_MSL_CS_RED") ||
+       source.size()>UINT32_MAX)return {};
+    const bool coherent32=MslNeedsDeviceCoherence32(source);
+    if(coherent32) {
+        if(@available(macOS 15.0,*)) {
+            if(options.languageVersion!=MTLLanguageVersion3_2)return {};
+        } else return {};
+    } else if(options.languageVersion!=MTLLanguageVersion3_0)return {};
+    char os[128]{};size_t size=sizeof(os);
+    if(sysctlbyname("kern.osversion",os,&size,nullptr,0)!=0 || !os[0])return {};
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(source.data(),static_cast<CC_LONG>(source.size()),digest);
+    char hex[2*CC_SHA256_DIGEST_LENGTH+1]{};
+    for(unsigned i=0;i<sizeof(digest);++i)std::snprintf(hex+2*i,3,"%02x",digest[i]);
+    NSString* profile=coherent32?@"native-metal32-safe-v1":@"native-metal3-safe-v1";
+    auto dir=[NSString stringWithFormat:@"%s/%@/%s",root,profile,os];
+    if(![[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil])return {};
+    auto stem=[dir stringByAppendingPathComponent:@(hex)];
+    return {[stem stringByAppendingString:@".metal"],[stem stringByAppendingString:@".metallib"],
+            coherent32?"-std=metal3.2":"-std=metal3.0"};
+}
+
+static bool RecordNativeSource(const NativeLibraryPaths& paths,std::string_view source) {
+    if(!paths.source)return false;
+    NSData* exact=[NSData dataWithBytes:source.data() length:source.size()];
+    auto saved=[NSData dataWithContentsOfFile:paths.source];
+    if(saved && [saved isEqualToData:exact])return true;
+    return [exact writeToFile:paths.source atomically:YES];
+}
+static id<MTLLibrary> LoadNativeLibrary(id<MTLDevice> device,const NativeLibraryPaths& paths,std::string_view source) {
+    if(!paths.binary || ![[NSFileManager defaultManager] fileExistsAtPath:paths.binary])return nil;
+    NSData* saved=[NSData dataWithContentsOfFile:paths.source];
+    if(!saved || saved.length!=source.size() || std::memcmp(saved.bytes,source.data(),source.size()))return nil;
+    NSError* err=nil;
+    auto lib=[device newLibraryWithURL:[NSURL fileURLWithPath:paths.binary] error:&err];
+    if(!lib) {
+        static std::atomic<unsigned> failures{0};
+        if(failures.fetch_add(1)<10)std::fprintf(stderr,"[NativeLibraryCache] invalid library, using source: %s\n",err?err.localizedDescription.UTF8String:"unknown");
+    }
+    return lib;
+}
+
+// Optional first-use binary population. This does not compile both ways:
+// the offline tool's library is used directly on success, otherwise the
+// ordinary Metal API remains the fallback. For a fast cold run, omit BUILD
+// and precompile recorded sources between sessions with the supplied script.
+static id<MTLLibrary> BuildNativeLibrary(id<MTLDevice> device,const NativeLibraryPaths& paths,std::string_view source) {
+    const char* build=KYTY_ENV("KYTY_METAL_NATIVE_CACHE_BUILD");
+    const char* compiler=KYTY_ENV("KYTY_METAL_NATIVE_COMPILER");
+    const char* sdk=KYTY_ENV("KYTY_METAL_NATIVE_SDK");
+    if(!paths.binary || !paths.compiler_standard || !build || std::string_view(build)!="1" ||
+       !compiler || !sdk || compiler[0]!='/' || sdk[0]!='/' ||
+       access(compiler,X_OK)!=0 || !RecordNativeSource(paths,source))return nil;
+    static std::atomic<uint64_t> serial{0};
+    NSString* temp=[NSString stringWithFormat:@"%@.%d.%llu.tmp.metallib",paths.binary,getpid(),(unsigned long long)serial.fetch_add(1)];
+    std::vector<std::string> args{compiler,"-isysroot",sdk,paths.compiler_standard,"-fmetal-math-mode=safe",
+        "-fmetal-math-fp32-functions=precise","-w",paths.source.fileSystemRepresentation,"-o",temp.fileSystemRepresentation};
+    std::vector<char*> argv;
+    for(auto& a:args)argv.push_back(a.data());argv.push_back(nullptr);
+    pid_t pid=0;
+    // Compiler stderr is inherited for useful diagnostics; no shell is used.
+    if(posix_spawn(&pid,compiler,nullptr,nullptr,argv.data(),*_NSGetEnviron())!=0)return nil;
+    int status=0;pid_t waited;
+    do{waited=waitpid(pid,&status,0);}while(waited<0&&errno==EINTR);
+    if(waited!=pid || !WIFEXITED(status) || WEXITSTATUS(status)!=0) {
+        [[NSFileManager defaultManager] removeItemAtPath:temp error:nil];return nil;
+    }
+    NSError* err=nil;
+    auto lib=[device newLibraryWithURL:[NSURL fileURLWithPath:temp] error:&err];
+    if(!lib || std::rename(temp.fileSystemRepresentation,paths.binary.fileSystemRepresentation)!=0) {
+        [[NSFileManager defaultManager] removeItemAtPath:temp error:nil];return nil;
+    }
+    return lib;
 }
 
 MetalShaderCompileResult MetalShaderManager::CompileMslToFunction(
@@ -1046,22 +1165,36 @@ MetalShaderCompileResult MetalShaderManager::CompileMslToFunction(
 		}
 
 		MTLCompileOptions* compile_options = [[MTLCompileOptions alloc] init];
-#if defined(MTLLanguageVersion4_0)
-		compile_options.languageVersion = MTLLanguageVersion4_0;
-#elif defined(MTLLanguageVersion3_2)
-		compile_options.languageVersion = MTLLanguageVersion3_2;
-#else
-		compile_options.languageVersion = MTLLanguageVersion3_0;
-#endif
 		ApplyMslMathMode(compile_options);
 
 		NSError*  error      = nil;
 		// Pixel shader probes (KYTY_PS_PROBE) rewrite the entry returns of natively emitted MSL as well.
 		ApplyPsProbe(result.msl_source, shader_hash);
+        if (!ApplyMslLanguageVersion(compile_options, result.msl_source, &result.error_log))
+            return result;
 		NSString* source_str = [NSString stringWithUTF8String:result.msl_source.c_str()];
 		DumpMslSource(source_str, shader_hash);
-		id<MTLLibrary> library =
-		    [device newLibraryWithSource:source_str options:compile_options error:&error];
+        const auto paths=GetNativeLibraryPaths(result.msl_source,compile_options);
+		CompileActivity compiling(CompileKind::Shader);
+        id<MTLLibrary> library=LoadNativeLibrary(device,paths,result.msl_source);
+        static std::atomic<uint64_t> hits{0},built{0},sources{0};
+        if(library) {
+            const auto count=++hits;
+            if(count<=10 || count%50==0)std::fprintf(stderr,"[NativeLibraryCache] hit=%llu hash=%016llx\n",(unsigned long long)count,(unsigned long long)shader_hash);
+        } else {
+            library=BuildNativeLibrary(device,paths,result.msl_source);
+            if(library) {
+                const auto count=++built;
+                if(count<=10 || count%50==0)std::fprintf(stderr,"[NativeLibraryCache] built=%llu hash=%016llx\n",(unsigned long long)count,(unsigned long long)shader_hash);
+            } else {
+                library=[device newLibraryWithSource:source_str options:compile_options error:&error];
+                if(library && RecordNativeSource(paths,result.msl_source)) {
+                    const auto count=++sources;
+                    if(count<=10 || count%100==0)std::fprintf(stderr,"[NativeLibraryCache] source=%llu hash=%016llx\n",(unsigned long long)count,(unsigned long long)shader_hash);
+                }
+            }
+        }
+		compiling.Finish(library != nil);
 		if (!library) {
 			result.error_log = error ? [[error localizedDescription] UTF8String]
 			                         : "MSL library compilation failed";

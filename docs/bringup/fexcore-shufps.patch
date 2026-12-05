@@ -1,0 +1,39 @@
+From 604f0188fe1881ce1b9c1d884ca9ab0f2f63aec2 Mon Sep 17 00:00:00 2001
+From: K1r0h <micgaliardi@proton.me>
+Date: Wed, 25 Nov 2026 16:37:07 -0600
+Subject: [PATCH] OpcodeDispatcher: Lower SHUFPS with matching sources as
+ PSHUFD
+
+With both sources the same register, SHUFPS is a single-source shuffle, so it can use
+Single128Bit4ByteVectorShuffle like PSHUFD does. Previously only the broadcast of element 0 was
+special cased (the TODO here), so other broadcasts became DUP + DUP + ZIP1 and the TBL fallback
+copied the source into a register pair for TBL2.
+
+Compilers emit this a lot: MSVC uses "shufps xmm, xmm, imm" for float shuffles. Final Fantasy XIV's
+executable has 15,976 SHUFPS, 6,554 of them with the same register for both sources; its skeleton
+transform (a hot block under FEX on Android) is mostly 0xc9/0xaa/0xff shuffles of this form.
+
+Signed-off-by: K1r0h <micgaliardi@proton.me>
+---
+ FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+index 08b53ef5d9..d80e127b45 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+@@ -1796,8 +1796,13 @@ Ref OpDispatchBuilder::SHUFOpImpl(IR::OpSize DstSize, IR::OpSize ElementSize, Re
+   const uint8_t ShiftAmount = std::popcount(SelectionMask);
+ 
+   const auto SingleLane = [&](Ref LHS, Ref RHS, uint32_t LaneShuffle) -> Ref {
++    if (LHS == RHS && ElementSize == OpSize::i32Bit) {
++      // With matching sources SHUFPS is PSHUFD: every immediate has a single-source implementation, e.g. a broadcast
++      // is one DUP instead of DUP+DUP+ZIP1, and the TBL fallback needs one table register instead of two.
++      // Compilers emit this a lot for float data, where PSHUFD would cross into the integer domain on x86.
++      return Single128Bit4ByteVectorShuffle(LHS, LaneShuffle);
++    }
+     if (LHS == RHS && LaneShuffle == 0) {
+-      // TODO: We can optimize significantly more shuffles when we know the sources match.
+       // Special case broadcast element 0.
+       return _VDupElement(DstSize, ElementSize, LHS, LaneShuffle & SelectionMask);
+     }

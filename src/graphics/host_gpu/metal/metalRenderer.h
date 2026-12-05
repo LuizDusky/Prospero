@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <memory>
 #include <vector>
 
 namespace HW {
@@ -46,7 +47,7 @@ public:
 	               const HW::UserConfig& ucfg, PipelineCache& pipeline_cache,
 	               Prospero::PrimitiveType prim_type,
 	               uint32_t index_count, const void* index_addr, uint32_t instance_count,
-	               uint32_t index_type_and_size, int32_t base_vertex, uint32_t first_instance);
+	               uint32_t index_type_and_size, int32_t base_vertex, uint32_t first_instance, bool use_draw_state_offsets);
 
 	void DrawAuto(uint64_t submit_id, const HW::Context& context, const HW::Shader& sh_ctx,
 	              const HW::UserConfig& ucfg, PipelineCache& pipeline_cache,
@@ -88,7 +89,13 @@ public:
 	};
 	[[nodiscard]] std::vector<TrackedRenderTarget> GetTrackedRenderTargets() const;
 
-	void Flush();
+	void Flush(std::shared_ptr<CompletionTimeline> timeline = {}, uint64_t tick = 0,
+               QueueCompletionPrefix::Action publication = {});
+    bool TryQueueEopLabelBlit(uint64_t address,uint64_t value,uint32_t size,
+                              const std::shared_ptr<CompletionTimeline>& timeline,uint64_t tick,
+                              const std::shared_ptr<GuestQueueWake>& wake);
+
+	bool PrepareDisplayTexture(uint64_t address, std::shared_ptr<void>& storage);
 	void CaptureFrameTick(uint64_t frame);
 	void WaitIdle();
 	// GDS copies run under the encoding lock (Present flushes from another thread).
@@ -100,7 +107,8 @@ private:
 	// Nonzero args_addr selects GPU-produced dispatch dimensions.
 	void DispatchCompute(uint64_t submit_id, const HW::Context& context, const HW::Shader& sh_ctx,
 	                     PipelineCache& pipeline_cache, uint32_t group_x, uint32_t group_y,
-	                     uint32_t group_z, uint32_t mode, uint64_t args_addr);
+	                     uint32_t group_z, uint32_t mode, uint64_t args_addr,
+                         uint32_t original_z_count=0,uint32_t fixed_z=UINT32_MAX);
 	std::recursive_mutex m_mutex;
 	bool m_active = false;
 };

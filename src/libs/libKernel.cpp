@@ -1402,7 +1402,15 @@ static int KYTY_SYSV_ABI KernelGetOperationMode(int* mode, int* submode) {
 	PRINT_NAME();
 
 	*mode    = 2; // PS5 Base
-	*submode = 0; // None
+    // Opt-in only. Keep the base console mode and default ABI unchanged.
+    // The game selects its own video and allocation sizes from this submode.
+    static const int selected_submode = [] {
+        const char* value = std::getenv("KYTY_KERNEL_OPERATION_SUBMODE");
+        const int requested = value && std::strcmp(value, "1") == 0 ? 1 : 0;
+        if(requested) std::fprintf(stderr,"[OperationMode] experimental base mode=2 submode=1\n");
+        return requested;
+    }();
+    *submode = selected_submode;
 	LOGF("\t mode = %d, submode = %d\n", *mode, *submode);
 	return OK;
 }

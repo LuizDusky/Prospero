@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -56,17 +57,26 @@ id<MTLCounterSet> TimestampSet(id<MTLDevice> device) {
 // GPU ticks to nanoseconds from two (CPU, GPU) timestamp pairs taken some time apart.
 void CalibrateLocked(id<MTLDevice> device) {
 	static MTLTimestamp s_cpu0 = 0, s_gpu0 = 0;
+	static auto s_wall0 = std::chrono::steady_clock::now();
 	MTLTimestamp cpu = 0, gpu = 0;
 	[device sampleTimestamps:&cpu gpuTimestamp:&gpu];
+	const auto wall = std::chrono::steady_clock::now();
 	if (s_cpu0 == 0) {
 		s_cpu0 = cpu;
 		s_gpu0 = gpu;
+		s_wall0 = wall;
 		return;
 	}
 	if (gpu <= s_gpu0 || cpu <= s_cpu0) return;
 	mach_timebase_info_data_t tb {};
 	mach_timebase_info(&tb);
-	const double cpu_ns = static_cast<double>(cpu - s_cpu0) * tb.numer / tb.denom;
+	// Metal on Apple Silicon reports CPU timestamps in nanoseconds, not
+	// mach_absolute_time ticks. Detect the unit against steady clock so
+	// other driver implementations can still report raw Mach ticks.
+	const double cpu_delta = static_cast<double>(cpu - s_cpu0);
+	const double mach_ns = cpu_delta * tb.numer / tb.denom;
+	const double wall_ns = std::chrono::duration<double, std::nano>(wall - s_wall0).count();
+	const double cpu_ns = std::abs(cpu_delta - wall_ns) <= std::abs(mach_ns - wall_ns) ? cpu_delta : mach_ns;
 	g_ns_per_tick = cpu_ns / static_cast<double>(gpu - s_gpu0);
 }
 
@@ -114,6 +124,19 @@ void ReportLocked() {
 	for (const auto& [l, s]: rows) passes += s.passes;
 	std::fprintf(stderr, "[GpuPass] %.1f ms GPU in %llu passes (%zu kinds) since last report; top:\n",
 	             g_ns_per_tick > 0.0 ? g_total_ticks * g_ns_per_tick / 1e6 : 0.0, static_cast<unsigned long long>(passes), rows.size());
+	Stats render {};
+	for (const auto& [label, stats]: rows) {
+		if (label == "render" || label.starts_with("R ")) {
+			render.ticks += stats.ticks;
+			render.passes += stats.passes;
+			render.items += stats.items;
+		}
+	}
+	if (g_ns_per_tick > 0) {
+		std::fprintf(stderr, "[GpuRender] ms=%.3f passes=%llu encoded_items=%llu\n",
+		             render.ticks * g_ns_per_tick / 1e6, (unsigned long long)render.passes,
+		             (unsigned long long)render.items);
+	}
 	for (size_t i = 0; i < rows.size() && i < 15; ++i) {
 		const auto& [label, s] = rows[i];
 		std::fprintf(stderr, "[GpuPass]   %5.1f%% %8.2f ms  passes=%-5llu items=%-6llu %s\n", 100.0 * s.ticks / g_total_ticks,

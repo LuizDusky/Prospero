@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/ir/Value.h"
+#include "graphics/shader/recompiler/ir/Waitcnt.h"
 
 #include <algorithm>
 #include <cstring>
@@ -167,7 +168,8 @@ Type Inst::GetType() const {
 }
 
 bool Inst::MayHaveSideEffects() const {
-	return HasSideEffects(opcode);
+	return HasSideEffects(opcode) ||
+           (opcode == ValueOpcode::Waitcnt && Flags<WaitcntFlags>().metal_device_fence);
 }
 
 bool Inst::HasUses() const {

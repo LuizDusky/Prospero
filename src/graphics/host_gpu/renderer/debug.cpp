@@ -389,6 +389,20 @@ static void ClipPrint(const char* func, const HW::ClipControl& c) {
 	     c.force_viewport_index_from_vs_enable ? "true" : "false");
 }
 
+void CheckFixedUserClipPlanes(const HW::Context& context) {
+	const auto& clip = context.GetClipControl();
+	if (clip.user_clip_planes == 0) return;
+	std::fprintf(stderr, "[UserClipActive] enable=0x%02x mode=%u cull_only=%u negate_y=%u clip_disabled=%u\n",
+	             clip.user_clip_planes, clip.user_clip_plane_mode, clip.user_clip_plane_cull_only,
+	             clip.user_clip_plane_negate_y, clip.clip_disable);
+	for (uint32_t plane = 0; plane < 6; ++plane) {
+		std::fprintf(stderr, "[UserClipActive] plane=%u words=%08x %08x %08x %08x\n", plane,
+		             context.GetUserClipPlaneWord(plane * 4), context.GetUserClipPlaneWord(plane * 4 + 1),
+		             context.GetUserClipPlaneWord(plane * 4 + 2), context.GetUserClipPlaneWord(plane * 4 + 3));
+	}
+	EXIT("Enabled fixed user clip planes require rasterizer implementation; stored coefficients are preserved\n");
+}
+
 static void ClipCheck(const HW::ClipControl& c) {
 	// dx_linear_attr_clip_enable preserves linear (noperspective) attributes at clip-generated
 	// vertices, which Vulkan provides as part of clipping and interpolation.

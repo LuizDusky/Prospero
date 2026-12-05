@@ -2,6 +2,8 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_METAL_METALCONTEXT_H_
 
 #include "common/common.h"
+#include "graphics/host_gpu/metal/metalCompletionTimeline.h"
+#include "graphics/host_gpu/metal/metalInflightBudget.h"
 
 #include <cstdint>
 #include <memory>
@@ -16,6 +18,8 @@
 #else
 typedef void* id;
 #endif
+
+namespace Libs::Graphics { struct GuestQueueWake; }
 
 namespace Libs::Graphics::Metal {
 
@@ -34,8 +38,8 @@ struct MetalDeviceCapabilities {
 	uint32_t    max_buffer_length_mb        = 0;
 };
 
-// Registers a command buffer that a helper commits and waits on itself with the GPU watchdog (call before commit); `what` names the path.
-void KytyWatchCommandBuffer(id commandBuffer, const char* what);
+// Registers and commits a helper command buffer on the renderer queue; do not commit it again. `what` names the watchdog path.
+void KytyCommitTrackedCommandBuffer(id commandBuffer, const char* what);
 
 class MetalContext {
 public:
@@ -77,8 +81,17 @@ public:
 	// A byte fill of guest memory requested while a render pass is open: it runs, in GPU order after that pass, in one blit encoder
 	// when the pass ends, instead of splitting the pass after every draw (hundreds of 1920x1080 load/store round trips per frame).
 	void QueueBlitFill(id buffer, uint64_t offset, uint64_t length, uint8_t value);
-	void CommitCommandBuffer(bool wait = false);
+    // Only an already-open renderer CB may accept a simple EOP label.
+    // The logical tick owns the pending copies even if internal helpers
+    // commit the physical CB before the scheduler flushes that tick.
+    bool QueueEopLabelBlit(id buffer,uint64_t offset,uint64_t physical,uint64_t value,uint32_t size,
+                           const std::shared_ptr<CompletionTimeline>& timeline,uint64_t tick,
+                           const std::shared_ptr<GuestQueueWake>& wake);
+
+	void CommitCommandBuffer(bool wait = false, std::shared_ptr<CompletionTimeline> timeline = {}, uint64_t tick = 0,
+                             QueueCompletionPrefix::Action publication = {});
 	void WaitUntilIdle();
+    [[nodiscard]] bool HasOpenWork();
 
 	[[nodiscard]] const MetalDeviceCapabilities& GetCapabilities() const noexcept { return m_capabilities; }
 
@@ -91,8 +104,7 @@ private:
 	id<MTLCommandBuffer>       m_current_command_buffer = nil;
 	// Bounds committed-but-unfinished command buffers; IOGPU blocks forever in
 	// -[MTLCommandQueue commandBuffer] once its in-flight limit is reached.
-	dispatch_semaphore_t       m_inflight_semaphore     = nullptr;
-	static constexpr intptr_t  kMaxInflightCommandBuffers = 64;
+
 	id<MTLRenderCommandEncoder>  m_active_render_encoder  = nil;
 	id<MTLComputeCommandEncoder> m_active_compute_encoder = nil;
 #else
@@ -103,6 +115,7 @@ private:
 	id m_active_compute_encoder = nullptr;
 #endif
 
+    std::shared_ptr<InflightBudget> m_inflight_budget;
 	struct PendingBlitFill {
 		id       buffer = nullptr;
 		uint64_t offset = 0;
@@ -110,6 +123,16 @@ private:
 		uint8_t  value  = 0;
 	};
 	std::vector<PendingBlitFill> m_pending_fills;
+    struct PendingEopLabel {
+        id buffer = nullptr;
+        uint64_t offset = 0, physical = 0, value = 0;
+        uint32_t size = 0;
+    };
+    std::vector<PendingEopLabel> m_pending_eop_labels;
+    std::shared_ptr<CompletionTimeline> m_eop_label_timeline;
+    std::shared_ptr<GuestQueueWake> m_eop_label_wake;
+    uint64_t m_eop_label_tick = 0;
+
 	uint64_t                     m_encoder_serial = 0;
 	bool                         m_command_buffer_handed_out = false;
 

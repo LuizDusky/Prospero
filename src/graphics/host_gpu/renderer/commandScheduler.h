@@ -217,9 +217,23 @@ private:
 public:
 	// True when an EOP/flip/label operation waits on the not-yet-submitted command buffer.
 	[[nodiscard]] bool HasPriorityOperationAtCurrentTick();
+#if defined(__APPLE__)
+    [[nodiscard]] bool MetalWaitNeedsSubmit();
+    // Label-only publications cannot overtake any earlier priority callback.
+    bool TryQueuePrefixEopLabel(uint64_t address,uint64_t value,uint32_t size,
+                                const std::shared_ptr<GuestQueueWake>& wake);
+
+#endif
+
 
 private:
 	std::mutex                   m_operation_mutex;
+#if defined(__APPLE__)
+    struct PrefixEopLabel {uint64_t address,value;uint32_t size;};
+    std::vector<PrefixEopLabel> m_prefix_eop_labels;
+    std::shared_ptr<GuestQueueWake> m_prefix_eop_wake;
+#endif
+
 	std::condition_variable      m_operation_available;
 	std::jthread                 m_priority_thread;
 	bool                         m_priority_active      = false;

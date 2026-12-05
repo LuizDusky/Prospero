@@ -295,6 +295,15 @@ static bool GraphicsRunDebugDumpEnabled() {
 GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	GraphicsInitJmpTables();
+    if(const char* enabled=std::getenv("KYTY_PM4_PARALLEL_PREPARE");enabled && enabled[0]=='1') {
+        unsigned workers=std::max(1u,std::thread::hardware_concurrency());
+        if(const char* value=std::getenv("KYTY_PM4_PREPARE_THREADS")) {
+            char* end=nullptr;const auto n=std::strtoul(value,&end,10);
+            if(end!=value && !*end && n>=1 && n<=64)workers=unsigned(n);
+        }
+        m_pm4_prepare=std::make_unique<Pm4Execution::RootPreparePool>(g_cp_op_func,workers);
+        std::fprintf(stderr,"[Pm4Prepare] workers=%zu min_dw=128 live_graphics_hints_opt_in=1\n",m_pm4_prepare->WorkerCount());
+    }
 	m_gfx_cp = std::make_unique<CommandProcessor>(renderer, 0);
 	m_gfx_cp->Reset();
 	m_thread = std::jthread(ThreadRun, this);
@@ -310,19 +319,20 @@ void GuestGpu::Shutdown() {
 		return;
 	}
 	{
-		Common::LockGuard lock(m_queue_mutex);
+		Common::LockGuard lock(m_queue_wake->mutex);
 		m_accepting = false;
 		m_stopping  = true;
-		m_work_available.SignalAll();
+		m_queue_wake->available.SignalAll();
 	}
 	if (m_thread.joinable()) {
 		m_thread.join();
 	}
+    ReportPm4Prepare();
 	m_shutdown_complete = true;
 }
 
 bool GuestGpu::IsStopping() {
-	Common::LockGuard lock(m_queue_mutex);
+	Common::LockGuard lock(m_queue_wake->mutex);
 	return m_stopping;
 }
 
@@ -332,11 +342,11 @@ void GuestGpu::SendCommand(Common::UniqueFunction<void>&& command) {
 		command();
 		return;
 	}
-	Common::LockGuard lock(m_queue_mutex);
+	Common::LockGuard lock(m_queue_wake->mutex);
 	EXIT_IF(!m_accepting);
 	m_commands.push_back(std::move(command));
 	m_pending_commands.fetch_add(1, std::memory_order_release);
-	m_work_available.Signal();
+	m_queue_wake->available.Signal();
 }
 
 void GuestGpu::ProcessCommands() {
@@ -351,7 +361,7 @@ void GuestGpu::ProcessCommands() {
 	while (m_pending_commands.load(std::memory_order_acquire) != 0) {
 		Common::UniqueFunction<void> command;
 		{
-			Common::LockGuard lock(m_queue_mutex);
+			Common::LockGuard lock(m_queue_wake->mutex);
 			EXIT_IF(m_commands.empty());
 			command = std::move(m_commands.front());
 			m_commands.pop_front();
@@ -431,6 +441,22 @@ void GuestGpu::Submit(std::span<const uint32_t> draw_commands,
         submission.command_execution.m_trace_queue=0;
         submission.constant_execution.m_trace_queue=0;
     }
+    static const bool prepare_graphics=[] {
+        const char* v=std::getenv("KYTY_PM4_PREPARE_GRAPHICS");return v && v[0]=='1';
+    }();
+    if(m_pm4_prepare && prepare_graphics) {
+        const auto prepare=[&](Pm4Execution& exec,std::span<const uint32_t> words) {
+            // Bounded speculative copy, not a snapshot of execution semantics.
+            if(words.size()<128 || words.size_bytes()>256u*1024u)return;
+            Pm4RootSnapshot copy;
+            if(copy.Capture(words,Libs::LibKernel::Memory::TryReadBacking)) {
+                exec.m_root_prepare=m_pm4_prepare->Submit(copy.ShareWords());
+                if(exec.m_root_prepare)exec.m_prepare_live_base=words.data();
+            }
+        };
+        prepare(submission.command_execution,draw_commands);
+        prepare(submission.constant_execution,constant_commands);
+    }
 	Enqueue(std::move(submission));
 }
 
@@ -468,6 +494,10 @@ void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands)
             std::copy_n(owned.data(),exec.m_submitted.prefix_count,exec.m_submitted.prefix.begin());
         }
         exec.m_trace_queue=submission.queue_id;
+    }
+    if(m_pm4_prepare && !submission.command_execution.m_root_snapshot.Words().empty()) {
+        auto& exec=submission.command_execution;
+        exec.m_root_prepare=m_pm4_prepare->Submit(exec.m_root_snapshot.ShareWords());
     }
 	Enqueue(std::move(submission));
 }
@@ -509,6 +539,7 @@ CommandProcessor& GuestGpu::GetProcessor(uint32_t queue_id) {
 }
 
 void CommandProcessor::Reset() {
+	m_wait_retry.Clear();
 	m_sh_ctx.Reset();
 	m_ucfg.Reset();
 	m_ctx.Reset();
@@ -592,6 +623,59 @@ static const char* const kFlushReasonNames[kFlushReasonCount] = {
     "cp_wait_regmem",  "budget",       "idle",         "other"};
 static std::atomic<uint64_t> g_flush_by_reason[kFlushReasonCount] {};
 static std::atomic<uint64_t> g_flip_count {0};
+static uint64_t g_blocked_wait_us = 0, g_blocked_retries = 0, g_label_retries = 0; // GPU thread only
+static uint64_t g_early_label_retries=0,g_early_label_queues=0; // GPU thread only
+
+// Bounded diagnostic only. The last recorded EOP is a possible producer,
+// not proof of a memory dependency (CPU writes, GPU writes and aliases
+// are not inferred). Never change the guest wait predicate.
+struct Pm4WaitProfileEntry {
+    uint64_t address=0, last_label_value=0, label_tick=0, label_submit=0;
+    uint64_t fails=0, episodes=0, matching=0, pending=0, known=0;
+    uint64_t last_ref=0,last_mask=0,last_value=0;
+    uint32_t size=0,func=0;
+    bool label=false,label_compute=false;
+};
+static bool Pm4WaitProfileEnabled() {
+    static const bool enabled=[] {const char* p=std::getenv("KYTY_PM4_WAIT_PROFILE");return p&&p[0]=='1';}();
+    return enabled;
+}
+static thread_local std::array<Pm4WaitProfileEntry,2048> g_wait_profile{};
+static thread_local uint64_t g_wait_profile_evicted=0;
+static Pm4WaitProfileEntry& Pm4WaitProfileSlot(uint64_t address,uint32_t size) {
+    const auto index=((address>>2)^(address>>13)^(address>>24)^size)&(g_wait_profile.size()-1);
+    auto& entry=g_wait_profile[index];
+    if(entry.address!=address || entry.size!=size) {
+        g_wait_profile_evicted+=entry.fails;
+        entry={};entry.address=address;entry.size=size;
+    }
+    return entry;
+}
+static void ReportPm4WaitProfile() {
+    if(!Pm4WaitProfileEnabled())return;
+    std::vector<const Pm4WaitProfileEntry*> active;
+    uint64_t fails=0,episodes=0,matching=0,pending=0,known=0;
+    for(const auto& entry:g_wait_profile)if(entry.fails) {
+        active.push_back(&entry);fails+=entry.fails;episodes+=entry.episodes;
+        matching+=entry.matching;pending+=entry.pending;known+=entry.known;
+    }
+    std::sort(active.begin(),active.end(),[](auto* a,auto* b){return a->fails>b->fails;});
+    std::fprintf(stderr,"[Pm4WaitProfile] fails=%llu episodes=%llu possible_eop_match=%llu tick_pending=%llu tick_known=%llu evicted_fails=%llu slots=%zu\n",
+        (unsigned long long)fails,(unsigned long long)episodes,(unsigned long long)matching,
+        (unsigned long long)pending,(unsigned long long)known,(unsigned long long)g_wait_profile_evicted,active.size());
+    for(size_t i=0;i<std::min<size_t>(active.size(),8);++i) {
+        const auto& e=*active[i];
+        std::fprintf(stderr,"[Pm4WaitAddress] addr=%llx width=%u fails=%llu episodes=%llu possible_eop_match=%llu pending=%llu known=%llu ref=%llx mask=%llx value=%llx func=%u last_eop=%u label_value=%llx tick=%llu submit=%llu compute=%u\n",
+            (unsigned long long)e.address,e.size,(unsigned long long)e.fails,(unsigned long long)e.episodes,
+            (unsigned long long)e.matching,(unsigned long long)e.pending,(unsigned long long)e.known,
+            (unsigned long long)e.last_ref,(unsigned long long)e.last_mask,(unsigned long long)e.last_value,e.func,
+            unsigned(e.label),(unsigned long long)e.last_label_value,(unsigned long long)e.label_tick,
+            (unsigned long long)e.label_submit,unsigned(e.label_compute));
+    }
+    for(auto& e:g_wait_profile)e.fails=e.episodes=e.matching=e.pending=e.known=0;
+    g_wait_profile_evicted=0;
+}
+
 
 // KYTY_LABEL_MODE=cpu_on_complete (opt-in): EOP labels are written by the CPU when their tick
 // completes, with no GPU write and no submit per label. Default is gpu (GPU-written labels).
@@ -775,9 +859,17 @@ static void MaybePrintRates() {
 // work, or when the lazy-label budget is exceeded.
 void CommandProcessor::BufferFlush(const char* reason) {
 #if defined(__APPLE__)
-	if (Metal::UseNativeMetalBackend()) {
-		Metal::MetalRenderer::Instance().Flush();
-	}
+    if (Metal::UseNativeMetalBackend()) {
+        if (Metal::OrderedCompletionEnabled()) {
+            // Submit once, through the real Metal completion timeline. The
+            // old Vulkan master semaphore was a no-op on this backend.
+            MaybePrintRates();
+            g_flush_by_reason[FlushReasonIndex(reason)].fetch_add(1,std::memory_order_relaxed);
+            GetScheduler().Flush();
+            return;
+        }
+        Metal::MetalRenderer::Instance().Flush();
+    }
 #endif
 	Libs::Graphics::ProfileCpuScope profile(GetScheduler(), reason);
 	MaybePrintRates();
@@ -885,7 +977,9 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 	}
 
 	(void)poll;
-	const bool satisfied = TestWaitRegMemValue(*addr, ref, mask, func);
+	const T observed=*addr;
+	const bool satisfied = TestWaitRegMemValue(observed, ref, mask, func);
+	if (satisfied) m_wait_retry.Clear();
 	if (WaitLogEnabled()) {
 		static std::atomic<int> printed {0};
 		if (printed.fetch_add(1) < 4000) {
@@ -955,7 +1049,20 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 			const auto& cursor = g_current_execution->m_buffer_stack.back();
 			key = reinterpret_cast<uint64_t>(cursor.commands.data()) + 4u * uint64_t {cursor.offset_dw} + 1u;
 		}
-		const bool retry = key == g_wait_block_key && g_slices_since_block == 0;
+		bool retry = key != 0 && key == g_wait_block_key && g_slices_since_block == 0;
+#if defined(__APPLE__)
+        if (Metal::UseNativeMetalBackend()) retry = m_wait_retry.Failed(m_submit_id, key);
+#endif
+        if(Pm4WaitProfileEnabled()) {
+            auto& entry=Pm4WaitProfileSlot(reinterpret_cast<uint64_t>(addr),sizeof(T));
+            ++entry.fails;entry.episodes+=!retry;
+            entry.last_ref=ref;entry.last_mask=mask;entry.last_value=observed;entry.func=func;
+            if(entry.label && TestWaitRegMemValue(entry.last_label_value,ref,mask,func)) {
+                ++entry.matching;
+                if(GetScheduler().GetMasterSemaphore().KnownGpuTick()<entry.label_tick)++entry.pending;
+                else ++entry.known;
+            }
+        }
 		// Should the open buffer be submitted for this wait? With KYTY_WAIT_RETRY_ELIDE=1 only when it
 		// holds work: a recorded command since the last submit, a label, or a priority operation. A clean
 		// buffer cannot contain the producer, which was submitted (or is in flight) already.
@@ -964,9 +1071,19 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		const bool priority_open = GetScheduler().HasPriorityOperationAtCurrentTick();
 		const bool dirty         = GetScheduler().OpenBufferDirty();
 		size_t     reason        = 0;  // WaitReason index
-		if (WaitRetryElideEnabled()) {
-			reason = label_open ? 1 : priority_open ? 2 : dirty ? 3 : 4;
-		}
+        if (WaitRetryElideEnabled()) {
+#if defined(__APPLE__)
+            if(Metal::UseNativeMetalBackend()) {
+                // Always flush the first failed poll. A repeated poll can
+                // avoid advancing a logical tick only when there is no
+                // unsubmitted Metal work or callbacks that still require a submit.
+                // Never substitute the Vulkan buffer's dirty bit here.
+                reason=label_open?1:priority_open?2:
+                    (!retry || GetScheduler().MetalWaitNeedsSubmit()?3:4);
+            } else
+#endif
+            reason=label_open?1:priority_open?2:dirty?3:4;
+        }
 		NoteWaitReason(reason, retry);
 		if (reason != 4) {
 			BufferFlush("cp_wait_regmem");
@@ -1145,19 +1262,19 @@ void CommandProcessor::DmaData(uint8_t engine, uint8_t dst_sel, uint8_t dst_cach
 
 void GuestGpu::Enqueue(Submission submission) {
 	EXIT_IF(submission.queue_id >= QueueCount);
-	Common::LockGuard lock(m_queue_mutex);
+	Common::LockGuard lock(m_queue_wake->mutex);
 	EXIT_IF(!m_accepting);
 	m_queues[submission.queue_id].push_back(std::move(submission));
 	m_submission_count++;
-	m_work_available.Signal();
+	m_queue_wake->available.Signal();
 }
 
 void GuestGpu::WaitForIdle() {
 	Libs::Graphics::ProfileCpuScope profile(m_renderer.GetCommandScheduler(), "guest_idle_completion_wait");
 	EXIT_IF(IsGpuThread() || CommandScheduler::InDeferredOperation());
-	Common::LockGuard lock(m_queue_mutex);
+	Common::LockGuard lock(m_queue_wake->mutex);
 	while (m_processing || !m_commands.empty() || m_submission_count != 0) {
-		m_idle.Wait(&m_queue_mutex);
+		m_idle.Wait(&m_queue_wake->mutex);
 	}
 }
 
@@ -1190,12 +1307,12 @@ void GuestGpu::ThreadRun(void* data) {
 		profile_scheduler.SetProfileFrame(gpu->GetFrameNum());
 		overlap.Publish(gpu->GetFrameNum());
 		{
-			Common::LockGuard lock(gpu->m_queue_mutex);
+			Common::LockGuard lock(gpu->m_queue_wake->mutex);
 			while (gpu->m_commands.empty() && gpu->m_submission_count == 0 && !gpu->m_stopping) {
 				gpu->m_processing = false;
 				gpu->m_idle.Signal();
 				Libs::Graphics::ProfileCpuScope profile(profile_scheduler, "guest_no_work_wait");
-				gpu->m_work_available.Wait(&gpu->m_queue_mutex);
+				gpu->m_queue_wake->available.Wait(&gpu->m_queue_wake->mutex);
 			}
 			if (gpu->m_stopping && gpu->m_commands.empty() && gpu->m_submission_count == 0) {
 				gpu->m_processing = false;
@@ -1214,6 +1331,17 @@ void GuestGpu::ThreadRun(void* data) {
 					}
 				}
 			} else {
+                // A published label may make the graphics head runnable even
+                // while another compute head is ready. Do not postpone it to
+                // the all-blocked wait path. Actual WAIT_REG_MEM still loads,
+                // masks, compares and may suspend again in the interpreter.
+                static const bool early_label_retry=[] {
+                    const char* v=std::getenv("KYTY_PM4_EARLY_LABEL_RETRY");return v && v[0]=='1';
+                }();
+                if(early_label_retry) {
+                    const auto retried=gpu->m_queue_wake->RetryPublishedLabels(gpu->m_queues);
+                    if(retried){++g_early_label_retries;g_early_label_queues+=retried;}
+                }
 				int selected_queue = -1;
 				for (uint32_t offset = 0; offset < QueueCount; offset++) {
 					const auto id = (gpu->m_next_queue + offset) % QueueCount;
@@ -1230,12 +1358,14 @@ void GuestGpu::ThreadRun(void* data) {
 					{
 						Libs::Graphics::ProfileCpuScope profile(profile_scheduler,
 						    graphics_wait ? "guest_pm4_blocked_wait" : "guest_blocked_wait");
-						gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
+						if (gpu->m_queue_wake->WaitForRetry()) ++g_label_retries;
 					}
 					const auto idle_us = static_cast<uint64_t>(
 					    std::chrono::duration_cast<std::chrono::microseconds>(
 					        std::chrono::steady_clock::now() - idle_start)
 					        .count());
+					g_blocked_wait_us += idle_us;
+					++g_blocked_retries;
 					overlap.NoteIdle(idle_us, graphics_wait);
 					for (auto& queue: gpu->m_queues) {
 						if (!queue.empty()) {
@@ -1277,7 +1407,7 @@ void GuestGpu::ThreadRun(void* data) {
 			EXIT_IF(g_current_processor != nullptr);
 			{ Libs::Graphics::ProfileCpuScope profile(profile_scheduler, "guest_callback_cpu"); command(); }
 
-			Common::LockGuard lock(gpu->m_queue_mutex);
+			Common::LockGuard lock(gpu->m_queue_wake->mutex);
 			gpu->m_processing = false;
 			if (gpu->m_commands.empty() && gpu->m_submission_count == 0) {
 				gpu->m_idle.SignalAll();
@@ -1315,7 +1445,7 @@ void GuestGpu::ThreadRun(void* data) {
 		}();
 		const bool wait_reg_mem = g_pm4_suspend_reason == Pm4SuspendReason::WaitRegMem;
 
-		Common::LockGuard lock(gpu->m_queue_mutex);
+		Common::LockGuard lock(gpu->m_queue_wake->mutex);
 		if (!complete) {
 			submission.blocked = true;
 			if (graphics_slice && wait_reg_mem) {
@@ -1332,6 +1462,7 @@ void GuestGpu::ThreadRun(void* data) {
 			} else if (graphics_slice) {
 				overlap.NoteGfxOther();
 			} else if (compute_slice && wait_reg_mem) {
+				submission.wait_blocked = true;
 				overlap.NoteComputeWait();
 			}
 			gpu->m_queues[submission.queue_id].push_front(std::move(submission));
@@ -1350,9 +1481,56 @@ void GuestGpu::ThreadRun(void* data) {
 	}
 }
 
+void GuestGpu::ReportPm4Prepare() {
+    if(!m_pm4_prepare)return;
+    const auto now=std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if(uint64_t(now)<m_pm4_next_report_ns)return;
+    m_pm4_next_report_ns=uint64_t(now)+4'000'000'000ull;
+    const auto s=m_pm4_prepare->TakeStats();
+    std::fprintf(stderr,"[Pm4Prepare] offered=%llu admitted=%llu small=%llu budget=%llu decoded=%llu invalid=%llu dw=%llu packets=%llu active_workers=%zu outstanding=%zu peak=%zu consumed=%llu ready=%llu late=%llu invalid_consumed=%llu\n",
+        (unsigned long long)s.offered,(unsigned long long)s.admitted,(unsigned long long)s.small,
+        (unsigned long long)s.over_budget,(unsigned long long)s.finished,(unsigned long long)s.invalid,
+        (unsigned long long)s.dwords,(unsigned long long)s.packets,s.active_workers,s.outstanding,s.peak,
+        (unsigned long long)m_pm4_seen,(unsigned long long)m_pm4_ready,
+        (unsigned long long)m_pm4_late,(unsigned long long)m_pm4_invalid);
+    m_pm4_seen=m_pm4_ready=m_pm4_late=m_pm4_invalid=0;
+}
+
+// Empty round following an actual logical submit cannot advance GPU work.
+// Keep the old path for any resource touch/label/callback or non-prefix backend.
+static void FlushProgressedRound(CommandProcessor& cp,CommandScheduler& scheduler,uint64_t before) {
+#if defined(__APPLE__)
+    static const bool enabled=[] {const char* v=std::getenv("KYTY_METAL_ELIDE_EMPTY_ROUND");return v && v[0]=='1';}();
+    if(enabled && scheduler.CurrentTick()!=before && !scheduler.OpenBufferDirty() &&
+       !scheduler.Context().GetBufferCache().LabelPendingInOpen() && !scheduler.MetalWaitNeedsSubmit()) {
+        static uint64_t elided=0;
+        if(++elided%10000==0)std::fprintf(stderr,"[MetalEmptyRound] elided=%llu\n",(unsigned long long)elided);
+        return;
+    }
+#endif
+    cp.BufferFlush();
+}
+
 bool GuestGpu::Process(Submission& submission) {
 	g_pm4_suspend_reason   = Pm4SuspendReason::None;
 	const bool first_slice = !submission.started;
+    if(m_pm4_prepare && first_slice && (submission.type==SubmissionType::Compute || submission.type==SubmissionType::Graphics)) {
+        const auto admit=[&](Pm4Execution& exec) {
+        if(exec.m_root_prepare) {
+            ++m_pm4_seen;
+            if(!exec.m_root_prepare->Ready())++m_pm4_late;
+            else if(exec.m_root_prepare->Valid()) {++m_pm4_ready;exec.m_prepare_used=true;}
+            else ++m_pm4_invalid;
+            // Never wait for a worker. Late/invalid plans are discarded
+            // for this execution; the root itself retains the original data.
+            if(!exec.m_prepare_used)exec.m_root_prepare.reset();
+        }
+        };
+        admit(submission.command_execution);
+        if(submission.type==SubmissionType::Graphics)admit(submission.constant_execution);
+        ReportPm4Prepare();
+    }
 	auto&      cp          = GetProcessor(submission.queue_id);
 
 	if (first_slice) {
@@ -1363,6 +1541,7 @@ bool GuestGpu::Process(Submission& submission) {
 	}
 
 	cp.BufferInit();
+    const auto round_tick=m_renderer.GetCommandScheduler().CurrentTick();
 	bool complete = true;
 
 	switch (submission.type) {
@@ -1394,7 +1573,7 @@ bool GuestGpu::Process(Submission& submission) {
 				if (complete) {
 					m_renderer.RunGarbageCollector();
 				}
-				cp.BufferFlush();
+				FlushProgressedRound(cp,m_renderer.GetCommandScheduler(),round_tick);
 			} else if (complete) {
 				m_renderer.RunGarbageCollector();
 			}
@@ -1420,7 +1599,7 @@ bool GuestGpu::Process(Submission& submission) {
 				if (complete) {
 					m_renderer.RunGarbageCollector();
 				}
-				cp.BufferFlush();
+				FlushProgressedRound(cp,m_renderer.GetCommandScheduler(),round_tick);
 			} else if (complete) {
 				m_renderer.RunGarbageCollector();
 			}
@@ -1530,23 +1709,34 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		const auto* const packet        = cursor.commands.data() + cursor.offset_dw;
 		const auto        total_dw      = static_cast<uint32_t>(cursor.commands.size());
 		const auto        remaining_dw  = total_dw - cursor.offset_dw;
-		const auto        packet_header = packet[0];
-		const auto        opcode        = (packet_header >> 8u) & 0xffu;
-		if (std::getenv("KYTY_TRACE_PM4") && Libs::Graphics::TraceWindow::Active()) {
-			std::fprintf(stderr, "[Pm4] op=0x%02x len=%u\n", opcode, KYTY_PM4_LEN(packet_header));
+        const Pm4Execution::RootPreparePool::Packet* prepared=nullptr;
+        if(execution.m_prepare_used && execution.m_root_prepare &&
+           cursor.commands.size()==execution.m_root_prepare->Words().size()) {
+            if(cursor.commands.data()==execution.m_root_prepare->Words().data())
+                prepared=execution.m_root_prepare->Lookup(cursor.offset_dw,cursor.prepared_hint);
+            else if(cursor.commands.data()==execution.m_prepare_live_base)
+                prepared=execution.m_root_prepare->LookupChecked(cursor.offset_dw,cursor.prepared_hint,packet[0]);
+        }
+        const auto packet_header=prepared?prepared->header:packet[0];
+        const auto opcode=prepared?uint32_t(prepared->opcode):(packet_header>>8u)&0xffu;
+        const uint32_t nominal_length=prepared?prepared->length:KYTY_PM4_LEN(packet_header);
+		static const bool trace_pm4=std::getenv("KYTY_TRACE_PM4")!=nullptr;
+		if (trace_pm4 && Libs::Graphics::TraceWindow::Active()) {
+			std::fprintf(stderr, "[Pm4] op=0x%02x len=%u\n", opcode, nominal_length);
 		}
 		EXIT_NOT_IMPLEMENTED(remaining_dw > total_dw);
 
 		if (packet_header == 0x80000000u) {
 			cursor.offset_dw++;
 			execution.m_made_progress = true;
+			m_wait_retry.Clear(); // A completed/skipped packet ends the previous wait episode.
 			continue;
 		}
 
         // Never interpret a float/data word as a TYPE3 command or let an
         // incomplete packet reach a handler. Do not search forward for a
         // plausible header: that would silently discard required GPU work.
-        if ((packet_header>>30u)!=3u || KYTY_PM4_LEN(packet_header)>remaining_dw) {
+        if ((packet_header>>30u)!=3u || nominal_length>remaining_dw) {
             if (Pm4ProvenanceEnabled()) execution.DumpTrace(GetSubmitId(),cursor.offset_dw);
             const bool owned=!execution.m_root_snapshot.Words().empty() && cursor.commands.data()==execution.m_root_snapshot.Words().data();
             const auto addr=execution.m_root_snapshot.GuestBase(cursor.commands,execution.m_submitted.address)+uint64_t(cursor.offset_dw)*4u;
@@ -1563,11 +1753,11 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (GraphicsRunDebugDumpEnabled()) {
 			LOGF("CP packet: offset=0x%05" PRIx32 " cmd_id=0x%08" PRIx32 " op=0x%02" PRIx32
 			     " len=%" PRIu32 "\n",
-			     total_dw - remaining_dw, packet_header, opcode, KYTY_PM4_LEN(packet_header));
+			     total_dw - remaining_dw, packet_header, opcode, nominal_length);
 		}
 
 		if ((packet_header & 1u) != 0 && ShouldSkipPredicatedPackets()) {
-			auto packet_dw = KYTY_PM4_LEN(packet_header);
+			auto packet_dw = nominal_length;
 			EXIT_NOT_IMPLEMENTED(packet_dw == 0 || packet_dw > remaining_dw);
 			static std::atomic<uint32_t> skip_log_count {0};
 			if (skip_log_count.fetch_add(1) < 2048) {
@@ -1590,10 +1780,11 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			}
 			cursor.offset_dw += packet_dw;
 			execution.m_made_progress = true;
+			m_wait_retry.Clear(); // A completed/skipped packet ends the previous wait episode.
 			continue;
 		}
 
-		auto handler = g_cp_op_func[opcode];
+		auto handler = prepared?prepared->handler:g_cp_op_func[opcode];
 
 		if (handler == nullptr) {
             if(Pm4ProvenanceEnabled()) execution.DumpTrace(GetSubmitId(),cursor.offset_dw);
@@ -1626,7 +1817,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
         if(record_parent) {
             origin.parent_address=execution.m_root_snapshot.GuestBase(cursor.commands,execution.m_submitted.address);
             origin.parent_offset=cursor.offset_dw;
-            origin.parent_count=std::min<uint32_t>(std::min(KYTY_PM4_LEN(packet_header),remaining_dw),origin.parent.size());
+            origin.parent_count=std::min<uint32_t>(std::min(nominal_length,remaining_dw),origin.parent.size());
             std::copy_n(packet,origin.parent_count,origin.parent.begin());
         }
 		const auto packet_dw =
@@ -1637,6 +1828,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		}
 		cursor.offset_dw += packet_dw;
 		execution.m_made_progress = true;
+			m_wait_retry.Clear(); // A completed/skipped packet ends the previous wait episode.
 		if (!execution.m_next_buffer.empty()) {
             if(Pm4ProvenanceEnabled()) {
                 auto entry=Pm4Execution::Capture(execution.m_next_buffer);
@@ -1791,11 +1983,13 @@ void CommandProcessor::DrawIndex(DrawIndexArgs args) {
 				             args.base_vertex, args.index_count, args.instance_count);
 			}
 		}
-		const int32_t base_vertex = args.base_vertex + (s_add_index_offset ? static_cast<int32_t>(index_offset) : 0);
+		const bool patch=m_ucfg.GetPrimType()==Prospero::PrimitiveType::kPatch;
+        const int32_t base_vertex = args.base_vertex + (s_add_index_offset && !patch ? static_cast<int32_t>(index_offset) : 0);
 		Metal::MetalRenderer::Instance().DrawIndex(
 		    m_submit_id, m_ctx, m_sh_ctx, m_ucfg, m_renderer.GetPipelineCache(),
 		    m_ucfg.GetPrimType(), args.index_count, args.index_addr,
-		    args.instance_count, args.index_type_and_size, base_vertex, args.first_instance);
+		    args.instance_count, args.index_type_and_size, base_vertex, args.first_instance,
+            args.offset_source==DrawOffsetSource::DrawState);
 		return;
 	}
 #endif
@@ -2213,14 +2407,82 @@ static bool EopDeferredForMetal() {
 	return enabled;
 }
 
+// Read the optional A/B control at most once per report, on the GPU thread.
+static bool g_label_wake_enabled = true;
+#if defined(__APPLE__)
+static bool g_label_blit_enabled=true;
+static bool g_label_prefix_enabled=true;
+static uint64_t g_prefix_accepted=0,g_prefix_special=0,g_prefix_backlog=0;
+static bool MetalLabelPrefixConfigured() {
+    static const bool enabled=[] {
+        const char* v=std::getenv("KYTY_METAL_LABEL_PREFIX");
+        return Metal::UseNativeMetalBackend() && Metal::PrefixCompletionEnabled() && v && v[0]=='1';
+    }();
+    return enabled;
+}
+static void RefreshLabelPrefixMode() {
+    static const char* path=std::getenv("KYTY_METAL_LABEL_PREFIX_CONTROL");
+    if(path)if(FILE* f=std::fopen(path,"r")) {
+        char mode[8]{};
+        if(std::fgets(mode,sizeof(mode),f)) {
+            if(std::strcmp(mode,"on\n")==0)g_label_prefix_enabled=true;
+            if(std::strcmp(mode,"off\n")==0)g_label_prefix_enabled=false;
+        }
+        std::fclose(f);
+    }
+}
+
+static uint64_t g_blit_accepted=0,g_blit_special=0,g_blit_backlog=0,g_blit_rejected=0;
+static bool MetalLabelBlitConfigured() {
+    static const bool enabled=[] {
+        const char* v=std::getenv("KYTY_METAL_LABEL_BLIT");
+        return !MetalLabelPrefixConfigured() && Metal::UseNativeMetalBackend() && Metal::PrefixCompletionEnabled() && v && v[0]=='1';
+    }();
+    return enabled;
+}
+static void RefreshLabelBlitMode() {
+    static const char* path=std::getenv("KYTY_METAL_LABEL_BLIT_CONTROL");
+    if(path)if(FILE* f=std::fopen(path,"r")) {
+        char mode[8]{};
+        if(std::fgets(mode,sizeof(mode),f)) {
+            if(std::strcmp(mode,"on\n")==0)g_label_blit_enabled=true;
+            if(std::strcmp(mode,"off\n")==0)g_label_blit_enabled=false;
+        }
+        std::fclose(f);
+    }
+}
+#endif
+
+static void RefreshLabelWakeMode() {
+	static const char* path = std::getenv("KYTY_METAL_LABEL_WAKE_CONTROL");
+	if (!path) return;
+	if (FILE* file = std::fopen(path, "r")) {
+		char mode[8] {};
+		if (std::fgets(mode, sizeof(mode), file)) {
+			if (std::strcmp(mode, "on\n") == 0) g_label_wake_enabled = true;
+			if (std::strcmp(mode, "off\n") == 0) g_label_wake_enabled = false;
+		}
+		std::fclose(file);
+	}
+}
+
 // Returns 0 when the label was written on the CPU (now or on completion), otherwise the GPU-write
 // result from BufferCache::TryRecordGpuLabelWrite.
 static int PublishEopLabel(Libs::Graphics::BufferCache& cache,
                            Libs::Graphics::CommandBuffer& command,
                            Libs::Graphics::CommandScheduler& scheduler, void* dst, uint64_t value,
-                           uint32_t size, const void* owner) {
+                           uint32_t size, const void* owner, const std::shared_ptr<GuestQueueWake>& wake,
+                           bool simple_label) {
 	const auto address = reinterpret_cast<uint64_t>(dst);
 	uint64_t   probe   = 0;
+    if(Pm4WaitProfileEnabled()) {
+        auto& entry=Pm4WaitProfileSlot(address,size);
+        entry.label=true;entry.last_label_value=value;entry.label_tick=scheduler.CurrentTick();
+        if(owner) {
+            const auto* processor=static_cast<const CommandProcessor*>(owner);
+            entry.label_submit=processor->GetSubmitId();entry.label_compute=processor->IsAsyncComputeQueue();
+        }
+    }
 	// Any write here supersedes an earlier GPU label at this address; a GPU record below re-adds it.
 	g_pending_gpu_labels.erase(address);
 	// Once any label is deferred, later ones follow the same queue so values never regress.
@@ -2242,6 +2504,30 @@ static int PublishEopLabel(Libs::Graphics::BufferCache& cache,
 			const auto      d_flips      = flips - last_flips;
 			last_submits                 = submits;
 			last_flips                   = flips;
+			std::fprintf(stderr, "[QueueWait] flips=%llu elapsed_ms=%.3f retries=%llu label_retries=%llu early_label_retries=%llu early_label_queues=%llu\n",
+			             (unsigned long long)d_flips, g_blocked_wait_us / 1000.0,
+			             (unsigned long long)g_blocked_retries, (unsigned long long)g_label_retries,
+                         (unsigned long long)g_early_label_retries,(unsigned long long)g_early_label_queues);
+            g_early_label_retries=g_early_label_queues=0;
+			g_blocked_wait_us = g_blocked_retries = g_label_retries = 0;
+            ReportPm4WaitProfile();
+			RefreshLabelWakeMode();
+#if defined(__APPLE__)
+            if(MetalLabelPrefixConfigured()) {
+                std::fprintf(stderr,"[LabelPrefix] mode=%d accepted=%llu special=%llu backlog=%llu\n",
+                    int(g_label_prefix_enabled),(unsigned long long)g_prefix_accepted,
+                    (unsigned long long)g_prefix_special,(unsigned long long)g_prefix_backlog);
+                g_prefix_accepted=g_prefix_special=g_prefix_backlog=0;
+                RefreshLabelPrefixMode();
+            }
+            if(MetalLabelBlitConfigured()) {
+                std::fprintf(stderr,"[LabelBlit] mode=%d accepted=%llu special=%llu backlog=%llu rejected=%llu\n",
+                    int(g_label_blit_enabled),(unsigned long long)g_blit_accepted,(unsigned long long)g_blit_special,
+                    (unsigned long long)g_blit_backlog,(unsigned long long)g_blit_rejected);
+                g_blit_accepted=g_blit_special=g_blit_backlog=g_blit_rejected=0;
+                RefreshLabelBlitMode();
+            }
+#endif
 			const auto deferred_count    = g_eop_labels_deferred.exchange(0);
 			const auto immediate_count   = g_eop_labels_immediate.exchange(0);
 			const auto gpu_count         = g_eop_labels_gpu.exchange(0);
@@ -2268,6 +2554,33 @@ static int PublishEopLabel(Libs::Graphics::BufferCache& cache,
 			             static_cast<unsigned long long>(g_flush_by_reason[7].exchange(0)));
 		}
 	}
+#if defined(__APPLE__)
+    if(MetalLabelPrefixConfigured() && g_label_prefix_enabled) {
+        if(!deferred || !simple_label || CpuLabelsEnabled() ||
+           !command.GetContext().IsMapped(address,size))++g_prefix_special;
+        else if(g_eop_labels_in_flight.load(std::memory_order_acquire)!=0 ||
+                !scheduler.TryQueuePrefixEopLabel(address,value,size,wake))++g_prefix_backlog;
+        else {
+            ++g_prefix_accepted;g_eop_labels_deferred.fetch_add(1,std::memory_order_relaxed);
+            return 0;
+        }
+    }
+    if(MetalLabelBlitConfigured() && g_label_blit_enabled) {
+        if(!deferred || !simple_label || CpuLabelsEnabled() ||
+           !command.GetContext().IsMapped(address,size))++g_blit_special;
+        else if(g_eop_labels_in_flight.load(std::memory_order_acquire)!=0 ||
+                scheduler.HasPriorityOperationAtCurrentTick())++g_blit_backlog;
+        else if(Metal::MetalRenderer::Instance().TryQueueEopLabelBlit(address,value,size,
+                      scheduler.GetMasterSemaphore().MetalTimeline(),scheduler.CurrentTick(),wake)) {
+            ++g_blit_accepted;g_eop_labels_gpu.fetch_add(1,std::memory_order_relaxed);
+            // Do not register g_pending_gpu_labels: that would enable the
+            // Vulkan wait-by-order shortcut and bypass the actual guest load.
+            return 0;
+        } else ++g_blit_rejected;
+    }
+#else
+    (void)simple_label;
+#endif
 	const bool cpu_label = CpuLabelsEnabled() && g_gpu_pinned_labels.count(address) == 0;
 	if (cpu_label) {
 		if (cache.DeferCpuLabel(address, value, size)) {
@@ -2296,9 +2609,10 @@ static int PublishEopLabel(Libs::Graphics::BufferCache& cache,
 	}
 	g_eop_labels_deferred.fetch_add(1, std::memory_order_relaxed);
 	g_eop_labels_in_flight.fetch_add(1, std::memory_order_acq_rel);
-	scheduler.DeferPriorityOperation([address, value, size] {
+	scheduler.DeferPriorityOperation([address, value, size, wake] {
 		Libs::LibKernel::Memory::WriteBacking(address, &value, size);
 		g_eop_labels_in_flight.fetch_sub(1, std::memory_order_acq_rel);
+		if (wake) wake->PublishLabel();
 	});
 	return 0;
 }
@@ -2311,6 +2625,8 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
                                         uint32_t interrupt_context_id) {
 	static_assert(sizeof(T) == sizeof(uint32_t) || sizeof(T) == sizeof(uint64_t));
 
+	static const bool wake_on_label = std::getenv("KYTY_METAL_LABEL_WAKE") != nullptr && EopDeferredForMetal();
+	const auto wake = wake_on_label && g_label_wake_enabled && g_gpu_state ? g_gpu_state->m_queue_wake : nullptr;
 	auto& command = CurrentBuffer();
 
 	if (GraphicsRunDebugDumpEnabled()) {
@@ -2356,7 +2672,8 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 		auto* dst  = static_cast<uint32_t*>(dst_gpu_addr);
 		auto  data = static_cast<uint32_t>(value);
 		const int gpu_label =
-		    PublishEopLabel(m_renderer.GetBufferCache(), command, GetScheduler(), dst, data, sizeof(data), this);
+		    PublishEopLabel(m_renderer.GetBufferCache(), command, GetScheduler(), dst, data, sizeof(data), this, wake,
+                            !with_interrupt && !with_writeback && event_write_source!=0x04);
 
 		if (with_interrupt) {
 			if (with_writeback) {
@@ -2429,7 +2746,8 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 					auto* dst = static_cast<uint64_t*>(dst_gpu_addr);
 					const int gpu_label = PublishEopLabel(m_renderer.GetBufferCache(), command,
 					                                       GetScheduler(), dst,
-					                                       static_cast<uint64_t>(value), sizeof(value), this);
+					                                       static_cast<uint64_t>(value), sizeof(value), this, wake,
+                                       !with_interrupt && !with_writeback && event_write_source!=0x04);
 
 					if (with_interrupt) {
 						if (with_writeback) {

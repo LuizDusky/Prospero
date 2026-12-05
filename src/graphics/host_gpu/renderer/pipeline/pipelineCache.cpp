@@ -1,8 +1,10 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include <set>
 #include "graphics/host_gpu/renderer/pipeline/flatSrtControl.h"
 #include "graphics/host_gpu/renderer/pipeline/compiledSrtExperiment.h"
 #include "graphics/host_gpu/renderer/productionProfile.h"
 #include "graphics/host_gpu/metal/metalShaderAbi.h"
+#include "graphics/host_gpu/metal/metalUserClip.h"
 
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
@@ -11,6 +13,7 @@
 #include "common/profiler.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
@@ -320,8 +323,14 @@ bool MaterializeDescriptorExperiment(const ShaderRecompiler::IR::ResourcePlan& p
 	if (!has_recipes) ++a.no_recipe;
 	uint64_t sequence=0;
 	if (control.mode!=DescriptorEvaluationMode::Off) sequence=++control.sequences[&plan];
+    static const uint64_t verified_mask=[] {
+        const char* text=std::getenv("KYTY_SRT_VERIFY_EVERY");
+        if(!text)return uint64_t(511);
+        char* end=nullptr;const auto stride=std::strtoull(text,&end,10);
+        return uint64_t(end!=text && !*end && stride>=1 && stride<=512 && (stride&(stride-1))==0 ? stride-1 : 511);
+    }();
 	const auto action=ChooseFlatSrtAction(control.mode,has_recipes,plan.flat_srt_verified,plan.flat_srt_full_checks,sequence,
-	    rejected.load(std::memory_order_relaxed) || plan.flat_srt_rejected);
+	    rejected.load(std::memory_order_relaxed) || plan.flat_srt_rejected,verified_mask);
 	const auto recipes_before=a.stats.recipe_evaluations;
 	const auto begin=ProfileClockNs();
 	bool result;
@@ -580,9 +589,104 @@ bool ReadShaderGuestMemory(void*, uint64_t address, std::span<uint32_t> values) 
 	ProfileDetailScope profile("cpu_specialization_memory_read", address, values.size_bytes());
 	const bool success = !values.empty() &&
 	       Libs::LibKernel::Memory::TryReadGpuCleanBacking(address, values.data(), values.size_bytes());
+    if (!success) {
+        static const bool trace = std::getenv("KYTY_RESOURCE_FAILURE_TRACE") != nullptr;
+        if (trace) std::fprintf(stderr, "[ResourceRead] strict read rejected address=0x%llx bytes=%zu\n",
+            (unsigned long long)address, values.size_bytes());
+    }
 	if (success) if (auto* scheduler = ProfileThread().scheduler) scheduler->ProfileBufferUse(
 	    "cpu_consume_specialization", address, values.size_bytes(), 0);
 	return success;
+}
+
+static bool ValidateStridedImageReads(const ShaderRecompiler::IR::ResourcePlan& plan,
+                                      const ShaderRecompiler::IR::ResourceSnapshot& snapshot) {
+    // Unlike the earlier address-table path, a bounded V# record lookup may
+    // run in a compute shader that writes output images. Prove that the
+    // captured descriptor reads cannot be changed by those writes.
+    using namespace ShaderRecompiler::IR;
+    using namespace Libs::LibKernel::Memory;
+    if(!std::ranges::any_of(plan.descriptor_sources,[](const DescriptorSource& source) {
+        return source.indirect_image && source.indirect_image->direct_record_stride!=0;
+    }))return true;
+    const auto fail=[&](const char* why,uint64_t base=0,uint64_t size=0) {
+        std::fprintf(stderr,"[StridedImage] hash=%016llx %s base=%llx size=%llu\n",
+            (unsigned long long)plan.shader_hash,why,(unsigned long long)base,(unsigned long long)size);
+        return false;
+    };
+    struct Range {uint64_t base,size,backing;};
+    std::vector<Range> writes;
+    const auto add=[&](uint64_t base,uint64_t size) {
+        if(size==0 || base==0)return true;
+        uint64_t backing=0;
+        if(size>UINT64_MAX-base || !TryGetGuestBackingOffset(base,size,&backing) ||
+           size>UINT64_MAX-backing)return fail("cannot prove write backing",base,size);
+        writes.push_back({base,size,backing});
+        return true;
+    };
+    if(snapshot.buffers.size()<plan.info.buffers.size() || snapshot.images.size()<plan.info.images.size())
+        return fail("incomplete descriptor snapshot");
+    for(size_t i=0;i<plan.info.buffers.size();++i)if(plan.info.buffers[i].written) {
+        ShaderBufferResource b{};
+        std::copy_n(snapshot.buffers[i].dwords.begin(),4,b.fields);
+        if(b.SwizzleEnabled() || b.AddTid())return fail("unsupported writable V# layout");
+        if(!add(b.Base48(),b.GetSize()))return false;
+    }
+    for(size_t i=0;i<plan.info.images.size();++i)if(plan.info.images[i].written) {
+        ShaderTextureResource t{};
+        std::copy_n(snapshot.images[i].dwords.begin(),8,t.fields);
+        if(t.IsNull())continue;
+        const auto type=t.Type();
+        const bool volume=type==Prospero::ImageType::kColor3D;
+        const bool layered=type==Prospero::ImageType::kColor1DArray || type==Prospero::ImageType::kColor2DArray;
+        if(type!=Prospero::ImageType::kColor1D && type!=Prospero::ImageType::kColor2D && !volume && !layered)
+            return fail("unsupported writable T# shape",t.Base40());
+        if(t.TileMode()==Prospero::TileMode::kDepth || (!plan.info.images[i].r128 && t.MetaCompress()))
+            return fail("unproven writable T# metadata",t.Base40());
+        const uint32_t width=t.Width5()+1u,height=t.Height5()+1u,depth=t.Depth()+1u;
+        const uint32_t levels=std::max<uint32_t>(t.LastLevel(),plan.info.images[i].r128?t.LastLevel():t.MaxMip())+1u;
+        TileSizeAlign extent{};
+        // The same layout routine used by the reference texture resolver.
+        TileGetTextureTotalSize(t.Format(),width,height,volume||layered?depth:1u,
+                                levels,t.TileMode(),volume,extent);
+        if(!extent.size || !add(t.Base40(),extent.size))return fail("unproven writable T# extent",t.Base40(),extent.size);
+    }
+    if(!writes.empty())for(const auto& [base,size]:snapshot.specialization_reads) {
+        if(!size)continue;
+        uint64_t backing=0;
+        if(size>UINT64_MAX-base || !TryGetGuestBackingOffset(base,size,&backing) || size>UINT64_MAX-backing)
+            return fail("cannot prove descriptor read backing",base,size);
+        for(const auto& write:writes)if(
+            (base<write.base+write.size && write.base<base+size) ||
+            (backing<write.backing+write.size && write.backing<backing+size))
+            return fail("descriptor read overlaps shader output",base,size);
+    }
+    static std::atomic<unsigned> verified{0};
+    const auto n=++verified;
+    if(n<=8 || n%1000==0)std::fprintf(stderr,"[StridedImage] verified=%u hash=%016llx images=%zu captured_reads=%zu writes=%zu\n",
+        n,(unsigned long long)plan.shader_hash,snapshot.images.size(),snapshot.specialization_reads.size(),writes.size());
+    return true;
+}
+
+static void ReportResourceFailure(ShaderType stage, uint64_t hash,
+                                  std::span<const uint32_t> code,
+                                  std::span<const uint32_t> user_data) {
+    std::fprintf(stderr, "[ResourceFailure] stage=%u hash=0x%016llx code_dwords=%zu user_data_dwords=%zu\n",
+        static_cast<unsigned>(stage), (unsigned long long)hash, code.size(), user_data.size());
+    if (const char* dir = std::getenv("KYTY_RESOURCE_FAILURE_TRACE"); dir && *dir) {
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        if (!ec) {
+            const auto path = std::filesystem::path(dir) / fmt::format("{}_{:016x}.bin", static_cast<unsigned>(stage), hash);
+            if (FILE* f = std::fopen(path.c_str(), "wb")) {
+                const uint64_t lengths[] = {code.size(), user_data.size()};
+                std::fwrite(lengths, sizeof(uint64_t), 2, f);
+                std::fwrite(code.data(), sizeof(uint32_t), code.size(), f);
+                std::fwrite(user_data.data(), sizeof(uint32_t), user_data.size(), f);
+                std::fclose(f);
+            }
+        }
+    }
 }
 
 void DumpShaderSpirv(const char* stage_name, uint64_t shader_hash,
@@ -791,13 +895,61 @@ struct PipelineCache::ProgramCache {
 	                               ShaderRecompiler::TranslateResult            translated,
 	                               ShaderRecompiler::IR::ResourceSpecialization specialization,
 	                               uint32_t push_data_start_dword) {
+#if defined(__APPLE__)
+        if(Metal::UseNativeMetalBackend() && (options.stage==ShaderType::Local || options.stage==ShaderType::TessellationControl || options.stage==ShaderType::TessellationEvaluation)) {
+            // Use real SRT/descriptor specialization from ProgramCache::Get.
+            // Native quad stages bypass SPIR-V's triangle-only tessellation path.
+            auto& ir=translated.program;
+            ShaderRecompiler::PrepareProgramForEmission(ir,options,specialization,push_data_start_dword);
+            ShaderRecompiler::Msl::TessellationLayout layout;
+            std::string error;
+            if(!ShaderRecompiler::Msl::ReflectTessellationLayout(ir,options.input_info,layout,error))
+                EXIT("native tessellation reflection failed: %s\n",error.c_str());
+            auto msl=ShaderRecompiler::Msl::EmitTessellationProgram(ir,options.input_info,layout);
+            const uint64_t hash=Metal::NativeMslFunctionKey(options.shader_hash,static_cast<uint32_t>(options.stage),msl.source,msl.success);
+            if(!msl.success) {
+                MslLogUnsupported(hash,options.stage,msl.unsupported);
+                EXIT("required tessellation shader could not be translated\n");
+            }
+            const auto compiled=Metal::MetalShaderManager::Instance().CompileMslToFunction(msl.source,"main0",static_cast<uint32_t>(options.stage),hash);
+            if(!compiled.success) EXIT("required tessellation shader could not be compiled: %s\n",compiled.error_log.c_str());
+            MslCoverageCount(true,options.stage);
+            auto info=std::move(ir).TakeCompiledInfo();
+            info.shader_hash=hash;info.native_msl=true;info.metal_tessellation=true;
+            info.metal_tess_patch_base=layout.patch_base;info.metal_tess_patch_bytes=layout.patch_bytes;
+            info.metal_tess_control_readback=layout.control_readback;
+            std::fprintf(stderr,"[MetalTess] stage=%u guest=%016llx native=%016llx LS=%u HS=%u aux=%u@%u buffers=%zu\n",
+                (unsigned)options.stage,(unsigned long long)options.shader_hash,(unsigned long long)hash,
+                layout.local_stride,layout.control_stride,layout.patch_bytes,layout.patch_base,info.info.buffers.size());
+            return {.specialization=std::move(specialization),.program=std::move(info),.handle={.id=++next_shader_id,.module=nullptr}};
+        }
+#endif
 		auto backend_options = options;
 #if defined(__APPLE__)
 		backend_options.metal_guest_address_space =
 		    options.stage == ShaderType::Mesh && Metal::UseNativeMetalBackend();
 #endif
-		auto result = ShaderRecompiler::CompileProgram(std::move(translated), backend_options,
-		                                               specialization, push_data_start_dword);
+        // In MSL-only mode the finalized IR is the shader input. Building,
+        // optimizing, validating and dumping an unused SPIR-V module is wasted
+        // CPU work. Preserve that path for meshes, Vulkan and fallback mode.
+        bool direct_only=false;
+#if defined(__APPLE__)
+        static const bool msl_only=[] {
+            const char* value=std::getenv("KYTY_MSL_ONLY");
+            return value && value[0]=='1';
+        }();
+        direct_only=Metal::UseNativeMetalBackend() && msl_only &&
+                    options.stage!=ShaderType::Mesh && !options.dump_ir &&
+                    std::getenv("KYTY_MSL_DIRECT")==nullptr;
+#endif
+        auto result=[&]() -> ShaderRecompiler::CompileResult {
+            if(!direct_only)return ShaderRecompiler::CompileProgram(
+                std::move(translated),backend_options,specialization,push_data_start_dword);
+            ShaderRecompiler::PrepareProgramForEmission(translated.program,backend_options,
+                specialization,push_data_start_dword);
+            ShaderRecompiler::IR::ValidateProgram(translated.program,true);
+            return {.program=std::move(translated.program)};
+        }();
 
 		// KYTY_MSL_DIRECT=<0|1|2>: exercise the direct RDNA->MSL emitter alongside the
 		// existing SPIR-V path. 1 = log coverage, 2 = also dump the generated source.
@@ -836,12 +988,12 @@ struct PipelineCache::ProgramCache {
 			}
 		}
 
-		if (!ValidateShaderSpirv(options.dump_label, options.shader_hash, result.spirv)) {
+		if (!direct_only && !ValidateShaderSpirv(options.dump_label, options.shader_hash, result.spirv)) {
 			DumpShaderSpirv(stage_name, options.shader_hash, result.spirv);
 			EXIT("%s failed hash=0x%016" PRIx64 ": SPIR-V validation failed\n", options.dump_label,
 			     options.shader_hash);
 		}
-		DumpShaderSpirv(stage_name, options.shader_hash, result.spirv);
+		if(!direct_only) DumpShaderSpirv(stage_name, options.shader_hash, result.spirv);
 
 #if defined(__APPLE__)
 		if (Metal::UseNativeMetalBackend()) {
@@ -1042,7 +1194,7 @@ struct PipelineCache::ProgramCache {
 			ProfileDetailScope key_profile("cpu_program_static_key", params.hash);
 #if defined(__APPLE__)
 			if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
-				const bool pulls_vertices = stage == ShaderType::Vertex && Metal::UseNativeMetalBackend();
+				const bool pulls_vertices = (stage == ShaderType::Vertex || stage==ShaderType::Local) && Metal::UseNativeMetalBackend();
 				BuildStageStaticKey(input_info, lookup_key.static_state, pulls_vertices);
 			} else
 #endif
@@ -1066,9 +1218,12 @@ struct PipelineCache::ProgramCache {
 		if (entry != programs.end()) {
 			ProfileDetailEvent("cache_program_source_hit", profile_key);
 			{ ProfileDetailScope materialize("cpu_materialize_resources", params.hash);
-			EXIT_IF(!MaterializeDiagnosticWindow(
-			    entry->second.resource_plan, runtime, entry->second.resources,
-			    entry->second.specialization)); }
+            if (!MaterializeDiagnosticWindow(entry->second.resource_plan, runtime,
+                entry->second.resources, entry->second.specialization) ||
+                !ValidateStridedImageReads(entry->second.resource_plan,entry->second.resources)) {
+                ReportResourceFailure(stage, params.hash, params.code, user_data);
+                EXIT("shader resource materialization failed; see ResourceMaterialize diagnostics\n");
+            } }
 			if (const auto permutation = std::ranges::find_if(
 			        entry->second.permutations, [&](const Permutation& candidate) {
 				        const auto& layout = candidate.program.bindings;
@@ -1117,6 +1272,15 @@ struct PipelineCache::ProgramCache {
 		options.early_dump  = options.dump_ir;
 		options.dump_label  = label;
 		options.input_info  = stage_input;
+#if defined(__APPLE__)
+        static const bool device_coherence = [] {
+            const char* value = std::getenv("KYTY_MSL_DEVICE_COHERENCE");
+            const char* only = std::getenv("KYTY_MSL_ONLY");
+            return value && value[0] == '1' && only && only[0] == '1';
+        }();
+        options.metal_device_coherence = device_coherence &&
+            Metal::UseNativeMetalBackend() && stage == ShaderType::Compute;
+#endif
 
 		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
 			options.user_data_base = 8;
@@ -1134,9 +1298,12 @@ struct PipelineCache::ProgramCache {
 			entry = programs.try_emplace(lookup_key,
 			    ShaderRecompiler::IR::ExtractResourcePlan(translated.program)).first;
 			ProfileDetailScope materialize("cpu_materialize_resources", params.hash);
-			EXIT_IF(!MaterializeDiagnosticWindow(
-			    entry->second.resource_plan, runtime, entry->second.resources,
-			    entry->second.specialization));
+            if (!MaterializeDiagnosticWindow(entry->second.resource_plan, runtime,
+                entry->second.resources, entry->second.specialization) ||
+                !ValidateStridedImageReads(entry->second.resource_plan,entry->second.resources)) {
+                ReportResourceFailure(stage, params.hash, params.code, user_data);
+                EXIT("shader resource materialization failed; see ResourceMaterialize diagnostics\n");
+            }
 		}
 		entry->second.permutations.push_back(CompilePermutation(
 		    stage_name, options, std::move(translated), entry->second.specialization, push_data_cursor));
@@ -1464,9 +1631,16 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 	ProfileDetailScope profile("cpu_graphics_programs");
 	const bool tess_active = user_config.GetPrimType() == Prospero::PrimitiveType::kPatch;
 	std::array<ShaderParams, 3> vertex_params;
-	if (tess_active) {
-		vertex_params = PrepareTessellationPrograms(vertex_regs, context, vertex_info);
-	} else {
+    if (tess_active) {
+        vertex_params = PrepareTessellationPrograms(vertex_regs, context, vertex_info);
+#if defined(__APPLE__)
+        if (Metal::UseNativeMetalBackend()) {
+            const auto* enable=std::getenv("KYTY_METAL_TESS_PREPARE");
+            if(!enable || enable[0]!='1')
+                EXIT("native Metal tessellation is experimental; patch execution disabled\n");
+        }
+#endif
+    } else {
 		ProfileDetailScope prepare("cpu_prepare_vertex_program", vertex_regs.es_regs.data_addr);
 		vertex_params[0] = PrepareProgram(vertex_regs, context, user_config, vertex_info[0]);
 	}
@@ -1549,6 +1723,19 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 		clip.enabled = true;
 	}
 #if defined(__APPLE__)
+    if (Metal::UseNativeMetalBackend() && context.GetClipControl().user_clip_planes != 0) {
+        auto& final_vertex = vertex_info[tess_active ? 2u : 0u];
+        if (const char* reason = Metal::FixedUserClipUnsupportedReason(
+                context, final_vertex.pa_cl_vs_out_cntl, mesh_active)) {
+            std::fprintf(stderr, "[UserClipUnsupported] %s prim=%u VTE=%08x VS_OUT=%08x\n",
+                reason, unsigned(user_config.GetPrimType()),
+                context.GetScreenViewport().transform_control, final_vertex.pa_cl_vs_out_cntl);
+            CheckFixedUserClipPlanes(context);
+        }
+        final_vertex.metal_fixed_clip_mask = context.GetClipControl().user_clip_planes;
+        for (uint32_t word = 0; word < final_vertex.metal_fixed_clip_words.size(); ++word)
+            final_vertex.metal_fixed_clip_words[word] = context.GetUserClipPlaneWord(word);
+    }
 	const bool negative_one_to_one = !context.GetClipControl().dx_clip_space;
 	for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
 		vertex_info[i].clip_space.remap_z = negative_one_to_one;
@@ -1560,15 +1747,92 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 	if (pixel_active) {
 		result.pixel = m_program_cache->Get(pixel_params, pixel_info, push_data_cursor);
 	}
+#if defined(__APPLE__)
+    NativePixelParameterPlan native_linkage;
+    if(Metal::UseNativeMetalBackend() && pixel_active && pixel_info.stage &&
+       pixel_info.stage.program->native_msl) {
+        std::array<uint32_t,32> active{};uint32_t count=0,force_flat=0;
+        for(const auto& input:pixel_info.stage.program->info.inputs)
+            if(input.kind==ShaderRecompiler::IR::StageInputKind::Parameter && input.location<32) {
+                EXIT_IF(count>=active.size());
+                active[count++]=input.location;
+                if(input.force_flat)force_flat|=1u<<input.location;
+            }
+        native_linkage=BuildNativePixelParameterPlan(pixel_info,std::span(active).first(count),force_flat);
+        if(!mesh_active)vertex_info[tess_active?2u:0u].metal_parameter_aliases=native_linkage.aliases;
+    }
+#endif
 	for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
 		result.vertex[i] = m_program_cache->Get(vertex_params[i], vertex_info[i], push_data_cursor);
 	}
+#if defined(__APPLE__)
+    const auto& final_vertex = vertex_info[tess_active ? 2u : 0u];
+    if (final_vertex.metal_fixed_clip_mask != 0) {
+        if (!final_vertex.stage || !final_vertex.stage.program->native_msl) {
+            std::fprintf(stderr, "[UserClipUnsupported] fixed planes require native VS/TES\n");
+            CheckFixedUserClipPlanes(context);
+        }
+        static std::atomic<uint32_t> logged_fixed_clip {0};
+        if (logged_fixed_clip.fetch_add(1, std::memory_order_relaxed) < 16)
+            std::fprintf(stderr, "[UserClipNative] mask=%02x stage=%u guest=%016llx native=%016llx VTE=%08x VS_OUT=%08x\n",
+                final_vertex.metal_fixed_clip_mask, unsigned(final_vertex.logical_stage),
+                (unsigned long long)final_vertex.stage.program->guest_hash,
+                (unsigned long long)final_vertex.stage.program->shader_hash,
+                context.GetScreenViewport().transform_control, final_vertex.pa_cl_vs_out_cntl);
+    }
+    // Diagnose missing genuine exports without inventing a vertex output.
+    // The actual Metal pipeline still validates every interface.
+    if(Metal::UseNativeMetalBackend() && pixel_active && pixel_info.stage &&
+       pixel_info.stage.program->native_msl && vertex_info[tess_active?2u:0u].stage) {
+        const auto& vs=*vertex_info[tess_active?2u:0u].stage.program;
+        const auto& ps=*pixel_info.stage.program;
+        static std::set<std::pair<uint64_t,uint64_t>> seen_missing;
+        bool missing=false;
+        for(uint32_t i=0;i<32;++i)if(native_linkage.locations[i]) {
+            const auto src=ShaderPixelParameterMappedLocation(pixel_info,i);
+            if(!(vs.param_export_mask&(1u<<src)) || (mesh_active && native_linkage.aliases[native_linkage.locations[i]-1u]))
+                missing=true;
+        }
+        if(missing && seen_missing.size()<256 && seen_missing.insert({vs.shader_hash,ps.shader_hash}).second) {
+            std::fprintf(stderr,"[NativeVaryingMissing] VS=%016llx guest=%016llx exports=%08x PS=%016llx guest=%016llx mesh=%u tess=%u\n",
+                (unsigned long long)vs.shader_hash,(unsigned long long)vs.guest_hash,vs.param_export_mask,
+                (unsigned long long)ps.shader_hash,(unsigned long long)ps.guest_hash,mesh_active,tess_active);
+            for(uint32_t i=0;i<32;++i)if(native_linkage.locations[i]||native_linkage.defaults[i])
+                std::fprintf(stderr,"[NativeVaryingInput] attr=%u setting=%08x physical=%u location=%d default=%d flat=%u\n",
+                    i,pixel_info.interpolator_settings[i],ShaderPixelParameterMappedLocation(pixel_info,i),
+                    int(native_linkage.locations[i])-1,int(native_linkage.defaults[i])-1,(native_linkage.flat_mask>>i)&1u);
+        }
+    }
+
+    if(tess_active && Metal::UseNativeMetalBackend()) {
+        // This checkpoint keeps production draws from using the LS kernel as a
+        // vertex function. The next step integrates the dedicated draw encoder.
+        for(uint32_t i=0;i<3;++i) {
+            const auto& st=vertex_info[i].stage;
+            EXIT_IF(!st || !st.program->metal_tessellation);
+            static std::unordered_set<uint64_t> logged_patch_stage;
+            if(!logged_patch_stage.insert(st.program->shader_hash).second) continue;
+            std::fprintf(stderr,"[MetalTess] real stage %u: user=%zu buffers=%zu srt=%zu images=%zu samplers=%zu\n",i,st.resources->user_data.size(),st.resources->buffers.size(),st.resources->flattened_srt.size(),st.resources->images.size(),st.resources->samplers.size());
+            for(size_t j=0;j<st.resources->images.size();++j) {
+                const auto& d=st.resources->images[j].dwords;
+                std::fprintf(stderr,"[MetalTess] image %zu: %08x %08x %08x %08x %08x %08x %08x %08x\n",j,d[0],d[1],d[2],d[3],d[4],d[5],d[6],d[7]);
+            }
+            for(size_t b=0;b<st.resources->buffers.size();++b) {
+                const auto& d=st.resources->buffers[b].dwords;
+                std::fprintf(stderr,"[MetalTess] resource %zu: %08x %08x %08x %08x\n",b,d[0],d[1],d[2],d[3]);
+            }
+        }
+        const auto* execute=std::getenv("KYTY_METAL_TESS_EXECUTE");
+        if(!execute || execute[0]!='1') EXIT("native patch shaders prepared with real descriptors; draw encoder integration checkpoint\n");
+    }
+#endif
 	return result;
 }
 
 ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,
                                                const HW::ShaderRegisters&   sh,
-                                               ShaderComputeInputInfo&      input_info) {
+                                               ShaderComputeInputInfo&      input_info,
+                                               uint32_t direct_group_z_count,uint32_t group_z_index) {
 	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
 	const auto        params      = PrepareProgram(regs, sh, input_info);
 	// Metal's native emitter can back an oversized LDS with a private buffer.
@@ -1577,6 +1841,32 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 #if defined(__APPLE__)
 	native_metal = Metal::UseNativeMetalBackend();
 	if (native_metal) input_info.metal_threadgroup_limit_dwords = Metal::NativeMetalThreadgroupLimitDwords();
+    // Bring-up allowlist: the captured program uses s2/s3 as XY group
+    // coordinates and s4 to index a 148-byte record of V#/T# descriptors.
+    // It contains no cross-group synchronization. Do not apply to arbitrary
+    // shaders or an unverified register/dispatch shape.
+    static const bool group_z_opt_in=[] {
+        const auto* v=std::getenv("KYTY_METAL_GROUP_Z_SPECIALIZE");
+        return v && v[0]=='1';
+    }();
+    if(native_metal && group_z_opt_in && params.hash==0xe042c5de1f18d724ull) {
+        if(!direct_group_z_count || direct_group_z_count>64 || params.user_data_count!=2 ||
+           input_info.workgroup_register!=2 || !input_info.group_id[0] || !input_info.group_id[1] ||
+           !input_info.group_id[2] || input_info.dispatch_thread_dimensions)
+            EXIT("unsupported direct-Z specialization: groups=%u user=%u group_regs=%u XYZ=%u%u%u thread_dims=%u\n",
+                direct_group_z_count,params.user_data_count,input_info.workgroup_register,
+                input_info.group_id[0],input_info.group_id[1],input_info.group_id[2],input_info.dispatch_thread_dimensions);
+        input_info.fixed_group_z=group_z_index==UINT32_MAX?0u:group_z_index;
+        EXIT_IF(input_info.fixed_group_z>=direct_group_z_count);
+        static std::unordered_set<uint64_t> seen;
+        if(seen.insert((uint64_t(direct_group_z_count)<<32)|input_info.fixed_group_z).second)
+            std::fprintf(stderr,"[ComputeZSlab] guest=%016llx original_z=%u slab=%u threads=%ux%ux%u\n",
+                (unsigned long long)params.hash,direct_group_z_count,input_info.fixed_group_z,
+                input_info.threads_num[0],input_info.threads_num[1],input_info.threads_num[2]);
+    } else if(group_z_index!=UINT32_MAX) {
+        EXIT("unexpected specialized compute slab\n");
+    }
+
 #endif
 	// KYTY_CS_LDS_MIN=<dwords>: raise the LDS declaration (diagnosis).
 	static const uint32_t lds_min = [] {

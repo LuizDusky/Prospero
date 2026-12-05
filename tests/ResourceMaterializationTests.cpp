@@ -1371,6 +1371,10 @@ int main(int argc, char** argv) {
           "zero executed coverage was treated as verified");
     Check(ChooseFlatSrtAction(DescriptorEvaluationMode::Fast,true,true,1,2,false)==FlatSrtAction::Candidate,
           "validated plan did not execute candidate");
+    Check(ChooseFlatSrtAction(DescriptorEvaluationMode::Fast,true,true,1,64,false,63)==FlatSrtAction::Compare &&
+          ChooseFlatSrtAction(DescriptorEvaluationMode::Fast,true,true,1,63,false,63)==FlatSrtAction::Candidate &&
+          ChooseFlatSrtAction(DescriptorEvaluationMode::Fast,true,true,1,63,false,0)==FlatSrtAction::Compare,
+          "configurable verified comparison cadence");
     Check(ChooseFlatSrtAction(DescriptorEvaluationMode::Fast,true,true,1,512,false)==FlatSrtAction::Compare,
           "enabled plan lost periodic revalidation");
     Check(ChooseFlatSrtAction(DescriptorEvaluationMode::Fast,false,true,1,2,false)==FlatSrtAction::Reference &&

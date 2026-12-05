@@ -6,10 +6,14 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
+#include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/metal/metalUserClip.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/Tessellation.h"
+#include "graphics/shader/recompiler/backend/msl/MslEmitter.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
 #include "graphics/shader/recompiler/frontend/cfg/ShaderCFG.h"
@@ -19,6 +23,7 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
+#include "graphics/shader/recompiler/ir/passes/MetalDeviceCoherence.h"
 #include "graphics/shader/recompiler/ir/passes/ReadLaneElimination.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
@@ -45,6 +50,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <chrono>
 #include <vector>
 
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
@@ -4311,6 +4317,165 @@ void TestImageAtomicWidthDecoder() {
         "unsupported 64-bit image atomic silently decoded as 32-bit");
 }
 
+// Words independently assembled by LLVM for gfx1030. Both FI encodings
+// and selectors with bits 22/23 set must survive the compact decoder.
+void TestCompactDpp8() {
+  using namespace ShaderRecompiler::Decoder;
+  for (bool fi : {false,true}) {
+    const uint32_t alu[] = {fi ? 0x060004eau : 0x060004e9u, 0xfac68801u};
+    Instruction inst;
+    DecodeInstruction(alu,0,inst);
+    Check(inst.family==Family::VOP2 && inst.opcode==Opcode::V_ADD_F32 &&
+          inst.word_count==2 && inst.src_count==2 && inst.dst.reg==0 &&
+          inst.src0.reg==1 && inst.src1.reg==2 && inst.src0.dpp8 &&
+          inst.src0.dpp_ctrl==0xfac688 && inst.src0.dpp_fetch_inactive==fi &&
+          inst.src0.dpp_row_mask==15 && inst.src0.dpp_bank_mask==15 &&
+          !inst.src0.negate && !inst.src0.absolute && !inst.src1.negate && !inst.src1.absolute,
+          "compact VOP2 DPP8 decoded selector bits as modifiers or lost FI");
+    const uint32_t mov[] = {fi ? 0x7e0002eau : 0x7e0002e9u,0xfac68801u};
+    DecodeInstruction(mov,0,inst);
+    Check(inst.family==Family::VOP1 && inst.opcode==Opcode::V_MOV_B32 &&
+          inst.word_count==2 && inst.src0.dpp8 && inst.src0.dpp_fetch_inactive==fi &&
+          inst.src0.dpp_ctrl==0xfac688,"compact VOP1 DPP8 lost FI or selectors");
+  }
+}
+
+// Independently assembled gfx1030 code: reflect the actual LDS access,
+// including copies, constant adds and wide writes/reads, not a guessed stride.
+void TestPredicatedTessellationPatchAddress() {
+  using namespace ShaderRecompiler;
+  using namespace ShaderRecompiler::IR;
+  Program program;program.stage=ShaderType::TessellationControl;
+  program.block_storage.push_back(std::make_unique<Block>());
+  auto* block=program.block_storage.back().get();program.blocks.push_back(block);
+  const auto emit=[&](ValueOpcode op,std::initializer_list<Value> args){return Value(&block->AppendNewInst(op,args));};
+  const auto invocation=emit(ValueOpcode::GetBuiltin,{Value(static_cast<uint32_t>(StageInputKind::InvocationId)),Value(0u)});
+  const auto active=emit(ValueOpcode::ULessThan32,{invocation,Value(1u)});
+  const auto selected=emit(ValueOpcode::SelectU32,{active,Value(1u),invocation});
+  const auto low24=emit(ValueOpcode::BitFieldUExtract,{selected,Value(0u),Value(24u)});
+  const auto delta=emit(ValueOpcode::IMul32,{low24,Value(96u)});
+  const auto address=emit(ValueOpcode::ISub32,{Value(32768u),delta});
+  const auto base=emit(ValueOpcode::TessellationBase,{Value(0u)});
+  const auto handle=emit(ValueOpcode::GetBufferResource,{Value(0u),Value(0u),Value(0u),Value(0u)});
+  program.memory_info.push_back({.kind=ResourceKind::Buffer,.offen=true});
+  auto& store=block->AppendNewInst(ValueOpcode::StoreBufferU32,{handle,Value(0u),address,base,Value(0x3f800000u),active});
+  store.SetFlags(MemoryFlags{.index=0});
+  ShaderVertexInputInfo vertex{};vertex.tess={.input_control_points=1,.output_control_points=4,.ls_stride=8,.hs_stride=48,.domain=2,.partitioning=2,.output_topology=3};
+  CompileOptions opts{};opts.stage=program.stage;opts.input_info.vertex=&vertex;
+  LowerTessellationMemory(program,opts);
+  size_t count=0;
+  for(const auto& inst:*block) if(inst.GetOpcode()==ValueOpcode::SetTessellationAttribute) {
+    ++count;
+    Check(inst.Arg(0).U32()==static_cast<uint32_t>(TessellationAttribute::PatchOutput) && inst.Arg(1).IsImmediate() && inst.Arg(1).U32()==32672u && inst.Arg(3).Resolve()==active.Resolve(),
+      "predicated ring arithmetic lost per-patch output address or EXEC");
+  }
+  Check(count==1,"tessellation patch write disappeared");
+}
+
+void TestBranchedTessellationStride() {
+  using namespace ShaderRecompiler;
+  // Branch over one arm, join identical address definitions, then loop
+  // through unrelated register writes before the actual LDS store.
+  const uint32_t local[] = {
+      0xbf840002u, // s_cbranch_scc0 -> second definition
+      0x161406c0u, // v_mul_u32_u24 v10,64,v3
+      0xbf820001u, // s_branch -> join
+      0x161406c0u, // same affine definition on other path
+      0x7e160280u, // v_mov_b32 v11,0
+      0x4a161681u, // v_add_nc_u32 v11,1,v11
+      0xbf85fffeu, // s_cbranch_scc1 -> unrelated increment
+      0xdb7c0000u,0x0000000au, // ds_write_b128 v10,v[0:3]
+      0xbe802006u
+  };
+  const uint32_t control[] = {0xd548000au,0x02151101u,0x161614c0u,0xdbfc0000u,0x0c00000bu,
+      0x161614ffu,0x50u,0xe0781000u,0x02020c0bu,0xbf810000u};
+  ShaderTessellationInputInfo tess{.input_control_points=3,.output_control_points=3};
+  AnalyzeTessellationPrograms(local,control,tess);
+  Check(tess.ls_stride==64 && tess.hs_stride==80,"branch/loop lost affine tessellation stride");
+}
+
+void TestMaskedShiftZeroBits() {
+  using namespace ShaderRecompiler::IR;
+  Program program;program.stage=ShaderType::TessellationControl;
+  program.block_storage.push_back(std::make_unique<Block>());
+  auto* block=program.block_storage.back().get();program.blocks.push_back(block);
+  const auto emit=[&](ValueOpcode op,std::initializer_list<Value> args){return Value(&block->AppendNewInst(op,args));};
+  const auto invocation=emit(ValueOpcode::GetBuiltin,{Value(static_cast<uint32_t>(StageInputKind::InvocationId)),Value(0u)});
+  for(uint32_t n=0;n<64;++n) {
+    const auto bits=n&31u;
+    const auto left=emit(ValueOpcode::ShiftLeftLogical32,{invocation,Value(n)});
+    const auto right=emit(ValueOpcode::ShiftRightLogical32,{invocation,Value(n)});
+    for(bool reverse:{false,true}) {
+      const auto test=[&](Value v,uint32_t mask,bool zero) {
+        auto result=reverse?emit(ValueOpcode::BitwiseAnd32,{Value(mask),v}):emit(ValueOpcode::BitwiseAnd32,{v,Value(mask)});
+        auto& ref=block->AppendNewInst(ValueOpcode::ReferenceU32,{result});
+        ConstantPropagationPass(program.blocks);
+        const auto folded=ref.Arg(0).Resolve();
+        Check(zero?(folded.IsImmediate()&&folded.U32()==0u):!folded.IsImmediate(),
+            "mask and shift incorrectly folded known/unknown bits");
+      };
+      test(left,~(UINT32_MAX<<bits),true);
+      test(right,~(UINT32_MAX>>bits),true);
+      test(left,1u<<bits,false);
+      test(right,1u<<(31u-bits),false);
+    }
+  }
+}
+
+void TestMaskedPatchOrdinalStride() {
+  using namespace ShaderRecompiler;
+  // HS uses a mask instead of BFE to extract the packed patch ordinal.
+  // With one isolated patch this byte is zero, while CP bits still vary.
+  const uint32_t local[] = {0x161406c0u,0xdb7c0000u,0x0000000au,0xbe802006u};
+  const uint32_t control[] = {
+    0xd548000au,0x02151101u, // v_bfe_u32 v10,v1,8,5
+    0x361002ffu,0xffu, // v_and_b32 v8,0xff,v1
+    0x160414c0u, // v_mul_u32_u24 v2,64,v10
+    0xd5430006u,0x040a10ffu,0xc0u, // v_mad_u32_u24 v6,192,v8,v2
+    0xd8d80000u,0x0c000006u, // ds_read_b32 v12,v6
+    0xd543000bu,0x042a10ffu,0xf0u, // v_mad_u32_u24 v11,240,v8,v10
+    0x161616ffu,0x50u, // v_mul_u32_u24 v11,80,v11
+    0xe0701000u,0x020c0c0bu, // buffer_store_dword v12,v11,s[48:51],s2 offen
+    0xbf810000u
+  };
+  ShaderTessellationInputInfo tess{.input_control_points=4,.output_control_points=4};
+  AnalyzeTessellationPrograms(local,control,tess);
+  Check(tess.ls_stride==64 && tess.hs_stride==80,"masked patch ordinal changed tessellation stride");
+}
+
+void TestWideTessellationStride() {
+  using namespace ShaderRecompiler;
+  const uint32_t local[] = {0x161406c0u,0x7e16030au,0x4a161690u,0xdb7c0000u,0x0000000bu,0xbe802006u};
+  const uint32_t control[] = {0xd548000au,0x02151101u,0x161614c0u,0xdbfc0000u,0x0c00000bu,
+      0x161614ffu,0x50u,0xe0781000u,0x02020c0bu,0xbf810000u};
+  ShaderTessellationInputInfo tess{.input_control_points=3,.output_control_points=3,.domain=1,.partitioning=2,.output_topology=2};
+  AnalyzeTessellationPrograms(local,control,tess);
+  Check(tess.ls_stride==64 && tess.hs_stride==80,"wide LDS tessellation reflection lost actual stride");
+}
+
+void TestCapturedTruncF64() {
+  using namespace ShaderRecompiler;
+  const uint32_t captured[] = {0x7e162f0bu};
+  Decoder::Instruction inst;
+  Decoder::DecodeInstruction(captured, 0u, inst);
+  Check(inst.opcode == Decoder::Opcode::V_TRUNC_F64 && inst.dst.reg == 11u &&
+        inst.src0.reg == 11u && inst.src_count == 1u,
+        "captured GT7 FP64 truncate did not decode");
+  const uint32_t shader[] = {
+      EncodeVop1(0x01,11,255), 0x00000000u,
+      EncodeVop1(0x01,12,255), 0xbff80000u,
+      captured[0],
+      EncodeMubuf0(0x1c,0,false), EncodeMubuf1(11,12,0),
+      EncodeMubuf0(0x1c,4,false), EncodeMubuf1(12,12,0),
+      0xbf810000u,
+  };
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.dump_ir = true;
+  auto result = RecompileForTest(shader,options);
+  Check(!result.spirv.empty() && result.ir_dump.find("FPTrunc64") != std::string::npos,
+        "captured FP64 truncate did not survive translation into typed IR and SPIR-V");
+}
+
 void TestNewShaderDecoderArchitecture() {
   using namespace ShaderRecompiler::Decoder;
 
@@ -6350,6 +6515,208 @@ void TestPerspectiveCentroidInputs() {
   }
 }
 
+void TestUserClipPlaneState() {
+  HW::Context context;
+  const uint32_t patterns[] = {0x3f800000u, 0xbf800000u, 0x80000000u, 0x7f800000u,
+                               0x7fc01234u, 0xffc54321u};
+  for (uint32_t word = 0; word < 24; ++word) {
+    Check(context.GetUserClipPlaneWord(word) == 0, "user clip default is not zero");
+    context.SetUserClipPlaneWord(word, patterns[word % 6] ^ (word < 6 ? 0u : word << 4));
+  }
+  // A register load is legal while disabled; coefficients must not activate clipping.
+  Check(context.GetClipControl().user_clip_planes == 0, "coefficient write enabled clipping");
+  CheckFixedUserClipPlanes(context);
+  const HW::Context saved = context;
+  for (uint32_t enabled = 1; enabled < 64; ++enabled) {
+    auto clip = context.GetClipControl();
+    clip.user_clip_planes = static_cast<uint8_t>(enabled);
+    context.SetClipControl(clip);
+    for (uint32_t word = 0; word < 24; ++word)
+      Check(context.GetUserClipPlaneWord(word) == saved.GetUserClipPlaneWord(word),
+            "enabling clipping changed its coefficients");
+  }
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+  ExpectFatal([&] { CheckFixedUserClipPlanes(context); }, "active user clipping was silently ignored");
+  ExpectFatal([&] { context.SetUserClipPlaneWord(24, 1); }, "user clip register overflow was accepted");
+#endif
+  context.Reset();
+  for (uint32_t word = 0; word < 24; ++word)
+    Check(context.GetUserClipPlaneWord(word) == 0, "context reset retained user clip coefficients");
+  context = saved;
+  for (uint32_t word = 0; word < 24; ++word)
+    Check(context.GetUserClipPlaneWord(word) == (patterns[word % 6] ^ (word < 6 ? 0u : word << 4)),
+          "context restore changed coefficient bits");
+  CheckFixedUserClipPlanes(context);
+}
+
+void TestNativeFixedUserClipPolicy() {
+  HW::Context context;
+  auto clip = context.GetClipControl();
+  clip.user_clip_planes = 1;
+  context.SetClipControl(clip);
+  context.SetViewportTransformControl(0x43fu);
+  for (uint32_t mask = 1; mask < 64; ++mask) {
+    clip.user_clip_planes = static_cast<uint8_t>(mask);
+    context.SetClipControl(clip);
+    Check(Metal::FixedUserClipUnsupportedReason(context, 0, false) == nullptr,
+          "homogeneous fixed user planes rejected");
+  }
+  Check(Metal::FixedUserClipUnsupportedReason(context, 0, true) != nullptr,
+        "mesh fixed user planes accepted without implementation");
+  Check(Metal::FixedUserClipUnsupportedReason(context, 1, false) != nullptr &&
+        Metal::FixedUserClipUnsupportedReason(context, 0x100, false) != nullptr,
+        "fixed and exported clip/cull planes combined without a contract");
+  for (uint32_t vte : {0u, 0x53fu, 0x63fu, 0x73fu}) {
+    context.SetViewportTransformControl(vte);
+    Check(Metal::FixedUserClipUnsupportedReason(context, 0, false) != nullptr,
+          "pre-divided position incorrectly used as homogeneous coordinates");
+  }
+  context.SetViewportTransformControl(0x43fu);
+  for (uint32_t mode = 0; mode < 5; ++mode) {
+    auto unsupported = clip;
+    if (mode == 0) unsupported.user_clip_plane_mode = 1;
+    if (mode == 1) unsupported.user_clip_plane_cull_only = true;
+    if (mode == 2) unsupported.user_clip_plane_negate_y = true;
+    if (mode == 3) unsupported.clip_disable = true;
+    if (mode == 4) unsupported.user_clip_planes = 0x80;
+    context.SetClipControl(unsupported);
+    Check(Metal::FixedUserClipUnsupportedReason(context, 0, false) != nullptr,
+          "unsupported fixed clipping mode escaped validation");
+  }
+  clip.user_clip_planes = 0;
+  context.SetClipControl(clip);
+  context.SetViewportTransformControl(0);
+  Check(Metal::FixedUserClipUnsupportedReason(context, 0xffffu, true) == nullptr,
+        "disabled fixed clipping changed unrelated raster state");
+
+  ShaderVertexInputInfo input{};
+  const auto baseline = MakeStageStaticKey(input);
+  input.metal_fixed_clip_mask = 1;
+  const auto enabled = MakeStageStaticKey(input);
+  Check(enabled != baseline, "fixed clip interface absent from shader key");
+  input.metal_fixed_clip_words[0] = 0xbf18761d;
+  input.metal_fixed_clip_words[2] = 0xc5019b37;
+  Check(enabled == MakeStageStaticKey(input), "dynamic plane coefficient specialized the shader");
+  input.metal_fixed_clip_mask = 0x20;
+  Check(enabled != MakeStageStaticKey(input), "sparse fixed-plane mask reused wrong shader");
+  input.metal_fixed_clip_mask = 0;
+  Check(baseline == MakeStageStaticKey(input), "inactive key changed with stale coefficients");
+}
+
+
+void TestNativeDeviceCoherence() {
+  using namespace ShaderRecompiler;
+  using IR::DeviceWaitDrain;
+  using IR::WaitcntFlags;
+  using IR::WaitcntKind;
+  const auto compound = [](uint32_t imm) {
+    return WaitcntFlags{.raw = EncodeSopp(0x0c, imm), .kind = WaitcntKind::Compound};
+  };
+  Check(compound(0x3f70).DeviceDrain() == DeviceWaitDrain::Reads,
+        "VM zero was not recognized");
+  for (uint32_t imm : {0x3f71u, 0x7f70u, 0xff7fu, 0xc07fu})
+    Check(compound(imm).DeviceDrain() == DeviceWaitDrain::None,
+          "split/nonzero VM counter incorrectly became a full device drain");
+  for (auto kind : {WaitcntKind::Vm, WaitcntKind::Vs}) {
+    const WaitcntFlags zero{.raw = 0x007d0000u, .kind = kind};
+    Check(zero.DeviceDrain() == (kind == WaitcntKind::Vm ? DeviceWaitDrain::Reads : DeviceWaitDrain::Writes),
+          "SOPK null zero counter was not recognized");
+    for (uint32_t raw : {0x007d0001u, 0x00000000u, 0x00020000u}) {
+      Check(WaitcntFlags{.raw = raw, .kind = kind}.DeviceDrain() == DeviceWaitDrain::None,
+            "dynamic or nonzero SOPK threshold treated as static zero");
+    }
+  }
+  for (auto kind : {WaitcntKind::Unknown, WaitcntKind::Exp, WaitcntKind::Lgkm, WaitcntKind::Depctr})
+    Check(WaitcntFlags{.raw = 0x007d0000u, .kind = kind}.DeviceDrain() == DeviceWaitDrain::None,
+          "unrelated wait became a device fence");
+  Check(!IR::HasSideEffects(IR::ValueOpcode::Waitcnt), "Waitcnt globally marked side-effecting");
+
+  // Real RDNA decode -> SSA -> DCE -> resource tracking -> specialization -> MSL.
+  // s0 is only a loop counter; the immutable descriptor is s[4:7].
+  std::array<uint32_t, 12> code{
+    EncodeSMovB32(0, 128), EncodeVop1(0x01, 1, 128),
+    EncodeMubuf0(0x0c, 0, false, true), EncodeMubuf1(0, 1, 1),
+    EncodeSopp(0x0c, 0x3f70),
+    EncodeMubuf0(0x1c, 4, false, false), EncodeMubuf1(0, 1, 1),
+    EncodeSopk(0x17, 0x7d, 0),
+    EncodeSop2(0x00, 0, 0, 129), EncodeSopc(0x0a, 0, 130),
+    EncodeSopp(0x05, 0xfff7u), EncodeSopp(0x01)
+  };
+  std::array<uint32_t, 8> user{0,0,0,0,0x10000,0,64,
+      (3u << 28u) | (uint32_t(Prospero::BufferFormat::k32UInt) << 12u) | DstSel(4,5,6,7)};
+  ShaderComputeInputInfo compute{};
+  compute.wave_size = 64; compute.host_subgroup_size = 32;
+  compute.threads_num[0] = 64; compute.threads_num[1] = compute.threads_num[2] = 1;
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.user_data = user; options.input_info.compute = &compute; options.dump_ir = false;
+  const auto count_waits = [](const IR::Program& ir) {
+    uint32_t count = 0;
+    for (const auto* block : ir.blocks) for (const auto& inst : *block)
+      count += inst.GetOpcode() == IR::ValueOpcode::Waitcnt;
+    return count;
+  };
+  const auto count_text = [](const std::string& text, std::string_view needle) {
+    size_t count = 0, at = 0;
+    while ((at = text.find(needle, at)) != std::string::npos) { ++count; at += needle.size(); }
+    return count;
+  };
+  auto baseline = RecompileForTest(code, options);
+  const auto baseline_msl = Msl::EmitProgram(baseline.program, options.input_info);
+  Check(baseline_msl.success && count_waits(baseline.program) == 0 &&
+        baseline_msl.source.find("KYTY_MSL_DEVICE_COHERENCE_3_2") == std::string::npos,
+        "disabled opt-in changed baseline waits/language");
+  options.metal_device_coherence = true;
+  auto enabled = RecompileForTest(code, options);
+  Check(count_waits(enabled.program) == 2 && IR::HasMetalDeviceWaits(enabled.program),
+        "device drains were eliminated before native emission");
+  Check(IR::MetalDeviceCoherenceUnsupportedReason(enabled.program) == nullptr,
+        "direct raw32 protocol rejected after specialization");
+  bool read_wait = false, write_wait = false;
+  for (const auto* block : enabled.program.blocks) for (const auto& inst : *block) {
+    if (inst.GetOpcode() != IR::ValueOpcode::Waitcnt) continue;
+    const auto flags = inst.Flags<WaitcntFlags>();
+    read_wait |= flags.raw == code[4] && flags.kind == WaitcntKind::Compound;
+    write_wait |= flags.raw == code[7] && flags.kind == WaitcntKind::Vs;
+    Check(inst.MayHaveSideEffects(), "selected device wait not retained by DCE");
+  }
+  Check(read_wait && write_wait, "decoder discarded wait identity or SGPR_NULL encoding");
+  const auto native = Msl::EmitProgram(enabled.program, options.input_info);
+  Check(native.success && native.wave64_pair &&
+        native.source.find("KYTY_MSL_DEVICE_COHERENCE_3_2") != std::string::npos &&
+        native.source.find("coherent(device) device uint *buffers") != std::string::npos &&
+        native.source.find("atomic_load_explicit((coherent(device) device atomic_uint*)") != std::string::npos &&
+        native.source.find("atomic_store_explicit((coherent(device) device atomic_uint*)") != std::string::npos &&
+        count_text(native.source, "atomic_thread_fence(") == 2,
+        "word atomics/device fences missing or duplicated across wave halves");
+
+  auto dead = code; dead[6] = EncodeMubuf1(1, 1, 1); // loaded v0 becomes dead
+  auto dead_result = RecompileForTest(dead, options);
+  Check(count_waits(dead_result.program) == 0,
+        "dead coherent read left waits in resource/fill analysis");
+  auto dynamic = code; dynamic[7] = EncodeSopk(0x17, 0, 0);
+  auto dynamic_result = RecompileForTest(dynamic, options);
+  Check(count_waits(dynamic_result.program) == 0, "dynamic VS threshold enabled raw32 protocol");
+  auto partial = code; partial[4] = EncodeSopp(0x0c, 0x7f70);
+  auto partial_result = RecompileForTest(partial, options);
+  Check(count_waits(partial_result.program) == 0, "nonzero VM counter enabled raw32 protocol");
+  user[5] = 2u << 16u;
+  auto unsupported = RecompileForTest(code, options);
+  const auto unsupported_msl = Msl::EmitProgram(unsupported.program, options.input_info);
+  Check(count_waits(unsupported.program) == 0 &&
+        unsupported_msl.source.find("KYTY_MSL_DEVICE_COHERENCE_3_2") == std::string::npos,
+        "unsupported specialization retained 3.2 fence metadata");
+  user[5] = 0;
+  for (auto stage : {ShaderType::Vertex, ShaderType::Pixel, ShaderType::Local,
+                    ShaderType::TessellationControl, ShaderType::TessellationEvaluation}) {
+    auto translated = TranslateProgram(code, options);
+    translated.program.stage = stage;
+    Check(!IR::PreserveMetalDeviceWaits(translated.program, true) &&
+          !IR::HasMetalDeviceWaits(translated.program),
+          "graphics/tessellation retained device-protocol waits");
+  }
+  std::puts("Native device coherence: decoded wait identity, split/dynamic counters, live/dead DCE, specialization fallback and paired-wave emission passed");
+}
+
 void TestPsInputCountRegisterDecode() {
   HW::Context context;
   // NUM_INTERP is 3 while bit 14 is an independent control flag that must be
@@ -7835,9 +8202,22 @@ void TestNewShaderRecompilerCfgLoopHeaderDynamicScalarBufferLoadStructured() {
 
   auto options = MakeCompileOptions(ShaderType::Compute);
   options.dump_ir = true;
-  ExpectFatal([&] { (void)RecompileForTest(shader, options); },
-              "self-modifying scalar-buffer descriptor did not terminate "
-              "compilation");
+  // The descriptor low word is replaced by a load on each iteration.
+  // CPU materialization must not freeze it at the initial user SGPR.
+  // The indirect scalar path now deliberately supports the runtime phi.
+  auto result=RecompileForTest(shader,options);
+  CheckSpirvBinaryValidates(result.spirv);
+  using namespace ShaderRecompiler::IR;
+  unsigned indirect=0;
+  for(auto* block:result.program.blocks)for(const auto& inst:*block) {
+    if(inst.GetOpcode()!=ValueOpcode::ReadConstBuffer ||
+       result.program.memory_info[inst.Flags<MemoryFlags>().index].kind!=ResourceKind::IndirectBuffer)continue;
+    ++indirect;
+    const auto* handle=inst.Arg(0).Resolve().TryInstruction();
+    Check(handle && handle->GetOpcode()==ValueOpcode::GetBufferResource &&
+          !handle->Arg(0).Resolve().IsImmediate(),"loop-varying scalar descriptor was frozen");
+  }
+  Check(indirect==1 && result.program.info.uses_dma,"loop descriptor did not retain runtime address translation");
 }
 
 void TestNewShaderRecompilerCfgLoopHeaderBufferLoadDispatcher() {
@@ -8794,7 +9174,7 @@ void TestNativeGuardedSamplerSource() {
   }
 }
 
-void TestNativeDescriptorProvenanceRejectsGpuSelection() {
+void TestNativeDescriptorProvenancePreservesGpuSelection() {
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
   const std::array<uint32_t, 13> selected{
       EncodeSmem0(0x02, 8, 6), 125u << 25u,
@@ -8829,9 +9209,33 @@ void TestNativeDescriptorProvenanceRejectsGpuSelection() {
   auto options = MakeCompileOptions(ShaderType::Compute);
   options.input_info.compute = &input_info;
   options.user_data = user_data;
-  for (const auto &shader : {selected, partial, loop}) {
-    ExpectFatal([&] { ShaderRecompiler::TranslateProgram(shader, options); },
-                "native descriptor provenance accepted a GPU-selected or loop-carried value");
+  // These three cases previously required rejection because GPU-dependent
+  // scalar descriptors could not be represented. The new path must preserve
+  // the selection and load through the guest address table instead.
+  const size_t expected_flat[] = {8,4,8};
+  size_t index = 0;
+  for (const auto& shader : {selected, partial, loop}) {
+    auto translated = ShaderRecompiler::TranslateProgram(shader, options);
+    const auto& program = translated.program;
+    size_t indirect = 0;
+    for (const auto& mem : program.memory_info) {
+      if (mem.kind == ShaderRecompiler::IR::ResourceKind::IndirectBuffer) {
+        Check(!mem.planning_only, "dynamic scalar load incorrectly marked planning-only");
+        ++indirect;
+      }
+    }
+    Check(indirect == 1 && program.info.uses_dma &&
+              program.srt_reads.size() == expected_flat[index++],
+          "GPU-selected scalar descriptor was not retained as an indirect read");
+    // Translation-only tests missed the validator's post-tracking contract.
+    ShaderRecompiler::IR::ResourceSpecialization spec;
+    for(const auto& b:program.info.buffers)
+      spec.buffers.push_back({.packed_stride=b.packed_stride,.descriptor_format=b.descriptor_format});
+    ShaderRecompiler::PrepareProgramForEmission(translated.program,options,spec);
+    ShaderRecompiler::IR::ValidateProgram(translated.program,true);
+    const auto msl=ShaderRecompiler::Msl::EmitProgram(translated.program,options.input_info);
+    Check(msl.success && msl.source.find("kyty_load_scalar_buffer(ab.bda_root")!=std::string::npos,
+          "GPU-selected scalar descriptor failed final native emission");
   }
 #endif
 }
@@ -8906,6 +9310,19 @@ void TestCfgSiblingSharedExit() {
             SpirvInstructionOpcodeCount(result.spirv, 251) == 0,
         "shared sibling exit selected dispatcher lowering");
   CheckSpirvBinaryValidates(result.spirv);
+}
+
+// Upstream KytyPS5 658374cf3c: nested else-if selections must not route-dispatch.
+void TestUpstreamElseIfChain() {
+  using namespace Libs::Graphics::ShaderRecompiler;
+  const auto sopp=[](uint32_t op,uint32_t n=0){return 0xbf800000u|(op<<16u)|n;};
+  const auto less=[](uint32_t sgpr){return 0xbf0a0000u|(130u<<8u)|sgpr;};
+  const auto move=[](uint32_t sgpr,uint32_t n){return 0xbe800300u|(sgpr<<16u)|(128u+n);};
+  const uint32_t code[]={less(0),sopp(4,6),less(1),sopp(4,2),move(2,1),sopp(2,3),move(2,2),sopp(2,1),move(2,3),sopp(1)};
+  Decoder::Program program;Decoder::DecodeProgram(code,program);
+  const auto graph=CFG::Structurize(CFG::BuildGraph(program));
+  Check(graph.failure_kind==CFG::FailureKind::None,"upstream else-if failed to structurize");
+  Check(std::ranges::count(graph.blocks,CFG::TerminatorKind::ConditionalBranch,[](const auto& b){return b.terminator.kind;})==2,"upstream else-if introduced route dispatcher");
 }
 
 void TestNewShaderRecompilerCfgNestedTailEarlyExit() {
@@ -11861,6 +12278,22 @@ void TestNativeWideValueValidation() {
     append_scalar_read(program, ValueOpcode::ReadConstBuffer, {});
     check_rejected(program, "invalid scalar-memory resource kind was accepted");
   }
+  // Retain strict validation of all other metadata and resource kinds.
+  for(unsigned mode=0;mode<7;++mode) {
+    auto program=make_program();
+    MemoryInfo memory;
+    memory.kind=ResourceKind::IndirectBuffer;
+    program.info.uses_dma=mode!=1;
+    if(mode==2)memory.formatted=true;
+    if(mode==3)memory.typed=true;
+    if(mode==4)memory.data_bits=16;
+    if(mode==5)memory.data_dwords=2;
+    if(mode==6){memory.component_count=4;memory.component_index=4;}
+    program.memory_info.push_back(memory);
+    append_scalar_read(program,ValueOpcode::ReadConstBuffer,{});
+    if(mode==0)ValidateProgram(program,true);
+    else check_rejected(program,"invalid indirect scalar-memory metadata accepted");
+  }
   {
     auto program = make_program();
     MemoryInfo memory;
@@ -14471,10 +14904,379 @@ static bool DumpComputeIrFromEnv() {
   return true;
 }
 
-int main() {
+int main(int argc,char** argv) {
   using namespace Libs::Graphics;
 
   EnsureConfigInitialized();
+  if(argc==4 && (std::strcmp(argv[1],"--compute-scalar-shape")==0 ||
+                 std::strcmp(argv[1],"--compute-image-shape")==0)) {
+    const bool image_shape=std::strcmp(argv[1],"--compute-image-shape")==0;
+    // Compile the captured scalar-buffer shader with modeled stage metadata
+    // and resource formats. This validates code shape, never game contents.
+    using namespace ShaderRecompiler;
+    std::vector<uint32_t> code;
+    auto* f=std::fopen(argv[2],"rb");Check(f!=nullptr,"compute capture missing");
+    Check(std::fseek(f,0,SEEK_END)==0,"shader seek failed");
+    const auto bytes=std::ftell(f);Check(bytes>0 && bytes<16*1024*1024 && bytes%4==0,"invalid compute shader size");
+    std::rewind(f);code.resize(bytes/4);
+    Check(std::fread(code.data(),4,code.size(),f)==code.size(),"compute shader read failed");std::fclose(f);
+    ShaderComputeInputInfo cs{};
+    cs.wave_size=64;cs.host_subgroup_size=32;
+    cs.threads_num[0]=64;cs.threads_num[1]=cs.threads_num[2]=1;
+    cs.workgroup_register=2;cs.group_id[0]=true;
+    const uint32_t user[]={0x100000,0,0x200000,0,0x300000,0,0x400000,0,0x500000,0};
+    auto opts=MakeCompileOptions(ShaderType::Compute);
+    opts.input_info.compute=&cs;opts.user_data=std::span(user).first(image_shape?10:2);opts.dump_ir=false;
+    if(image_shape){cs.workgroup_register=10;cs.group_id[1]=true;cs.threads_num[0]=64;}
+
+    auto translated=TranslateProgram(code,opts);
+    auto& ir=translated.program;
+    unsigned indirect=0;
+    for(const auto* block:ir.blocks)for(const auto& inst:*block)
+      if(inst.GetOpcode()==IR::ValueOpcode::ReadConstBuffer &&
+         ir.memory_info[inst.Flags<IR::MemoryFlags>().index].kind==IR::ResourceKind::IndirectBuffer)++indirect;
+    std::printf("[ComputeScalarShape] indirect=%u buffers=%zu images=%zu srt=%zu\n",
+      indirect,ir.info.buffers.size(),ir.info.images.size(),ir.srt_reads.size());
+    if(!image_shape)Check(indirect>0 && ir.info.uses_dma,"capture did not exercise indirect scalar reads");
+    IR::ResourceSpecialization spec;
+    for(const auto& b:ir.info.buffers)
+      spec.buffers.push_back({.packed_stride=0,.descriptor_format=Prospero::BufferFormat::k32_32_32_32Float});
+    for(const auto& im:ir.info.images)
+      spec.images.push_back({.numeric_class=Prospero::TextureNumericClass::Float,.dimension=im.dimension});
+    auto compiled=CompileProgram(std::move(translated),opts,spec);
+    CheckSpirvBinaryValidates(compiled.spirv);
+    const auto msl=Msl::EmitProgram(compiled.program,opts.input_info);
+    for(const auto& why:msl.unsupported)std::fprintf(stderr,"[ComputeScalarShape unsupported] %s\n",why.c_str());
+    Check(msl.success,"captured scalar shape MSL emission failed");
+    auto* dst=std::fopen(argv[3],"wb");Check(dst!=nullptr,"MSL output missing");
+    Check(std::fwrite(msl.source.data(),1,msl.source.size(),dst)==msl.source.size(),"MSL write failed");std::fclose(dst);
+    std::printf("PASS: modeled captured compute shape, validated SPIR-V and native MSL emission (%zu bytes)\n",msl.source.size());
+    return 0;
+  }
+  if(argc==4 && std::strcmp(argv[1],"--compute-z-replay")==0) {
+    using namespace ShaderRecompiler;
+    std::vector<uint32_t> code;
+    auto* f=std::fopen(argv[2],"rb");Check(f!=nullptr,"compute capture missing");
+    Check(std::fseek(f,0,SEEK_END)==0,"shader seek failed");
+    const auto bytes=std::ftell(f);Check(bytes>0 && bytes<16*1024*1024 && bytes%4==0,"invalid compute shader size");
+    std::rewind(f);code.resize(bytes/4);
+    Check(std::fread(code.data(),4,code.size(),f)==code.size(),"compute shader read failed");std::fclose(f);
+    constexpr uint32_t header=0x100000,table=0x200000,constants=0x300000,input=0x400000;
+    constexpr uint32_t count=3,record_bytes=148;
+    struct Model {
+      std::map<uint64_t,uint32_t> words;
+      static bool Read(void* data,uint64_t addr,std::span<uint32_t> out) {
+        auto& m=*static_cast<Model*>(data);
+        for(size_t i=0;i<out.size();++i){
+          auto it=m.words.find(addr+4*i);
+          if(it==m.words.end()){std::fprintf(stderr,"[ComputeZ] missing read %llx\n",(unsigned long long)(addr+4*i));return false;}
+          out[i]=it->second;
+        }
+        return true;
+      }
+      void Put(uint64_t addr,std::span<const uint32_t> src){for(size_t i=0;i<src.size();++i)words[addr+4*i]=src[i];}
+    } model;
+    const auto vsharp=[](uint32_t base,uint32_t stride,uint32_t n) {
+      return std::array<uint32_t,4>{base,stride<<16,n,0x30000000u|(uint32_t(Prospero::BufferFormat::k32_32_32_32Float)<<12)|DstSel(4,5,6,7)};
+    };
+    const auto tsharp=[](uint32_t base) {
+      return std::array<uint32_t,8>{base>>8,3u<<30|uint32_t(Prospero::BufferFormat::k32_32_32_32Float)<<20,1u<<0|7u<<14,
+        9u<<28|DstSel(4,5,6,7),0,0,0,0};
+    };
+    std::array<uint32_t,16> head{};
+    const auto table_desc=vsharp(table,0,count*record_bytes),const_desc=vsharp(constants,0,64);
+    std::copy(table_desc.begin(),table_desc.end(),head.begin());
+    std::copy(const_desc.begin(),const_desc.end(),head.begin()+4);
+    std::fill(head.begin()+8,head.end(),std::bit_cast<uint32_t>(1.f));
+    model.Put(header,head);
+    std::array<uint32_t,16> c;c.fill(std::bit_cast<uint32_t>(1.f));model.Put(constants,c);
+    for(uint32_t z=0;z<count;++z) {
+      std::array<uint32_t,37> record;record.fill(std::bit_cast<uint32_t>(1.f));
+      auto a=tsharp(0x500000+z*0x2000),b=tsharp(0x600000+z*0x2000);auto v=vsharp(input+z*0x2000,64,64);
+      std::copy(a.begin(),a.end(),record.begin());
+      std::copy(b.begin(),b.end(),record.begin()+8);
+      std::copy(v.begin(),v.end(),record.begin()+16);
+      model.Put(table+z*record_bytes,record);
+    }
+    ShaderComputeInputInfo cs{};cs.wave_size=64;cs.host_subgroup_size=32;
+    cs.threads_num[0]=8;cs.threads_num[1]=8;cs.threads_num[2]=1;
+    cs.workgroup_register=2;cs.thread_ids_num=2;
+    cs.group_id[0]=cs.group_id[1]=cs.group_id[2]=true;
+    const uint32_t user[]={header,0};
+    CompileOptions opts{};opts.stage=ShaderType::Compute;opts.shader_hash=0xe042c5de1f18d724ull;opts.wave_size=64;
+    opts.user_data=user;opts.input_info.compute=&cs;opts.dump_ir=false;
+    for(uint32_t z=0;z<count;++z) {
+      cs.fixed_group_z=z;
+      auto trans=TranslateProgram(code,opts);
+      IR::ResourceSnapshot snapshot;IR::ResourceSpecialization spec;
+      const auto plan=IR::ExtractResourcePlan(trans.program);
+      const IR::SrtRuntime rt{.user_data=user,.shader_base=0x900000,.read_memory=Model::Read,.userdata=&model,.read_specialization_memory=Model::Read};
+      Check(IR::MaterializeResources(plan,rt,snapshot,spec),"Z slab resource materialization failed");
+      std::fprintf(stderr,"[ComputeZ] z=%u buffers=%zu images=%zu srt=%zu\n",z,snapshot.buffers.size(),snapshot.images.size(),snapshot.flattened_srt.size());
+      for(const auto& d:snapshot.buffers)std::fprintf(stderr,"V#: %08x %08x %08x %08x\n",d.dwords[0],d.dwords[1],d.dwords[2],d.dwords[3]);
+      for(const auto& d:snapshot.images)std::fprintf(stderr,"T#: %08x %08x %08x %08x\n",d.dwords[0],d.dwords[1],d.dwords[2],d.dwords[3]);
+      Check(snapshot.images.size()==2 && !snapshot.buffers.empty(),"unexpected modeled image/buffer count");
+      std::set<uint64_t> images;
+      for(const auto& d:snapshot.images)images.insert((uint64_t(d.dwords[0])|(uint64_t(d.dwords[1]&0xffu)<<32u))<<8u);
+      Check(images==std::set<uint64_t>{0x500000u+z*0x2000u,0x600000u+z*0x2000u},"wrong image descriptors selected for group Z");
+      Check(std::ranges::any_of(snapshot.buffers,[&](const auto& d){return d.dwords[0]==input+z*0x2000u;}),"wrong V# selected for group Z");
+      PrepareProgramForEmission(trans.program,opts,spec);
+      auto msl=Msl::EmitProgram(trans.program,opts.input_info);
+      for(auto& why:msl.unsupported)std::fprintf(stderr,"[ComputeZ] unsupported %s\n",why.c_str());
+      Check(msl.success,"Z slab MSL emission failed");
+      auto path=std::string(argv[3])+"-"+std::to_string(z)+".metal";
+      auto* dst=std::fopen(path.c_str(),"wb");Check(dst!=nullptr,"MSL output missing");
+      Check(std::fwrite(msl.source.data(),1,msl.source.size(),dst)==msl.source.size(),"MSL write failed");std::fclose(dst);
+      auto flat_path=path+".srt";dst=std::fopen(flat_path.c_str(),"wb");Check(dst!=nullptr,"SRT output missing");
+      Check(std::fwrite(snapshot.flattened_srt.data(),4,snapshot.flattened_srt.size(),dst)==snapshot.flattened_srt.size(),"SRT write failed");std::fclose(dst);
+      std::printf("[ComputeZ] group=%u images=%zu buffer=%08x flat=%zu native=%zu bytes\n",z,snapshot.images.size(),snapshot.buffers[0].dwords[0],snapshot.flattened_srt.size(),msl.source.size());
+    }
+    return 0;
+  }
+  if ((argc==6 && (std::strcmp(argv[1],"--tess-reflect")==0 || std::strcmp(argv[1],"--tess-reflect-bench")==0)) ||
+      (argc==13 && std::strcmp(argv[1],"--tess-ir")==0) ||
+      (argc==14 && (std::strcmp(argv[1],"--tess-msl")==0 || std::strcmp(argv[1],"--tess-msl-shape")==0 || std::strcmp(argv[1],"--tess-msl-pull")==0))) {
+    auto load=[](const char* path) {
+      std::vector<uint32_t> code;
+      auto* f=std::fopen(path,"rb");
+      Check(f!=nullptr,"failed to open captured tessellation shader");
+      Check(std::fseek(f,0,SEEK_END)==0,"shader seek failed");
+      const auto size=std::ftell(f);
+      Check(size>0 && size<16*1024*1024 && size%4==0,"invalid captured shader size");
+      std::rewind(f);code.resize(static_cast<size_t>(size)/4u);
+      Check(std::fread(code.data(),4,code.size(),f)==code.size(),"shader read failed");
+      std::fclose(f);return code;
+    };
+    const auto local=load(argv[2]),control=load(argv[3]);
+    const auto in=std::strtoul(argv[4],nullptr,10),out=std::strtoul(argv[5],nullptr,10);
+    Check(in>0 && in<=32 && out>0 && out<=32,"invalid captured control point count");
+    ShaderTessellationInputInfo tess{.input_control_points=static_cast<uint32_t>(in),.output_control_points=static_cast<uint32_t>(out)};
+    ShaderRecompiler::AnalyzeTessellationPrograms(local,control,tess);
+    std::printf("[TessReflect] ls_stride=%u hs_stride=%u\n",tess.ls_stride,tess.hs_stride);
+    if(argc==6) {
+      if(std::strcmp(argv[1],"--tess-reflect-bench")==0) {
+        using Clock=std::chrono::steady_clock;
+        constexpr unsigned n=1000;
+        const auto ls=tess.ls_stride,hs=tess.hs_stride;
+        for(bool cache:{false,true}) {
+          auto begin=Clock::now();
+          for(unsigned i=0;i<n;++i) {
+            tess.ls_stride=tess.hs_stride=0;
+            ShaderRecompiler::AnalyzeTessellationPrograms(local,control,tess,cache);
+            Check(tess.ls_stride==ls && tess.hs_stride==hs,"cached reflection changed strides");
+          }
+          const auto ms=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
+          std::printf("[TessBench] cache=%u iterations=%u elapsed_ms=%.3f ls=%u hs=%u\n",cache,n,ms,ls,hs);
+        }
+      }
+      return 0;
+    }
+    const auto evaluation=load(argv[6]);
+    tess.domain=static_cast<uint32_t>(std::strtoul(argv[7],nullptr,10));
+    tess.partitioning=static_cast<uint32_t>(std::strtoul(argv[8],nullptr,10));
+    tess.output_topology=static_cast<uint32_t>(std::strtoul(argv[9],nullptr,10));
+    const unsigned stage_index=static_cast<unsigned>(std::strtoul(argv[10],nullptr,10));
+    Check(stage_index<3,"invalid tessellation stage index");
+    const std::array<std::span<const uint32_t>,3> codes{local,control,evaluation};
+    constexpr std::array stages{ShaderType::Local,ShaderType::TessellationControl,ShaderType::TessellationEvaluation};
+    // Diagnostic translation: actual captured code, independently modeled
+    // external SRT tables. No live guest backing/vertex state was captured.
+    const auto user_count=std::strtoul(argv[11],nullptr,10);
+    const auto wave=std::strtoul(argv[12],nullptr,10);
+    Check(user_count<=32 && (wave==32 || wave==64),"invalid user-data count or wave size");
+    std::array<uint32_t,32> user{};
+    struct ModelMemory {
+      std::map<uint64_t,uint32_t> words;
+      static bool Read(void* ctx,uint64_t addr,std::span<uint32_t> out) {
+        auto& model=*static_cast<ModelMemory*>(ctx);
+        for(size_t i=0;i<out.size();++i) {
+          const auto it=model.words.find(addr+i*4u);
+          if(it==model.words.end()) {std::fprintf(stderr,"[TessModel] unknown read 0x%llx (%zu DWORDs)\n",(unsigned long long)(addr+i*4u),out.size());return false;}
+          out[i]=it->second;
+        }
+        return true;
+      }
+      void Put(uint64_t addr,std::span<const uint32_t> src){for(size_t i=0;i<src.size();++i)words[addr+i*4u]=src[i];}
+    } model;
+    constexpr uint32_t shader_base=0x500000,constants=0x100000,descriptors=0x200000,header=0x300000,extra=0x400000;
+    constexpr uint32_t geometry=0x800000,material=0x900000,packed=0xa00000;
+    const bool shape_only=std::strcmp(argv[1],"--tess-msl-shape")==0;
+    const bool pull_model=std::strcmp(argv[1],"--tess-msl-pull")==0;
+    Check(!pull_model || in==4,"embedded pull fixture is for four-point triplet");
+
+    if(argc==14 && !shape_only) {
+      const auto desc=[](uint32_t base,uint32_t stride,uint32_t records) {
+        return std::array<uint32_t,4>{base,stride<<16,records,0x30000000u | (static_cast<uint32_t>(Prospero::BufferFormat::k32_32Float)<<12) | DstSel(4,5,6,7)};
+      };
+      const auto put=[&](uint64_t addr,uint32_t value){model.words[addr]=value;};
+      const auto putf=[&](uint64_t addr,float value){put(addr,std::bit_cast<uint32_t>(value));};
+      model.Put(shader_base,codes[stage_index]);
+      // All reads must hit explicit modeled storage, never a permissive
+      // zero-on-missing callback. The HS inline table is the real capture.
+      const auto g=desc(geometry,128,2),m=desc(material,128,1),k=desc(packed,128,1);
+      if(in==4) {
+        // Third captured triplet: separate attributes, four input vertices.
+        // Model only the documented user-data pointers and bounded tables.
+        // Every scalar read still goes through ModelMemory::Read.
+        std::array<uint32_t,1024> values{};values.fill(std::bit_cast<uint32_t>(1.f));
+        model.Put(constants,values);model.Put(extra,values);
+        if(stage_index==0) {
+          user[0]=descriptors;user[2]=constants;
+          const uint32_t fields[]={0,1,2};model.Put(constants,fields);
+          auto position=desc(geometry,16,8),uv=desc(material,8,8),edge=desc(packed,12,8);
+          position[3]=(position[3]&~0x7f000u)|(uint32_t(Prospero::BufferFormat::k32_32_32_32Float)<<12);
+          edge[3]=(edge[3]&~0x7f000u)|(uint32_t(Prospero::BufferFormat::k32_32_32Float)<<12);
+          model.Put(descriptors,position);model.Put(descriptors+16,uv);model.Put(descriptors+32,edge);
+        } else if(stage_index==1) {
+          user[0]=header;const uint32_t h[]={constants,0,extra,0,descriptors,0};model.Put(header,h);
+          model.Put(descriptors+0x20,g);model.Put(descriptors+0x30,g);
+        } else {
+          user[0]=constants;user[2]=extra;user[4]=descriptors;
+          model.Put(descriptors+0x30,g);
+        }
+      } else if(stage_index==0) {
+        user[0]=constants;user[2]=descriptors;
+        model.Put(descriptors,g);model.Put(descriptors+16,m);
+        putf(constants+0x10b0,1);putf(constants+0x1098,1);
+      } else if(stage_index==1) {
+        user[0]=header;const uint32_t h[]={descriptors,0,constants,0};model.Put(header,h);
+        model.Put(descriptors,g);model.Put(descriptors+16,k);
+        // Captured HS reads four scale constants at descriptors+0x80;
+        // the packed input V# lives at descriptors+16.
+        for(unsigned i=0;i<4;++i)putf(descriptors+0x80+i*4,1);
+        for(unsigned i=0;i<4;++i)putf(constants+0x30+4*i,1);
+        const uint32_t factor_ring[4]={0,0,0,0};model.Put(constants+0x20,factor_ring);
+      } else {
+        user[0]=constants;user[2]=descriptors;user[4]=extra;
+        model.Put(descriptors,g);model.Put(descriptors+16,m);model.Put(extra+0x30,m);
+        for(unsigned i=0;i<16;++i)putf(constants+0xf28+4*i,(i%5)==0?1.f:0.f);
+        putf(constants+0x10b0,1);putf(constants+0x1088,1);putf(constants+0x1098,1);
+      }
+    }
+    ShaderVertexInputInfo vertex{};vertex.logical_stage=stages[stage_index];vertex.tess=tess;
+    if(pull_model && stage_index==0) {
+      // Captured live metadata from variants 3 and 4 has slots 32..34
+      // with position/UV/edge offsets 12/28/0 in a 36-byte record.
+      // Preserve the exact format/swizzle bits and semantic register mapping,
+      // substitute only fixture addresses and eight records for 192.
+      vertex.fetch_embedded=true;vertex.fetch_buffer_reg=0;vertex.fetch_attrib_reg=2;
+      vertex.resources_num=3;vertex.buffers_num=1;vertex.buffers[0]={.addr=geometry,.stride=36,.num_records=8,.fetch_index=0};
+      const uint32_t offsets[]={12,28,0},components[]={4,2,3},regs[]={9,13,15};
+      const uint32_t captured_formats[]={0x0004dfacu,0x0004022cu,0x0004a3acu};
+      for(uint32_t j=0;j<3;++j) {
+        const uint32_t words[]={geometry+offsets[j],36u<<16,8,captured_formats[j]};
+        std::copy_n(words,4,vertex.resources[j].fields);
+        vertex.resources_dst[j]={.register_start=int(regs[j]),.registers_num=int(components[j]),.attr_id=int(j),.fetch_index=0,.buffer_index=0};
+      }
+    }
+    if(shape_only && (in==16 || in==22) && stage_index==0) {
+      vertex.fetch_embedded=true;vertex.fetch_buffer_reg=0;vertex.fetch_attrib_reg=2;
+      vertex.resources_num=2;vertex.buffers_num=1;
+      const uint32_t records=static_cast<uint32_t>(in)*2u;
+      vertex.buffers[0]={.addr=geometry,.stride=20,.num_records=records,.fetch_index=0};
+      const uint32_t offsets[]={12,0},components[]={2,3},regs[]={9,11},formats[]={0x0004022cu,0x0004a3acu};
+      for(uint32_t j=0;j<2;++j) {
+        const uint32_t words[]={geometry+offsets[j],20u<<16,records,formats[j]};
+        std::copy_n(words,4,vertex.resources[j].fields);
+        vertex.resources_dst[j]={.register_start=int(regs[j]),.registers_num=int(components[j]),.attr_id=int(j),.fetch_index=0,.buffer_index=0};
+      }
+    }
+    ShaderRecompiler::CompileOptions opts{};opts.stage=vertex.logical_stage;
+    opts.user_data_base=stage_index==1?0:8;opts.user_data=std::span(user).first(user_count);opts.wave_size=static_cast<uint32_t>(wave);
+    opts.input_info.vertex=&vertex;opts.dump_ir=true;opts.shader_hash=XXH3_64bits(codes[stage_index].data(),codes[stage_index].size_bytes());
+    auto translated=ShaderRecompiler::TranslateProgram(codes[stage_index],opts);
+    if(pull_model && stage_index==0) {
+      auto& ir=translated.program;
+      Check(ir.info.buffers.empty(),"captured fetch prolog did not eliminate ordinary buffer descriptors");
+      Check(ir.info.vertex_fetch_components[0]==4 && ir.info.vertex_fetch_components[1]==2 &&
+            ir.info.vertex_fetch_components[2]==3,"captured embedded fetch did not identify all attributes");
+      std::array<uint32_t,12> words{};
+      for(unsigned j=0;j<3;++j)std::copy_n(vertex.resources[j].fields,4,words.data()+4*j);
+      const std::string path=std::string(argv[13])+".pull";
+      auto* f=std::fopen(path.c_str(),"wb");Check(f!=nullptr,"cannot write embedded pull fixture");
+      Check(std::fwrite(words.data(),4,words.size(),f)==words.size(),"embedded pull fixture write failed");std::fclose(f);
+    }
+    if(argc==14 && shape_only) {
+      auto& ir=translated.program;
+      ShaderRecompiler::IR::ResourceSpecialization spec;
+      for(const auto& b:ir.info.buffers)
+        spec.buffers.push_back({.packed_stride=in==4?36u:(b.formatted?0u:40u),
+          .descriptor_format=in==4?Prospero::BufferFormat::k32_32_32_32Float:Prospero::BufferFormat::k32_32Float});
+      for(const auto& im:ir.info.images)
+        spec.images.push_back({.numeric_class=Prospero::TextureNumericClass::Float,.dimension=im.dimension});
+      ShaderRecompiler::PrepareProgramForEmission(ir,opts,spec);
+      ShaderRecompiler::Msl::TessellationLayout layout;
+      std::string error;
+      Check(ShaderRecompiler::Msl::ReflectTessellationLayout(ir,opts.input_info,layout,error),error.c_str());
+      const auto emitted=ShaderRecompiler::Msl::EmitTessellationProgram(ir,opts.input_info,layout);
+      auto* f=std::fopen(argv[13],"wb");Check(f!=nullptr,"cannot write diagnostic MSL");
+      Check(std::fwrite(emitted.source.data(),1,emitted.source.size(),f)==emitted.source.size(),"MSL write failed");std::fclose(f);
+      for(const auto& reason:emitted.unsupported)std::fprintf(stderr,"[TessMSL unsupported] %s\n",reason.c_str());
+      std::printf("[TessShape] stage=%u success=%d bytes=%zu buffers=%zu images=%zu\n",stage_index,emitted.success,emitted.source.size(),spec.buffers.size(),spec.images.size());
+      return emitted.success?0:2;
+    }
+    if(argc==14) {
+      // Exercise the same real resource plan and materializer as ProgramCache.
+      // External descriptors are modeled; the inline descriptor's base comes
+      // from actual guest S_GETPC_B64 + offset, not a manually assigned slot.
+      auto& ir=translated.program;
+      ShaderRecompiler::IR::ResourceSpecialization spec;
+      ShaderRecompiler::IR::ResourceSnapshot snapshot;
+      const auto plan=ShaderRecompiler::IR::ExtractResourcePlan(ir);
+      const ShaderRecompiler::IR::SrtRuntime runtime{.user_data=opts.user_data,.shader_base=shader_base,
+          .read_memory=ModelMemory::Read,.userdata=&model,.read_specialization_memory=ModelMemory::Read};
+      Check(ShaderRecompiler::IR::MaterializeResources(plan,runtime,snapshot,spec),"modeled tessellation SRT did not materialize");
+      if(in==4) {
+        Check(snapshot.images.empty() && snapshot.buffers.size()<=3,"unexpected 4CP resource layout");
+        // The GPU replay loads the actual modeled descriptor words and SRT,
+        // not hardcoded slot order or arbitrary constants.
+        std::vector<uint32_t> fixture{static_cast<uint32_t>(snapshot.buffers.size()),static_cast<uint32_t>(snapshot.flattened_srt.size())};
+        for(const auto& d:snapshot.buffers)fixture.insert(fixture.end(),d.dwords.begin(),d.dwords.begin()+4);
+        fixture.insert(fixture.end(),snapshot.flattened_srt.begin(),snapshot.flattened_srt.end());
+        auto fixture_path=std::string(argv[13])+".fixture";auto* ff=std::fopen(fixture_path.c_str(),"wb");Check(ff!=nullptr,"cannot write 4CP fixture");
+        Check(std::fwrite(fixture.data(),4,fixture.size(),ff)==fixture.size(),"4CP fixture write failed");std::fclose(ff);
+        ShaderRecompiler::PrepareProgramForEmission(ir,opts,spec);
+        ShaderRecompiler::Msl::TessellationLayout layout;std::string error;
+        Check(ShaderRecompiler::Msl::ReflectTessellationLayout(ir,opts.input_info,layout,error),error.c_str());
+        const auto emitted=ShaderRecompiler::Msl::EmitTessellationProgram(ir,opts.input_info,layout);
+        auto* f=std::fopen(argv[13],"wb");Check(f!=nullptr,"cannot write 4CP MSL");
+        Check(std::fwrite(emitted.source.data(),1,emitted.source.size(),f)==emitted.source.size(),"4CP MSL write failed");std::fclose(f);
+        for(const auto& why:emitted.unsupported)std::fprintf(stderr,"[TessMSL unsupported] %s\n",why.c_str());
+        std::printf("[Tess4] stage=%u success=%d buffers=%zu srt=%zu local=%u control=%u aux=%u@%u\n",stage_index,emitted.success,snapshot.buffers.size(),snapshot.flattened_srt.size(),layout.local_stride,layout.control_stride,layout.patch_bytes,layout.patch_base);
+        return emitted.success?0:2;
+      }
+      Check(ir.info.images.empty() && snapshot.flattened_srt.size()<=32,"unexpected patch resource layout");
+      std::array<uint32_t,40> fixture{};
+      std::copy(snapshot.flattened_srt.begin(),snapshot.flattened_srt.end(),fixture.begin());
+      for(size_t i=0;i<snapshot.buffers.size();++i) {
+        const auto& d=snapshot.buffers[i].dwords;
+        const uint64_t base=uint64_t(d[0])|(uint64_t(d[1]&0xffffu)<<32u);
+        std::printf("[TessResource] %zu base=%llx stride=%u bytes/records=%u format=%u\n",i,(unsigned long long)base,spec.buffers[i].packed_stride,d[2],(unsigned)spec.buffers[i].descriptor_format);
+        const uint64_t expected[3][3]={{geometry,material,0},{shader_base+0x1e0u,geometry,packed},{geometry,material,0}};
+        Check(i<3 && base==expected[stage_index][i],"unexpected materialized resource order/address");
+        if(stage_index==1 && i==0) {
+          Check(spec.buffers[i].packed_stride==0 && d[2]==32,"inline corner descriptor shape mismatch");
+          Check(ModelMemory::Read(&model,base,std::span(fixture).subspan(32,8)),"inline corner table unreadable");
+        }
+      }
+      const std::string fixture_path=std::string(argv[13])+".fixture";
+      auto* ff=std::fopen(fixture_path.c_str(),"wb");Check(ff!=nullptr,"cannot write tessellation fixture");
+      const bool fixture_saved=std::fwrite(fixture.data(),sizeof(uint32_t),fixture.size(),ff)==fixture.size();std::fclose(ff);Check(fixture_saved,"fixture write failed");
+      ShaderRecompiler::PrepareProgramForEmission(ir,opts,spec);
+      ShaderRecompiler::Msl::TessellationLayout layout;
+      std::string error;
+      Check(ShaderRecompiler::Msl::ReflectTessellationLayout(ir,opts.input_info,layout,error),error.c_str());
+      std::printf("[TessLayout] local=%u control=%u aux=%u@%u\n",layout.local_stride,layout.control_stride,layout.patch_bytes,layout.patch_base);
+      const auto emitted=ShaderRecompiler::Msl::EmitTessellationProgram(ir,opts.input_info,layout);
+      auto* f=std::fopen(argv[13],"wb");Check(f!=nullptr,"cannot write diagnostic MSL");
+      const bool saved=std::fwrite(emitted.source.data(),1,emitted.source.size(),f)==emitted.source.size();std::fclose(f);Check(saved,"MSL write failed");
+      for(const auto& reason:emitted.unsupported)std::fprintf(stderr,"[TessMSL unsupported] %s\n",reason.c_str());
+      std::printf("[TessMSL] stage=%u success=%d bytes=%zu modeled_resources=%zu\n",stage_index,emitted.success,emitted.source.size(),spec.buffers.size());
+      return emitted.success?0:2;
+    }
+    std::printf("[TessIR] stage=%u words=%zu synthetic_user_data=%lu wave=%lu\n%s\n",stage_index,codes[stage_index].size(),user_count,wave,ShaderRecompiler::IR::ProgramToString(translated.program).c_str());
+    return 0;
+  }
   if (DumpComputeIrFromEnv()) {
     return 0;
   }
@@ -14516,6 +15318,13 @@ int main() {
   // here.
   TestScalarAshrI64Decoder();
   TestImageAtomicWidthDecoder();
+  TestCompactDpp8();
+  TestPredicatedTessellationPatchAddress();
+  TestMaskedShiftZeroBits();
+  TestMaskedPatchOrdinalStride();
+  TestBranchedTessellationStride();
+  TestWideTessellationStride();
+  TestCapturedTruncF64();
   TestNewShaderDecoderArchitecture();
   TestImageAddressOperands();
   TestSopkCompareImmediateExtension();
@@ -14524,6 +15333,9 @@ int main() {
   TestNewShaderRecompilerIrLookupMissFailsExplicitly();
   TestNewShaderRecompilerRejectsDppOn64BitCompares();
   TestFloatComparisonInputModes();
+  TestUserClipPlaneState();
+  TestNativeFixedUserClipPolicy();
+  TestNativeDeviceCoherence();
   TestPsInputCountRegisterDecode();
   TestPixelAncillaryLayerInput();
   TestNewShaderRecompilerUnbasedFlatUsesBda();
@@ -14564,8 +15376,9 @@ int main() {
   TestNestedSelectionPreservesDescriptorSources();
   TestNativeScalarReadDescriptorPlanning();
   TestNativeGuardedSamplerSource();
-  TestNativeDescriptorProvenanceRejectsGpuSelection();
+  TestNativeDescriptorProvenancePreservesGpuSelection();
   TestCfgSiblingSharedExit();
+  TestUpstreamElseIfChain();
   TestNewShaderRecompilerCfgNestedTailEarlyExit();
   TestNewShaderRecompilerCfgSharedReturnAfterNestedSelections();
   TestNewShaderRecompilerCfgAlternatingSharedReturns();

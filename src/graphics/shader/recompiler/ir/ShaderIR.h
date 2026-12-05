@@ -490,6 +490,10 @@ struct DescriptorSource {
 		uint32_t selector_stride = 0;
 		uint32_t selector_offset = 0;
 		uint32_t table_offset    = 0;
+        // Direct image descriptor in a fixed-width scalar-buffer record.
+        // Zero keeps the original 32-byte descriptor heap path.
+        uint32_t direct_record_stride = 0;
+
 		Value    key_count;
 		Value    selector_mask;
 		std::vector<uint32_t> sources;
@@ -537,6 +541,11 @@ struct CompiledShaderInfo {
 	// historical SPIRV-Cross layout.
 	bool                          native_msl          = false;
 	uint32_t                      metal_device_lds_dwords = 0;
+    // Nonzero on native HS permutations with a per-patch auxiliary payload.
+    uint32_t metal_tess_patch_bytes=0;
+    uint32_t metal_tess_patch_base=0;
+    bool metal_tessellation=false;
+    bool metal_tess_control_readback=false;
 	ShaderInfo                    info;
 	BindingLayout                 bindings;
 };

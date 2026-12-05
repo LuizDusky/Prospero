@@ -1,4 +1,5 @@
 #include "graphics/guest_gpu/gpu_defs.h"
+#include "graphics/host_gpu/metal/metalResidencyMemo.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
@@ -1050,6 +1051,121 @@ void TestBoundedComputeImageLoop() {
   user_data[2] = 65537u;
   Check(!MaterializeResources(plan, runtime, snapshot, specialization),
         "oversized compute loop bound was accepted for image enumeration");
+}
+
+void TestStridedImageRecords() {
+  namespace CFG=Libs::Graphics::ShaderRecompiler::CFG;
+  enum class Variant { Loop, Masked, WrongStride, WrongBound, SplitDescriptor, ExtraUse, WrongGuard };
+  const auto make_plan=[](Variant variant) {
+    Fixture f(ShaderType::Compute);
+    auto* entry=f.block;auto* body=f.AddBlock();auto* exit=f.AddBlock();
+    const bool masked=variant==Variant::Masked;
+    std::array<Value,4> desc;
+    for(unsigned i=0;i<4;++i)desc[i]=f.UserData(i);
+    const auto table=f.Buffer(desc);
+    const auto count=variant==Variant::WrongBound?f.UserData(4):desc[2];
+    Value key;
+    if(masked) {
+      const auto local=f.Emit(ValueOpcode::GetBuiltin,
+        {Value(uint32_t(StageInputKind::LocalInvocationId)),Value(0u)});
+      const auto active=f.Emit(ValueOpcode::INotEqual32,{local,Value(0u)});
+      f.program.block_info[0].condition=active;
+      f.program.block_info[0].terminator={.kind=CFG::TerminatorKind::ConditionalBranch,.true_block=1,.false_block=2};
+      entry->AddBranch(body);entry->AddBranch(exit);body->AddBranch(exit);
+      f.program.block_info[1].terminator={.kind=CFG::TerminatorKind::Branch,.true_block=2};
+      f.block=body;
+      const auto id=f.Emit(ValueOpcode::BitwiseAnd32,{local,Value(31u)});
+      const auto zero_based=f.Emit(ValueOpcode::IAdd32,{id,Value(UINT32_MAX)});
+      key=f.Emit(ValueOpcode::ReadFirstLane,{zero_based,active});
+    } else {
+      auto* header=f.AddBlock();auto* latch=f.AddBlock();
+      entry->AddBranch(header);header->AddBranch(body);header->AddBranch(exit);
+      body->AddBranch(latch);latch->AddBranch(header);
+      f.program.block_info[0].terminator={.kind=CFG::TerminatorKind::Branch,.true_block=3};
+      f.program.block_info[1].terminator={.kind=CFG::TerminatorKind::Branch,.true_block=4};
+      f.program.block_info[3].terminator={.kind=CFG::TerminatorKind::ConditionalBranch,.true_block=1,.false_block=2};
+      f.program.block_info[4].terminator={.kind=CFG::TerminatorKind::Branch,.true_block=3};
+      auto& phi=header->AppendNewInst(ValueOpcode::Phi,{},uint64_t(Type::U32));
+      key=Value(&phi);
+      f.program.block_info[3].condition=f.Emit(ValueOpcode::ULessThan32,
+        {variant==Variant::WrongGuard?Value(0u):key,count},0,header);
+      auto step=f.Emit(ValueOpcode::IAdd32,{key,Value(1u)},0,latch);
+      phi.AddPhiOperand(entry,Value(0u));phi.AddPhiOperand(latch,step);
+      f.block=body;
+    }
+    f.program.block_info[2].terminator.kind=CFG::TerminatorKind::Return;
+    constexpr uint32_t stride=188;
+    const auto addr=f.Emit(ValueOpcode::IMul32,{key,Value(variant==Variant::WrongStride?30u:stride)});
+    std::array<Value,8> words;
+    for(unsigned i=0;i<8;++i) {
+      MemoryInfo scalar;scalar.kind=ResourceKind::ScalarBuffer;
+      scalar.offset=156u+i*4u+(variant==Variant::SplitDescriptor&&i==7?4u:0u);
+      words[i]=f.Emit(ValueOpcode::ReadConstBuffer,{table,addr},f.AddMemory(scalar,0x304));
+    }
+    if(variant==Variant::ExtraUse)f.Emit(ValueOpcode::ReferenceU32,{words[0]});
+    const auto image=f.Image(words,0x304);
+    const auto sampler=f.Sampler({Value(0u),Value(0u),Value(0u),Value(0u)});
+    MemoryInfo mem;mem.kind=ResourceKind::Image;mem.image_dimension=Decoder::ImageDimension::Dim2D;
+    auto sampled=f.Emit(ValueOpcode::ImageSampleRaw,{image,sampler,f.ImageAddress()},f.AddMemory(mem,0x304));
+    f.Emit(ValueOpcode::ReferenceU32,{f.Emit(ValueOpcode::CompositeExtractU32x4,{sampled,Value(0u)})});
+    f.PlanAndTrack();
+    const auto& source=f.program.descriptor_sources[f.program.info.images[0].source];
+    Check(source.indirect_image && source.indirect_image->direct_record_stride==188 &&
+          source.indirect_image->table_offset==156,"strided image plan lost record layout");
+    return ExtractResourcePlan(f.program);
+  };
+  auto loop=make_plan(Variant::Loop);
+  auto masked=make_plan(Variant::Masked);
+  for(auto variant:{Variant::WrongStride,Variant::WrongBound,Variant::SplitDescriptor,Variant::ExtraUse,Variant::WrongGuard}) {
+    CheckFatal([&]{make_plan(variant);},"not a valid runtime value","invalid record selection accepted");
+  }
+  LinearTestMemory memory;
+  constexpr uint32_t table=0x1000,stride=188,offset=156;
+  std::array<uint32_t,5> ud{table,stride<<16,4,3u<<28,4};
+  const auto fill=[&](unsigned i,uint32_t base) {
+    const auto word=(table+stride*i+offset-memory.base)/4;
+    std::fill_n(memory.words.begin()+word,8,0u);
+    if(base) {
+      memory.words[word]=base;
+      memory.words[word+1]=uint32_t(Libs::Graphics::Prospero::BufferFormat::k32_32_32_32Float)<<20;
+      memory.words[word+3]=Libs::Graphics::DstSel(4,5,6,7) |
+        (uint32_t(Libs::Graphics::Prospero::ImageType::kColor2D)<<28);
+    }
+  };
+  fill(0,0x400);fill(1,0x800);fill(2,0x400);fill(3,0);
+  SrtRuntime runtime{.user_data=ud,.read_memory=ReadLinearTestMemory,.userdata=&memory,
+                     .read_specialization_memory=ReadLinearTestMemory};
+  ResourceSnapshot snap;ResourceSpecialization spec;
+  const std::array<uint32_t,11> expected{5,0,1,1,2,2,1,3,0,UINT32_MAX,0};
+  for(auto* plan:{&loop,&masked}) {
+    Check(MaterializeResources(*plan,runtime,snap,spec),"strided materialization failed");
+    Check(snap.images.size()==3 && snap.images[1].dwords[0]==0x400 &&
+          snap.images[2].dwords[0]==0x800 && snap.images[0].dwords[0]==0,
+          "strided candidates not deduplicated or null default lost");
+    const auto map=spec.images[0].indirect_mapping_offset;
+    Check(std::ranges::equal(expected,std::span(snap.flattened_srt).subspan(map)),
+          "wrong record-to-image mapping");
+    Check(snap.specialization_reads.size()==4,"descriptor reads not captured for alias proof");
+    ResourceSnapshot other;ResourceSpecialization other_spec;
+    Check(MaterializeCompiledSrtResources(*plan,runtime,other,other_spec) &&
+          other==snap && other_spec==spec,"compiled SRT differs on strided image");
+    fill(1,0x900);
+    Check(MaterializeResources(*plan,runtime,snap,spec)&&snap.images[2].dwords[0]==0x900,
+          "stale record retained after update");
+    fill(1,0x800);
+    memory.fail_address=table+stride*3+offset+28;
+    Check(!MaterializeResources(*plan,runtime,snap,spec),"unreadable descriptor accepted");
+    memory.fail_address=UINT64_MAX;
+    ud[1]=(stride+4)<<16;
+    Check(!MaterializeResources(*plan,runtime,snap,spec),"mismatched live stride accepted");
+    ud[1]=stride<<16;
+    ud[2]=65537;
+    Check(!MaterializeResources(*plan,runtime,snap,spec),"oversized table accepted");
+    ud[2]=0;
+    Check(MaterializeResources(*plan,runtime,snap,spec)&&snap.images.size()==1&&snap.images[0].dwords[0]==0,
+          "empty record table did not retain null image");
+    ud[2]=4;
+  }
 }
 
 void TestUniformizedMaterialImageKeys() {
@@ -2330,6 +2446,35 @@ void TestSrtFlatteningAndRuntimeMemoization() {
         "flattened typed SRT reads did not receive a binding");
 }
 
+void TestGpuSelectedScalarAddressAndBuffer() {
+  Fixture fixture;
+  const auto group = fixture.Emit(ValueOpcode::GetBuiltin,
+      {Value(static_cast<uint32_t>(StageInputKind::WorkgroupId)),Value(0u)});
+  const auto base = fixture.Address(group, Value(0u), 4);
+  MemoryInfo scalar;
+  scalar.kind = ResourceKind::ScalarAddress;
+  const auto first = fixture.Emit(ValueOpcode::LoadAddressU32,
+      {base,Value(0u),Value(0u),Value(true)},fixture.AddMemory(scalar,4));
+  const auto nested = fixture.Address(first,Value(0u),8);
+  const auto second = fixture.Emit(ValueOpcode::LoadAddressU32,
+      {nested,Value(0u),Value(0u),Value(true)},fixture.AddMemory(scalar,8));
+  MemoryInfo buffer;
+  buffer.kind = ResourceKind::ScalarBuffer;
+  const auto handle = fixture.Buffer({second,Value(0u),Value(8u),Value(0u)},12);
+  fixture.Emit(ValueOpcode::ReadConstBuffer,{handle,Value(4u)},fixture.AddMemory(buffer,12));
+  fixture.PlanAndTrack();
+  Check(fixture.program.srt_reads.empty() && fixture.program.info.buffers.empty() &&
+        fixture.program.info.uses_dma && !fixture.program.memory_info[0].planning_only &&
+        !fixture.program.memory_info[1].planning_only &&
+        fixture.program.memory_info[2].kind == ResourceKind::IndirectBuffer,
+        "GPU-selected scalar pointer was incorrectly planned on the CPU");
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  const auto plan = ExtractResourcePlan(fixture.program);
+  Check(MaterializeResources(plan,{},snapshot,specialization),
+        "GPU-selected scalar buffer unnecessarily required host materialization");
+}
+
 void TestDynamicSrtReadRemainsExplicit() {
   Fixture fixture;
   const auto base =
@@ -3501,11 +3646,13 @@ int main() {
     Run("invariant indirect images", TestInvariantIndirectImageMaterialization);
     Run("guarded direct image table", TestGuardedDirectImageTable);
     Run("bounded compute image loop", TestBoundedComputeImageLoop);
+    Run("strided image records", TestStridedImageRecords);
     Run("uniformized material image keys", TestUniformizedMaterialImageKeys);
     Run("image descriptor fields", TestImageDescriptorFields);
     Run("draw-uniform scalar image", TestUniformScalarBufferImage);
     Run("SRT runtime", TestSrtFlatteningAndRuntimeMemoization);
     Run("dynamic SRT", TestDynamicSrtReadRemainsExplicit);
+    Run("GPU-selected scalar address and buffer", TestGpuSelectedScalarAddressAndBuffer);
     Run("phi validation", TestPhiValidation);
     Run("conditional sampler phi", TestConditionalSamplerPhi);
     Run("finite image phi cycle", TestFiniteImagePhiCycle);
@@ -3527,6 +3674,19 @@ int main() {
   } catch (const std::exception &exception) {
     std::cerr << "resource tracking test failed: " << exception.what() << '\n';
     return 1;
+  }
+  {
+    using Libs::Graphics::Metal::ResidencyMemo;
+    ResidencyMemo<1> memo;
+    Check(!memo.Contains(1,0x1000,1),"unrecorded residency hit");
+    memo.Record(1,0x1000,1);
+    Check(memo.Contains(1,0x1000,1) && !memo.Contains(1,0x1000,3),"usage expansion lost");
+    memo.Record(1,0x1000,2);
+    Check(memo.Contains(1,0x1000,3) && !memo.Contains(2,0x1000,1),"encoder boundary lost");
+    memo.Record(1,0x2000,1);
+    Check(!memo.Contains(1,0x1000,1) && memo.Contains(1,0x2000,1),"collision suppressed declaration");
+    memo.Record(2,0x2000,1);
+    Check(!memo.Contains(1,0x2000,1) && memo.Contains(2,0x2000,1),"new encoder reused old declaration");
   }
   std::cout << "resource tracking tests passed\n";
   return 0;

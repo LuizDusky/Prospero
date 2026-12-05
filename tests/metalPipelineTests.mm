@@ -1,12 +1,15 @@
 // Regression for a depth-only fragment shader with stale guest color/blend registers.
 #include "graphics/host_gpu/metal/metalPipeline.h"
+#include "graphics/host_gpu/metal/metalCompileStatus.h"
 #include "graphics/host_gpu/metal/metalContext.h"
+#include "graphics/host_gpu/metal/metalPassTimer.h"
 #include "graphics/host_gpu/metal/metalDraw.h"
 #include "graphics/host_gpu/metal/metalIndirect.h"
 #include "common/logging/log.h"
 #include <cstdio>
 #include <cstring>
 #include <cmath>
+#include <cassert>
 
 namespace Libs::Graphics::Metal {
 MetalContext::MetalContext() { m_device = MTLCreateSystemDefaultDevice(); m_command_queue = [m_device newCommandQueue]; }
@@ -16,15 +19,20 @@ id<MTLCommandBuffer> MetalContext::GetCurrentCommandBuffer() {
 	if (!m_current_command_buffer) m_current_command_buffer = [m_command_queue commandBuffer];
 	return m_current_command_buffer;
 }
-void MetalContext::SetActiveRenderEncoder(id<MTLRenderCommandEncoder> encoder) noexcept { m_active_render_encoder = encoder; }
-void MetalContext::SetActiveComputeEncoder(id<MTLComputeCommandEncoder> encoder) noexcept { m_active_compute_encoder = encoder; }
+void MetalContext::SetActiveRenderEncoder(id<MTLRenderCommandEncoder> encoder) noexcept { if (encoder != nil && m_active_render_encoder != encoder) ++m_encoder_serial; m_active_render_encoder = encoder; }
+void MetalContext::SetActiveComputeEncoder(id<MTLComputeCommandEncoder> encoder) noexcept { if (encoder != nil && m_active_compute_encoder != encoder) ++m_encoder_serial; m_active_compute_encoder = encoder; }
 void MetalContext::EndCurrentEncoder() {
 	[m_active_render_encoder endEncoding]; m_active_render_encoder = nil;
 	[m_active_compute_encoder endEncoding]; m_active_compute_encoder = nil;
 }
-void MetalContext::CommitCommandBuffer(bool wait) {
+void MetalContext::CommitCommandBuffer(bool wait, std::shared_ptr<CompletionTimeline> timeline, uint64_t tick,
+                                       QueueCompletionPrefix::Action publication) {
+    if(publication)std::abort(); // isolated pipeline fixture does not own a scheduler
+	// This isolated pipeline fixture does not use the renderer completion timeline.
+	assert(!timeline && tick == 0);
 	EndCurrentEncoder();
 	if (m_current_command_buffer) {
+		PassTimerOnCommit(m_current_command_buffer);
 		[m_current_command_buffer commit];
 		if (wait) [m_current_command_buffer waitUntilCompleted];
 		m_current_command_buffer = nil;
@@ -467,6 +475,109 @@ static unsigned MultiDrawIndirect(id<MTLDevice> device) {
 	return failures;
 }
 
+// Draw into two consecutive encoders with the same state, then change state
+// within an encoder and return to its earlier values. Check the actual pixels.
+static unsigned RenderStateCachePixels(id<MTLDevice> device, id<MTLLibrary> library) {
+    using namespace Libs::Graphics::Metal;
+    auto& draw = MetalDrawExecutor::Instance();
+    auto& context = MetalContext::Instance();
+    MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [library newFunctionWithName:@"vs"];
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    pd.fragmentFunction = [library newFunctionWithName:@"redc"];
+    id<MTLRenderPipelineState> red = [device newRenderPipelineStateWithDescriptor:pd error:nil];
+    pd.fragmentFunction = [library newFunctionWithName:@"greenc"];
+    id<MTLRenderPipelineState> green = [device newRenderPipelineStateWithDescriptor:pd error:nil];
+    if (!red || !green) return 1;
+    auto* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageRenderTarget;
+    unsigned failures = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        MetalRenderPassDesc pass {};
+        pass.color_attachment_count = 1;
+        auto& a = pass.color_attachments[0];
+        a.texture = [device newTextureWithDescriptor:td];
+        a.load_action = MTLLoadActionClear; a.store_action = MTLStoreActionStore;
+        if (!draw.BeginRenderPass(pass)) return 1;
+        for (unsigned j = 0; j < 2; ++j) {
+            draw.SetRenderPipeline(red);
+            draw.SetViewport(0,0,8,8,0,1);
+            draw.SetScissor(0,0,8,8);
+            draw.Draw(Libs::Graphics::Prospero::PrimitiveType::kTriList,3);
+        }
+        draw.SetRenderPipeline(green);
+        draw.SetScissor(0,0,4,8);
+        draw.Draw(Libs::Graphics::Prospero::PrimitiveType::kTriList,3);
+        draw.SetScissor(0,0,0,0);
+        draw.SetRenderPipeline(red);
+        draw.Draw(Libs::Graphics::Prospero::PrimitiveType::kTriList,3);
+        draw.SetScissor(0,0,2,8);
+        draw.Draw(Libs::Graphics::Prospero::PrimitiveType::kTriList,3);
+        // End with the same state the next encoder starts with.
+        draw.SetViewport(0,0,8,8,0,1);
+        draw.SetScissor(0,0,8,8);
+        auto cb = context.GetCurrentCommandBuffer();
+        context.CommitCommandBuffer(true);
+        if (cb.status != MTLCommandBufferStatusCompleted) return 1;
+        uint8_t pixels[8*8*4] {};
+        [a.texture getBytes:pixels bytesPerRow:32 fromRegion:MTLRegionMake2D(0,0,8,8) mipmapLevel:0];
+        for (unsigned y=0; y<8; ++y) for (unsigned x=0; x<8; ++x) {
+            const auto* px=pixels+(y*8+x)*4;
+            const bool g=x>=2 && x<4;
+            failures += px[0] != (g ? 0 : 255) || px[1] != (g ? 255 : 0) || px[2] != 0 || px[3] != 255;
+        }
+    }
+    std::printf("Render state cache: 128 pixel checks across 2 encoders, %u failures\n",failures);
+    return failures;
+}
+
+// The display slot and the renderer share a queue. The presenter may read a
+// committed snapshot while the next frame's encoder is still open.
+static bool PreparedFramePixels(id<MTLDevice> device) {
+    auto queue = [device newCommandQueue];
+    auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                   width:32 height:16 mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    auto source = [device newTextureWithDescriptor:desc];
+    auto slot = [device newTextureWithDescriptor:desc];
+    auto display = [device newTextureWithDescriptor:desc];
+    auto region = MTLRegionMake2D(0,0,32,16);
+    const auto copy = [&](id<MTLCommandBuffer> cb,id<MTLTexture> from,id<MTLTexture> to) {
+        auto blit = [cb blitCommandEncoder];
+        [blit copyFromTexture:from sourceSlice:0 sourceLevel:0 sourceOrigin:region.origin
+                   sourceSize:region.size toTexture:to destinationSlice:0 destinationLevel:0 destinationOrigin:region.origin];
+        [blit endEncoding];
+    };
+    uint32_t expected[512], observed[512];
+    for (unsigned frame=0; frame<8; ++frame) {
+        for (unsigned i=0; i<512; ++i)
+            expected[i] = (i/32+frame)%3 ? 0xff000000u : 0xffffffffu;
+        [source replaceRegion:region mipmapLevel:0 withBytes:expected bytesPerRow:128];
+        auto producer = [queue commandBuffer];
+        copy(producer,source,slot);
+        [producer commit];
+        auto next = [queue commandBuffer];
+        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture=source;
+        pass.colorAttachments[0].loadAction=MTLLoadActionClear;
+        pass.colorAttachments[0].clearColor=MTLClearColorMake(1,0,0,1);
+        pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+        auto nextEncoder = [next renderCommandEncoderWithDescriptor:pass];
+        if (!nextEncoder) return false;
+        auto present = [queue commandBuffer];
+        copy(present,slot,display);
+        [present commit]; [present waitUntilCompleted];
+        [nextEncoder endEncoding]; [next commit]; [next waitUntilCompleted];
+        if (present.status!=MTLCommandBufferStatusCompleted || next.status!=MTLCommandBufferStatusCompleted) return false;
+        [display getBytes:observed bytesPerRow:128 fromRegion:region mipmapLevel:0];
+        if (std::memcmp(observed,expected,sizeof(expected))!=0) return false;
+    }
+    std::puts("Prepared frame: 8 snapshots matched all 4096 pixels with the following render pass open");
+    return true;
+}
+
 int main(int argc, char** argv) {
 	@autoreleasepool {
 		using namespace Libs::Graphics::Metal;
@@ -486,7 +597,65 @@ int main(int argc, char** argv) {
 		options.languageVersion = MTLLanguageVersion3_0; // Match the native shader manager.
 		id<MTLLibrary> library = [device newLibraryWithSource:source options:options error:&error];
 		if (!library) { std::fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 1; }
-		MetalPipelineManager manager;
+		if (!PreparedFramePixels(device)) { std::fprintf(stderr,"prepared frame pixel mismatch\n"); return 1; }
+		if (RenderStateCachePixels(device, library)) return 1;
+        MetalPipelineManager manager;
+        // Independent compute and render pipeline construction, then exact
+        // immutable cache-key reuse. All execution still uses the original queue.
+        auto patchlib=[device newLibraryWithSource:
+            @"#include <metal_stdlib>\nusing namespace metal; "
+             "kernel void local(device uint* p [[buffer(0)]]) { *p=19u; } "
+             "kernel void control(device uint* p [[buffer(0)]]) { *p+=23u; } "
+             "[[patch(quad,4)]] vertex float4 eval(float2 uv [[position_in_patch]]) { return float4(uv*2-1,0,1); } "
+             "fragment float4 frag() { return float4(1,0,0,1); }"
+            options:options error:&error];
+        if(!patchlib){std::fprintf(stderr,"%s\n",error.localizedDescription.UTF8String);return 1;}
+        MetalRenderPipelineKey patch_key{};
+        patch_key.vs_hash=0xf001;patch_key.fs_hash=0xf002;
+        patch_key.primitive_type=uint32_t(Libs::Graphics::Prospero::PrimitiveType::kPatch);
+        patch_key.tess_topology=3;patch_key.tess_partitioning=2;
+        patch_key.color_target_count=1;patch_key.color_targets[0].pixel_format=MTLPixelFormatRGBA8Unorm;
+        auto l=[patchlib newFunctionWithName:@"local"],h=[patchlib newFunctionWithName:@"control"];
+        auto v=[patchlib newFunctionWithName:@"eval"],f=[patchlib newFunctionWithName:@"frag"];
+        auto patch=manager.GetOrCreatePatchPipelines(0xf003,l,0xf004,h,patch_key,v,f);
+        if(!patch.ls||!patch.hs||!patch.render)return 1;
+        auto again=manager.GetOrCreatePatchPipelines(0xf003,l,0xf004,h,patch_key,v,f);
+        if(again.ls!=patch.ls||again.hs!=patch.hs||again.render!=patch.render)return 1;
+        auto data=[device newBufferWithLength:4 options:MTLResourceStorageModeShared];
+        auto cb=[[device newCommandQueue] commandBuffer];
+        for(auto state:{patch.ls,patch.hs}) {
+            auto enc=[cb computeCommandEncoder];[enc setComputePipelineState:state];
+            [enc setBuffer:data offset:0 atIndex:0];
+            [enc dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+            [enc endEncoding];
+        }
+        [cb commit];[cb waitUntilCompleted];
+        if(cb.status!=MTLCommandBufferStatusCompleted||*static_cast<uint32_t*>(data.contents)!=42)return 1;
+        std::puts("PASS: LS/HS/TES patch pipelines, cached identities and ordered GPU data=42");
+
+        // Real incompatible Metal varying pair, the same type of driver
+        // validation error as the GT7 locn5 failure. Never recompile that
+        // immutable pipeline key 7000 times. A new key or clear can retry.
+        auto bad_lib=[device newLibraryWithSource:
+            @"#include <metal_stdlib>\nusing namespace metal; struct In { float4 p [[user(locn5)]]; }; fragment float4 bad(In in [[stage_in]]) { return in.p; }"
+            options:options error:&error];
+        if(!bad_lib)return 1;
+        MetalRenderPipelineKey bad_key{};
+        bad_key.vs_hash=0xabcdef;bad_key.fs_hash=0x123456;
+        bad_key.primitive_type=uint32_t(Libs::Graphics::Prospero::PrimitiveType::kTriList);
+        bad_key.color_target_count=1;bad_key.color_targets[0].pixel_format=MTLPixelFormatRGBA16Float;
+        auto bad_vs=[library newFunctionWithName:@"vs"],bad_ps=[bad_lib newFunctionWithName:@"bad"];
+        auto before=GetCompileStatus().failures;
+        for(unsigned i=0;i<1000;++i)
+            if(manager.GetOrCreateRenderPipeline(bad_key,bad_vs,bad_ps)!=nil)return 1;
+        if(GetCompileStatus().failures!=before+1) {
+            std::fprintf(stderr,"Incompatible pipeline cache retried %llu times\n",(unsigned long long)(GetCompileStatus().failures-before));return 1;
+        }
+        ++bad_key.fs_hash;
+        if(manager.GetOrCreateRenderPipeline(bad_key,bad_vs,[library newFunctionWithName:@"color"])==nil)return 1;
+        manager.ClearCaches();--bad_key.fs_hash;
+        if(manager.GetOrCreateRenderPipeline(bad_key,bad_vs,bad_ps)!=nil || GetCompileStatus().failures!=before+2)return 1;
+        std::puts("PASS: 1000 incompatible draws, one driver compilation failure; new key and cache clear validated");
 		MetalRenderPipelineKey base {};
 		base.vs_hash = 1; base.fs_hash = 2;
 		base.primitive_type = uint32_t(Libs::Graphics::Prospero::PrimitiveType::kTriList);

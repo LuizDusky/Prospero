@@ -1,7 +1,7 @@
 # macOS ARM64 bring-up
 
 This experimental build uses [alamshafil/fexcore-darwin](https://github.com/alamshafil/fexcore-darwin)
-at revision `eee10cc54a173e79ee16e2169cd4157c7269921b`. The compatibility patch beside this
+at revision `89d8391616ad1127e0a4c60257cda191797e23cc`. The compatibility patch beside this
 document removes a diagnostic callback specific to that FEX port's original embedding project.
 Keep the KyTx and FEXCore checkouts adjacent as `source` and `fexcore`.
 Install native CMake, Ninja and SPIRV-Cross via Homebrew. Xcode is required.
@@ -10,7 +10,7 @@ From the parent directory, if the FEXCore checkout is missing, fetch it once:
 
 ```sh
 git clone https://github.com/alamshafil/fexcore-darwin.git fexcore
-git -C fexcore checkout --detach eee10cc54a173e79ee16e2169cd4157c7269921b
+git -C fexcore checkout --detach 89d8391616ad1127e0a4c60257cda191797e23cc
 ```
 
 Configure and build in the existing `build` directory:
@@ -19,7 +19,7 @@ Configure and build in the existing `build` directory:
 bash source/tools/build_prospero_macos.sh build
 ```
 
-The script checks the FEXCore revision, applies the compatibility patch once,
+The script checks the FEXCore base revision, applies the compatibility and upstream SHUFPS optimization patches once,
 and verifies the arm64 executable signature. Set `CMAKE_BUILD_PARALLEL_LEVEL`
 to change the default of four build jobs. The reference toolchain is Xcode
 27.2 (27B52), CMake 4.5.1 and Ninja 1.13.2. The guide reproduces the source and

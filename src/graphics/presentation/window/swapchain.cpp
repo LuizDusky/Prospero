@@ -131,6 +131,8 @@ std::atomic<uint64_t> g_present_wait_ns {0};
 
 struct Presenter::Frame {
 #if defined(__APPLE__)
+	std::shared_ptr<void> metal_display_texture;
+	bool metal_prepared = false;
 	uint64_t metal_guest_vaddr = 0;
 	uint32_t metal_width = 0;
 	uint32_t metal_height = 0;
@@ -1066,6 +1068,10 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 		Metal::MetalRenderer::Instance().CaptureFrameTick(Libs::Graphics::TraceWindow::g_flip.load(std::memory_order_relaxed) - 1);
 		Metal::MetalDrawFrameStatsTick(Libs::Graphics::TraceWindow::g_flip.load(std::memory_order_relaxed));
 		AutoInputTick(Libs::Graphics::TraceWindow::g_flip.load(std::memory_order_relaxed));
+		// The presenting thread may wake after the game has started reusing this buffer.
+		// Enqueue the copy on the producing queue while this flip still owns the pixels.
+		frame->metal_prepared = std::getenv("KYTY_FORCE_FLIP_BUF") == nullptr &&
+		                        Metal::MetalRenderer::Instance().PrepareDisplayTexture(info.data.address, frame->metal_display_texture);
 		frame->metal_guest_vaddr = info.data.address;
 		frame->metal_width = info.extent.width;
 		frame->metal_height = info.extent.height;
@@ -1121,6 +1127,7 @@ Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, 
 #if defined(__APPLE__)
 	if (Metal::UseNativeMetalBackend()) {
 		auto* frame = m_impl->frames.Acquire({width, height}, m_impl->frames.GetFormat());
+		frame->metal_prepared = false;
 		frame->metal_guest_vaddr = 0;
 		frame->metal_width = width;
 		frame->metal_height = height;
@@ -1203,29 +1210,27 @@ void Presenter::ClearLayer(int bus) {
 void Presenter::Impl::Present() {
 #if defined(__APPLE__)
 	if (Metal::UseNativeMetalBackend()) {
-		Metal::MetalRenderer::Instance().Flush();
-		if (Metal::MetalPresenter::Instance().IsActive()) {
+		if (!Metal::MetalPresenter::Instance().IsActive()) {
+			Metal::MetalRenderer::Instance().Flush();
+		} else {
 			static const bool s_force_flip = (std::getenv("KYTY_FORCE_FLIP_BUF") != nullptr);
-			void* last_rt_tex = Metal::MetalRenderer::Instance().GetLastRenderTexture();
+			static const bool inspect_live_targets = std::getenv("KYTY_PRESENT_FMT") ||
+			    std::getenv("KYTY_PRESENT_ADDR") || std::getenv("KYTY_DUMP_FLIP_RT") ||
+			    std::getenv("KYTY_DUMP_RTS_FRAME") || std::getenv("KYTY_SYNC_FLUSH");
 			auto* f = layers[0].frame;
+			// PrepareDisplayTexture already committed this slot's copy on the
+			// present queue. Flushing here can end the next frame's render pass.
+			if (!f || !f->metal_prepared || s_force_flip || inspect_live_targets) {
+				Metal::MetalRenderer::Instance().Flush();
+			}
+			void* last_rt_tex = s_force_flip || inspect_live_targets
+			                        ? Metal::MetalRenderer::Instance().GetLastRenderTexture() : nullptr;
 
 			const void* flip_vaddr = (f != nullptr && f->metal_guest_vaddr != 0)
 			                             ? reinterpret_cast<const void*>(f->metal_guest_vaddr)
 			                             : nullptr;
 
-			// If last_rt_tex is available and not forced to flip buf, present the rendered GPU texture:
-			// The flip address names the display buffer to show. The game rotates several display buffers,
-			// so each flip resolves its own address: the compute image written there (composite output) first,
-			// then a draw target written at that address. No fallback to the last drawn target: a missing
-			// texture presents black (below).
-			void* flip_rt = nullptr;
-			if (!s_force_flip && flip_vaddr != nullptr) {
-				const auto flip_addr = reinterpret_cast<uint64_t>(flip_vaddr);
-				flip_rt = Metal::GetComputeWrittenImageForAddress(flip_addr);
-				if (flip_rt == nullptr) {
-					flip_rt = Metal::MetalRenderer::Instance().GetRenderTextureForAddress(flip_addr);
-				}
-			}
+			void* flip_rt = f != nullptr && f->metal_prepared ? f->metal_display_texture.get() : nullptr;
 			{
 				static std::atomic<uint32_t> s_flip_rt_log {0};
 				if (!s_force_flip && flip_vaddr != nullptr && flip_rt != nullptr && std::getenv("KYTY_DUMP_FLIP_RT") != nullptr) {

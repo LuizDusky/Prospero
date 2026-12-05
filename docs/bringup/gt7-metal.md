@@ -294,3 +294,11 @@ a 22,446-index draw at offset 6,546. With the trigonometric fix present in
 both runs, adding the index offset removed the long triangles across the
 ridge and the marina. The mountain crest, bridges and coastline now have
 recognizable silhouettes. The sky remained dark.
+
+### Current issue tracking
+
+[Open GT7 issues and triage](gt7-metal-issues.md)
+
+## 2026-12-05 04:51:14 -0300: Start clipping and device memory candidate
+
+Latest manual run stopped on fixed user clip plane 0. Native VS/RECTLIST/TES clipping now passes100 GPU raster cases. Opt-in raw32 compute device coherence preserves VM/VS-zero waits and selects MSL 3.2;1,536 producer/consumer records from the actual emitter passed aliases, paired waves and bounds without caps or corruption. Both language cache profiles passed. See latest handoff/issues for contracts and logs. Race stability, sky/depth correctness, ERR and the user's minimum 10 FPS are not yet validated in-game.

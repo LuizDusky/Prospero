@@ -293,8 +293,20 @@ static void HwCtxIgnoreAaMaskRegister([[maybe_unused]] uint32_t cmd_offset,
 
 static void HwCtxIgnoreAlphaToMaskRegister([[maybe_unused]] uint32_t value) {}
 
-static void HwCtxIgnoreDisabledUserClipPlane(CommandProcessor& cp, uint32_t value) {
-	EXIT_NOT_IMPLEMENTED(value != 0 || cp.GetCtx().GetClipControl().user_clip_planes != 0);
+static void HwCtxSetUserClipPlaneRegister(CommandProcessor& cp, uint32_t cmd_offset, uint32_t value) {
+	EXIT_IF(cmd_offset < Pm4::PA_CL_UCP_0_X || cmd_offset > Pm4::PA_CL_UCP_5_W);
+	auto& context = cp.GetCtx();
+	const auto word = cmd_offset - Pm4::PA_CL_UCP_0_X;
+	const auto previous = context.GetUserClipPlaneWord(word);
+	context.SetUserClipPlaneWord(word, value);
+	if (value != 0 && value != previous) {
+		static std::atomic<uint32_t> reported {0};
+		if (reported.fetch_add(1, std::memory_order_relaxed) < 32) {
+			std::fprintf(stderr, "[UserClipPlane] register=0x%03x value=0x%08x enable=0x%02x mode=%u\n",
+			             cmd_offset, value, context.GetClipControl().user_clip_planes,
+			             context.GetClipControl().user_clip_plane_mode);
+		}
+	}
 }
 
 static void HwCtxIgnoreDrawPayloadControl([[maybe_unused]] uint32_t value) {}
@@ -2931,7 +2943,7 @@ void GraphicsInitJmpTablesCxIndirect() {
 
 	for (auto cmd_offset = Pm4::PA_CL_UCP_0_X; cmd_offset <= Pm4::PA_CL_UCP_5_W; cmd_offset++) {
 		g_hw_ctx_indirect_func[cmd_offset] = [](KYTY_HW_CTX_INDIRECT_ARGS) {
-			HwCtxIgnoreDisabledUserClipPlane(cp, value);
+			HwCtxSetUserClipPlaneRegister(cp, cmd_offset, value);
 		};
 	}
 

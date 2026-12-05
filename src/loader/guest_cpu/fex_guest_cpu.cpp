@@ -701,7 +701,20 @@ void Init() {
 	FEXCore::Config::ReloadMetaLayer();
 	FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
 	FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, EnvInt("KYTY_FEX_MULTIBLOCK", 1) ? "1" : "0");
-	FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, EnvInt("KYTY_FEX_TSO", 1) ? "1" : "0");
+    const bool scalar_tso=EnvInt("KYTY_FEX_TSO",1)!=0;
+    const bool strict_tso=EnvInt("KYTY_FEX_STRICT_TSO",0)!=0;
+    // The stock FEX profile intentionally leaves vector and REP-copy TSO off.
+    // Opt in before Context construction, not after JIT code was generated.
+    // This is a CPU memory-order experiment, not a guest-specific vcall patch.
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED,(scalar_tso||strict_tso)?"1":"0");
+    if(strict_tso) {
+        FEXCore::Config::Set(FEXCore::Config::CONFIG_VECTORTSOENABLED,"1");
+        FEXCore::Config::Set(FEXCore::Config::CONFIG_MEMCPYSETTSOENABLED,"1");
+    }
+    const FEXCore::Config::Getter<FEXCore::Config::CONFIG_TSOENABLED> actual_tso{};
+    const FEXCore::Config::Getter<FEXCore::Config::CONFIG_VECTORTSOENABLED> actual_vector{};
+    const FEXCore::Config::Getter<FEXCore::Config::CONFIG_MEMCPYSETTSOENABLED> actual_rep{};
+    std::fprintf(stderr,"[FexMemoryOrder] strict=%d scalar=%d vector=%d rep=%d\n",int(strict_tso),int(bool(actual_tso)),int(bool(actual_vector)),int(bool(actual_rep)));
 	FEXCore::Config::Set(FEXCore::Config::CONFIG_SMCCHECKS,
 	                     std::to_string(EnvInt("KYTY_FEX_SMC", FEXCore::Config::CONFIG_SMC_MTRACK)));
 	if (const char* dump = std::getenv("KYTY_FEX_DUMPIR"); dump != nullptr) {

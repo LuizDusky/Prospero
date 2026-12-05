@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/metal/metalSampler.h"
+#include "graphics/host_gpu/metal/metalEnv.h"
 
 #include <algorithm>
 #include <array>
@@ -69,11 +70,24 @@ id<MTLSamplerState> GetSampler(id<MTLDevice> device, const ShaderSamplerResource
 	static std::mutex mutex;
 	static std::map<Key, id<MTLSamplerState>> cache;
 	const Key key {resource.fields[0], resource.fields[1], resource.fields[2], resource.fields[3]};
-	std::lock_guard lock(mutex);
-	if (const auto it = cache.find(key); it != cache.end()) return it->second;
-	id<MTLSamplerState> sampler = [device newSamplerStateWithDescriptor:MakeSamplerDescriptor(resource)];
-	if (sampler != nil) cache.emplace(key, sampler);
-	return sampler;
+    static const bool fast=KYTY_ENV("KYTY_METAL_FAST_BIND")!=nullptr;
+    struct Entry {Key key{};id<MTLDevice> device=nil;id<MTLSamplerState> sampler=nil;};
+    static thread_local std::array<Entry,64> recent{};
+    const auto idx=(key[0]^(key[1]*0x9e3779b9u)^(key[2]*0x85ebca6bu)^(key[3]*0xc2b2ae35u))%recent.size();
+    if(fast) {
+        const auto& e=recent[idx];if(e.device==device && e.sampler && e.key==key)return e.sampler;
+    }
+    id<MTLSamplerState> sampler=nil;
+    {
+        std::lock_guard lock(mutex);
+        if(const auto it=cache.find(key);it!=cache.end())sampler=it->second;
+        else {
+            sampler=[device newSamplerStateWithDescriptor:MakeSamplerDescriptor(resource)];
+            if(sampler)cache.emplace(key,sampler);
+        }
+    }
+    if(fast && sampler)recent[idx]={key,device,sampler};
+    return sampler;
 }
 
 } // namespace Libs::Graphics::Metal

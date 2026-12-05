@@ -1,6 +1,9 @@
 // Focused native IR -> MSL -> Metal GPU tests. No graphics backend is initialized.
 #include "graphics/shader/recompiler/backend/msl/MslEmitter.h"
 #include "graphics/host_gpu/metal/metalIndirect.h"
+#include "graphics/host_gpu/metal/metalQuadTessellation.h"
+#include "graphics/shader/recompiler/ir/passes/MetalDeviceCoherence.h"
+#include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 #include "common/assert.h"
 
 #import <Metal/Metal.h>
@@ -60,7 +63,9 @@ struct Fixture {
 static id<MTLDevice> device;
 
 static id<MTLFunction> Compile(Fixture& fixture, const ShaderPixelInputInfo* pixel_options = nullptr,
-                               const ShaderComputeInputInfo* compute_options = nullptr) {
+                               const ShaderComputeInputInfo* compute_options = nullptr,
+                               const ShaderVertexInputInfo* vertex_options = nullptr,
+                               ShaderRecompiler::Msl::EmitResult* emitted = nullptr) {
 	ShaderComputeInputInfo compute = compute_options != nullptr ? *compute_options : ShaderComputeInputInfo {};
 	compute.lds_size_dwords = fixture.lds_dwords;
 	compute.metal_threadgroup_limit_dwords = fixture.metal_lds_limit_dwords;
@@ -69,18 +74,40 @@ static id<MTLFunction> Compile(Fixture& fixture, const ShaderPixelInputInfo* pix
 	ShaderStageInputInfo input {};
 	input.compute = &compute;
 	if (fixture.program.stage == ShaderType::Pixel) input.pixel = pixel_options ? pixel_options : &pixel;
+    ShaderVertexInputInfo vertex{};
+    if(fixture.program.stage==ShaderType::Vertex)
+        input.vertex=vertex_options?vertex_options:&vertex;
+
 	auto result = ShaderRecompiler::Msl::EmitProgram(fixture.program, input);
 	for (const auto& reason: result.unsupported) std::fprintf(stderr, "%s\n", reason.c_str());
 	Check(result.success, "native MSL emission failed");
 	NSError* error = nil;
-	id<MTLLibrary> library = [device newLibraryWithSource:[NSString stringWithUTF8String:result.source.c_str()] options:nil error:&error];
+	MTLCompileOptions* opts=nil;
+    if(result.source.find("inline uint4 kyty_bvh_intersect(")!=std::string::npos) {
+        opts=[MTLCompileOptions new];
+        if(@available(macOS 15.0,*)) {
+            opts.mathMode=MTLMathModeSafe;
+            opts.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
+        } else opts.fastMathEnabled=NO;
+    }
+    if (result.source.find("// KYTY_MSL_DEVICE_COHERENCE_3_2") != std::string::npos) {
+        if (!opts) opts = [MTLCompileOptions new];
+        if (@available(macOS 15.0, *)) {
+            opts.languageVersion = MTLLanguageVersion3_2;
+            opts.mathMode = MTLMathModeSafe;
+            opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        } else throw std::runtime_error("MSL 3.2 coherence test requires macOS 15");
+    }
+    if (emitted) *emitted = result;
+    id<MTLLibrary> library = [device newLibraryWithSource:[NSString stringWithUTF8String:result.source.c_str()] options:opts error:&error];
 	if (!library) std::fprintf(stderr, "%s\n%s\n", error.localizedDescription.UTF8String, result.source.c_str());
 	Check(library != nil, "emitted MSL failed to compile");
 	return [library newFunctionWithName:@"main0"];
 }
 
 static std::array<uint8_t, 32> Run(Fixture& fixture, uint32_t size0 = 32,
-                                   std::span<const uint32_t> srt = {}, IR::PushData push = {}) {
+                                   std::span<const uint32_t> srt = {}, IR::PushData push = {},
+                                   std::span<const uint32_t> bda_fixture={}, bool separated_pages=false) {
 	id<MTLFunction> function = Compile(fixture);
 	NSError* error = nil;
 	id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:function error:&error];
@@ -111,11 +138,15 @@ static std::array<uint8_t, 32> Run(Fixture& fixture, uint32_t size0 = 32,
 		bytes[page - 2] = 0xaa; bytes[page - 1] = 0xbb;
 		bytes[page] = 0x22; bytes[page + 1] = 0x11;
 		bytes[page * 2 + 0x20] = 0x42;
+        if(!bda_fixture.empty()) {
+            Check(bda_fixture.size_bytes()<=physical.length,"BDA fixture too large");
+            std::memcpy(bytes,bda_fixture.data(),bda_fixture.size_bytes());
+        }
 		auto* roots = static_cast<uint64_t*>(root.contents);
 		auto* entries = static_cast<uint64_t*>(leaves.contents);
 		roots[base >> 24] = leaves.gpuAddress;
 		entries[(base >> 14) & 1023] = physical.gpuAddress;
-		entries[((base >> 14) & 1023) + 1] = physical.gpuAddress + page;
+		entries[((base >> 14) & 1023) + 1] = physical.gpuAddress + (separated_pages?2u:1u)*page;
 		roots[0x8100000020ull >> 24] = leaves.gpuAddress + 1024 * 8;
 		entries[1024] = physical.gpuAddress + page * 2;
 		roots[65536] = leaves.gpuAddress + 2048 * 8; // packed extended memory
@@ -386,6 +417,90 @@ static void ImageSampling() {
 	Check(failures == 0, "image sampling regressions");
 }
 
+static void StridedImageSelection() {
+    using namespace ShaderRecompiler;
+    // Exact runtime map from the direct-record materialization fixture.
+    // Root ordinal zero is a typed null texture. Unmapped and UINT_MAX keys
+    // must select it, not the first valid descriptor in the table.
+    Fixture f;
+    f.program.bindings.descriptors.push_back({IR::DescriptorBindingKind::FlattenedSrt,{}});
+    IR::ImageResource root{};
+    root.resource_class=IR::ImageResourceClass::Sampled;
+    root.numeric_class=Prospero::TextureNumericClass::Float;
+    root.dimension=Decoder::ImageDimension::Dim2D;
+    root.read=true;root.indirect_root=0;root.indirect_mapping_offset=0;
+    root.indirect_search_iterations=3;root.indirect_resources={0,1,2};
+    f.program.info.images.push_back(root);
+    auto child=root;child.indirect_resources.clear();child.indirect_search_iterations=0;
+    f.program.info.images.push_back(child);f.program.info.images.push_back(child);
+    f.program.info.samplers.emplace_back();
+    f.program.bindings.descriptors.push_back({*IR::DescriptorBindingForImage(root),{0,1,2}});
+    f.program.bindings.descriptors.push_back({IR::DescriptorBindingKind::Samplers,{0}});
+    const auto key=f.Emit(0,ValueOpcode::GetUserData,{Value(IR::ScalarReg(0))});
+    const auto tex=f.Emit(0,ValueOpcode::GetImageResource,
+        {key,Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u)});
+    const auto sampler=f.Emit(0,ValueOpcode::GetSamplerResource,{Value(0u),Value(0u),Value(0u),Value(0u)});
+    const auto half=Value(std::bit_cast<uint32_t>(.5f));
+    const auto coords=f.Emit(0,ValueOpcode::MakeImageAddress,
+        {half,half,Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u)});
+    IR::MemoryInfo m{};m.kind=IR::ResourceKind::Image;m.image_dimension=root.dimension;
+    m.image_sample_flags=Decoder::ImageSampleFlagLevelZero;m.image_address_components=2;m.dmask=15;
+    const uint64_t mi=f.program.memory_info.size();f.program.memory_info.push_back(m);
+    const auto sample=f.Emit(0,ValueOpcode::ImageSampleRaw,{tex,sampler,coords},mi);
+    const auto output_handle=f.Buffer(0);const auto mem=f.Memory(0);
+    for(uint32_t i=0;i<4;++i)f.Store(0,output_handle,i*4,
+        f.Emit(0,ValueOpcode::CompositeExtractU32x4,{sample,Value(i)}),mem);
+    auto fn=Compile(f);NSError* error=nil;
+    auto pipe=[device newComputePipelineStateWithFunction:fn error:&error];
+    Check(pipe!=nil,"strided image GPU pipeline failed");
+    auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+        width:1 height:1 mipmapped:NO];
+    td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageShaderRead;
+    std::array<id<MTLTexture>,3> textures{};
+    const float colors[3][4]={{0,0,0,0},{.25f,.5f,.75f,1.f},{1.f,.75f,.5f,.25f}};
+    for(unsigned i=0;i<3;++i) {
+        textures[i]=[device newTextureWithDescriptor:td];
+        Check(textures[i]!=nil,"strided image texture allocation failed");
+        [textures[i] replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:colors[i] bytesPerRow:16];
+    }
+    auto sd=[MTLSamplerDescriptor new];sd.supportArgumentBuffers=YES;
+    sd.minFilter=sd.magFilter=MTLSamplerMinMagFilterNearest;
+    auto samp=[device newSamplerStateWithDescriptor:sd];
+    auto args=[fn newArgumentEncoderWithBufferIndex:0];
+    auto ab=[device newBufferWithLength:args.encodedLength options:MTLResourceStorageModeShared];
+    auto output=[device newBufferWithLength:32 options:MTLResourceStorageModeShared];
+    auto map=[device newBufferWithLength:44 options:MTLResourceStorageModeShared];
+    [args setArgumentBuffer:ab offset:0];[args setBuffer:output offset:0 atIndex:0];
+    for(unsigned i=0;i<3;++i)[args setTexture:textures[i] atIndex:64+i];
+    [args setSamplerState:samp atIndex:128];[args setBuffer:map offset:0 atIndex:160];
+    auto queue=[device newCommandQueue];
+    const uint32_t keys[]={0,1,2,3,4,5,UINT32_MAX-1,UINT32_MAX};
+    for(bool updated:{false,true}) {
+        const uint32_t a=updated?2u:1u,b=updated?1u:2u;
+        const uint32_t entries[]={5,0,a,1,b,2,a,3,0,UINT32_MAX,0};
+        std::memcpy(map.contents,entries,sizeof(entries));
+        for(auto key:keys) {
+            IR::PushData push{};push.dwords[0]=key;
+            std::array<uint32_t,Msl::StageMetadataWords> sizes{};sizes[0]=16;
+            std::memset(output.contents,0xcd,32);
+            auto cb=[queue commandBuffer];auto enc=[cb computeCommandEncoder];
+            [enc setComputePipelineState:pipe];[enc setBuffer:ab offset:0 atIndex:0];
+            [enc setBytes:&push length:sizeof(push) atIndex:1];
+            [enc setBytes:sizes.data() length:sizeof(sizes) atIndex:25];
+            [enc useResource:map usage:MTLResourceUsageRead];[enc useResource:output usage:MTLResourceUsageWrite];
+            for(auto t:textures)[enc useResource:t usage:MTLResourceUsageRead];
+            [enc dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+            [enc endEncoding];[cb commit];[cb waitUntilCompleted];
+            Check(cb.status==MTLCommandBufferStatusCompleted,"strided image GPU dispatch failed");
+            const auto ordinal=key==0||key==2?a:key==1?b:0;
+            Check(std::memcmp(output.contents,colors[ordinal],16)==0,"strided image selected wrong texture");
+            auto* guard=static_cast<const uint32_t*>(output.contents);
+            for(unsigned i=4;i<8;++i)Check(guard[i]==0xcdcdcdcdu,"strided image output guard modified");
+        }
+    }
+    std::puts("Strided image selection: 16 GPU cases, distinct textures, duplicate keys, null and absent keys, refreshed mapping, guards");
+}
+
 static void FormattedStores() {
 	Fixture f;
 	f.program.info.buffers[0].descriptor_format = Prospero::BufferFormat::k8_8_8_8UNorm;
@@ -401,6 +516,171 @@ static void FormattedStores() {
 	const uint8_t expected[8] {128,0,255,64,128,0,0,0};
 	Check(std::memcmp(output.data(), expected, 8) == 0, "RGBA8 formatted store or missing-component fill incorrect");
 	Check(output[8] == 0xcd, "formatted store crossed its descriptor bounds");
+}
+
+static void PatchNullResources() {
+    using namespace ShaderRecompiler::Msl;
+    for(const auto dim:{ShaderRecompiler::Decoder::ImageDimension::Dim2D,ShaderRecompiler::Decoder::ImageDimension::Dim3D}) {
+        const bool volume=dim==ShaderRecompiler::Decoder::ImageDimension::Dim3D;
+        Fixture f;
+        f.program.stage=ShaderType::Local;
+        f.program.wave_size=64;
+        IR::ImageResource image{};
+        image.resource_class=IR::ImageResourceClass::Sampled;
+        image.numeric_class=Prospero::TextureNumericClass::Float;
+        image.dimension=dim;image.read=true;
+        f.program.info.images.push_back(image);f.program.info.samplers.emplace_back();
+        f.program.bindings.descriptors.push_back({*IR::DescriptorBindingForImage(image),{0}});
+        f.program.bindings.descriptors.push_back({IR::DescriptorBindingKind::Samplers,{0}});
+        const auto raw=f.Emit(0,ValueOpcode::LoadBufferU32x4,{f.Buffer(0),Value(0u),Value(0u),Value(0u),Value(true)},f.Memory(0));
+        const auto tex=f.Emit(0,ValueOpcode::GetImageResource,{Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u)});
+        const auto samp=f.Emit(0,ValueOpcode::GetSamplerResource,{Value(0u),Value(0u),Value(0u),Value(0u)});
+        const uint64_t m=f.program.memory_info.size();
+        IR::MemoryInfo memory{};memory.kind=IR::ResourceKind::Image;memory.dmask=15;
+        memory.image_sample_flags=ShaderRecompiler::Decoder::ImageSampleFlagLevelZero;
+        memory.image_dimension=dim;memory.image_address_components=volume?3:2;
+        f.program.memory_info.push_back(memory);
+        const auto half=Value(std::bit_cast<uint32_t>(0.5f));
+        const auto coords=f.Emit(0,ValueOpcode::MakeImageAddress,{half,half,half,Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u)});
+        const auto sampled=f.Emit(0,ValueOpcode::ImageSampleRaw,{tex,samp,coords},m);
+        for(uint32_t i=0;i<8;++i) {
+            const auto word=f.Emit(0,ValueOpcode::CompositeExtractU32x4,{i<4?raw:sampled,Value(i%4)});
+            f.Emit(0,ValueOpcode::SetTessellationAttribute,{Value(uint32_t(IR::TessellationAttribute::LocalOutput)),Value(i*4),word,Value(true)});
+        }
+        ShaderVertexInputInfo vertex{};vertex.tess={.input_control_points=1,.output_control_points=4,.ls_stride=32,.hs_stride=48,.domain=2,.partitioning=2,.output_topology=3};
+        ShaderStageInputInfo input{};input.vertex=&vertex;
+        auto emitted=EmitTessellationProgram(f.program,input,{32,48,0,0});
+        Check(emitted.success,"patch null resource emission failed");
+        NSError* err=nil;
+        auto lib=[device newLibraryWithSource:[NSString stringWithUTF8String:emitted.source.c_str()] options:nil error:&err];
+        if(!lib)std::fprintf(stderr,"%s\n",err.localizedDescription.UTF8String);
+        Check(lib!=nil,"patch null resource shader compilation failed");
+        auto fn=[lib newFunctionWithName:@"main0"];auto pipe=[device newComputePipelineStateWithFunction:fn error:&err];
+        Check(pipe!=nil,"patch null resource pipeline failed");
+        auto td=[MTLTextureDescriptor new];td.textureType=volume?MTLTextureType3D:MTLTextureType2D;td.pixelFormat=MTLPixelFormatRGBA32Float;
+        td.width=td.height=1;td.depth=1;td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageShaderRead;
+        auto texture=[device newTextureWithDescriptor:td];Check(texture!=nil,"patch null resource texture failed");
+        const float rgba[]={0.25f,0.5f,0.75f,1.f};
+        [texture replaceRegion:MTLRegionMake3D(0,0,0,1,1,1) mipmapLevel:0 slice:0 withBytes:rgba bytesPerRow:16 bytesPerImage:16];
+        auto sd=[MTLSamplerDescriptor new];sd.supportArgumentBuffers=YES;auto sampler=[device newSamplerStateWithDescriptor:sd];
+        auto arg=[fn newArgumentEncoderWithBufferIndex:0];
+        auto ab=[device newBufferWithLength:arg.encodedLength options:MTLResourceStorageModeShared];
+        auto source=[device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        const uint32_t pattern[]={0xaabbccddu,0x11223344u,0x55667788u,0xdeadbeefu};
+        std::memcpy(source.contents,pattern,16);std::memset(ab.contents,0,ab.length);
+        [arg setArgumentBuffer:ab offset:0];[arg setBuffer:source offset:0 atIndex:0];[arg setTexture:texture atIndex:64];[arg setSamplerState:sampler atIndex:128];
+        auto inv=[device newBufferWithLength:8 options:MTLResourceStorageModeShared];std::memset(inv.contents,0,8);
+        auto output=[device newBufferWithLength:48 options:MTLResourceStorageModeShared];
+        auto fault=[device newBufferWithLength:4 options:MTLResourceStorageModeShared];
+        IR::PushData pc{};const uint32_t count=1;
+        auto queue=[device newCommandQueue];
+        for(uint32_t size:{0u,4u,16u})for(uint32_t null:{0u,1u}) {
+            std::array<uint32_t,TessStageMetadataWords> sizes{};sizes[0]=size;sizes[TessNullImageMaskBase]=null;
+            std::memset(output.contents,0xcd,48);std::memset(fault.contents,0,4);
+            auto cb=[queue commandBuffer];auto enc=[cb computeCommandEncoder];
+            [enc setComputePipelineState:pipe];[enc setBuffer:ab offset:0 atIndex:0];[enc setBytes:&pc length:sizeof(pc) atIndex:1];
+            [enc setBytes:sizes.data() length:sizeof(sizes) atIndex:25];[enc useResource:source usage:MTLResourceUsageRead];[enc useResource:texture usage:MTLResourceUsageRead];
+            [enc setBuffer:inv offset:0 atIndex:2];[enc setBuffer:output offset:0 atIndex:3];[enc setBytes:&count length:4 atIndex:7];[enc setBuffer:fault offset:0 atIndex:8];
+            [enc dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];[enc endEncoding];[cb commit];[cb waitUntilCompleted];
+            Check(cb.status==MTLCommandBufferStatusCompleted,"patch null resource GPU dispatch failed");
+            auto* words=static_cast<const uint32_t*>(output.contents);
+            for(uint32_t i=0;i<4;++i) {
+                Check(words[i]==(i<size/4?pattern[i]:0),"patch raw buffer escaped logical V# bounds");
+                Check(words[4+i]==(null?0u:std::bit_cast<uint32_t>(rgba[i])),"null T# did not return zero or live T# was changed");
+                Check(words[8+i]==0xcdcdcdcdu,"patch scratch guard overwritten");
+            }
+            Check(*static_cast<const uint32_t*>(fault.contents)==0,"patch null resource fault");
+        }
+    }
+    std::printf("Patch null descriptors: 12 GPU dispatches, exact zero/bounded/live reads and intact guards\n");
+}
+
+// Verify 16 input records, four independent output writers and ordered
+// cross-control-point reads. Phase one must not overwrite phase zero.
+static void PatchControlReadback(uint32_t input_cp) {
+    using namespace ShaderRecompiler::Msl;
+    using Kind=IR::TessellationAttribute;
+    Fixture f(1);
+    f.program.stage=ShaderType::TessellationControl;
+    f.program.wave_size=64;
+    ShaderVertexInputInfo vertex{};
+    vertex.tess={.input_control_points=input_cp,.output_control_points=4,.ls_stride=24,.hs_stride=192,
+                 .domain=2,.partitioning=2,.output_topology=2};
+    ShaderStageInputInfo input{};input.vertex=&vertex;
+    auto lane=f.Emit(0,ValueOpcode::GetBuiltin,{Value(uint32_t(IR::StageInputKind::InvocationId)),Value(0u)});
+    f.Emit(0,ValueOpcode::Barrier,{});
+    auto active=f.Emit(0,ValueOpcode::ULessThan32,{lane,Value(4u)});
+    auto first=f.Emit(0,ValueOpcode::IEqual32,{lane,Value(0u)});
+    auto index=f.Emit(0,ValueOpcode::ISub32,{Value(input_cp-1u),lane});
+    auto offset=f.Emit(0,ValueOpcode::IMul32,{index,Value(24u)});
+    auto value=f.Emit(0,ValueOpcode::GetTessellationAttribute,{Value(uint32_t(Kind::ControlInput)),offset,active});
+    auto own=f.Emit(0,ValueOpcode::IMul32,{lane,Value(192u)});
+    f.Emit(0,ValueOpcode::SetTessellationAttribute,{Value(uint32_t(Kind::ControlOutput)),own,value,active});
+    auto sum=Value(0u);
+    for(uint32_t i=0;i<4;++i) {
+        auto read=f.Emit(0,ValueOpcode::GetTessellationAttribute,{Value(uint32_t(Kind::ControlOutput)),Value(192u*i),first});
+        sum=f.Emit(0,ValueOpcode::IAdd32,{sum,read});
+    }
+    f.Emit(0,ValueOpcode::SetTessellationAttribute,{Value(uint32_t(Kind::PatchOutput)),Value(0x7fa0u),sum,first});
+    for(uint32_t i=0;i<6;++i)
+        f.Emit(0,ValueOpcode::SetTessellationAttribute,{Value(uint32_t(Kind::Factor)),Value(4u*i),Value(std::bit_cast<uint32_t>(2.f)),first});
+    TessellationLayout layout;std::string error;
+    Check(ReflectTessellationLayout(f.program,input,layout,error),error.c_str());
+    Check(layout.control_readback && layout.patch_bytes==16,"control readback reflection");
+    const auto msl=EmitTessellationProgram(f.program,input,layout);
+    Check(msl.success,"control readback emission");
+    NSError* err=nil;
+    auto lib=[device newLibraryWithSource:[NSString stringWithUTF8String:msl.source.c_str()] options:nil error:&err];
+    if(!lib)std::fprintf(stderr,"%s\n",err.localizedDescription.UTF8String);
+    Check(lib!=nil,"control readback Metal library");
+    auto fn=[lib newFunctionWithName:@"main0"];
+    auto pipe=[device newComputePipelineStateWithFunction:fn error:&err];
+    Check(pipe!=nil,"control readback pipeline");
+    auto arg=[fn newArgumentEncoderWithBufferIndex:0];
+    auto make=[&](size_t bytes,uint32_t fill) {
+        auto b=[device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        Check(b!=nil,"control readback buffer");
+        std::fill_n(static_cast<uint32_t*>(b.contents),bytes/4,fill);
+        return b;
+    };
+    constexpr uint32_t patches=3;
+    auto local=make(patches*input_cp*24,0),control=make(patches*4*192+16,0xcdcdcdcdu);
+    auto aux=make(patches*16+16,0xcdcdcdcdu),raw=make(patches*24+16,0x7fc00000u),fault=make(patches*4,0);
+    auto ab=make(arg.encodedLength,0),dummy=make(4,0);
+    [arg setArgumentBuffer:ab offset:0];[arg setBuffer:dummy offset:0 atIndex:0];
+    for(uint32_t p=0;p<patches;++p)for(uint32_t j=0;j<input_cp;++j)
+        static_cast<uint32_t*>(local.contents)[p*input_cp*6+j*6]=100*p+j;
+    auto queue=[device newCommandQueue];IR::PushData pc{};
+    std::array<uint32_t,TessStageMetadataWords> sizes{};
+    for(uint32_t phase=0;phase<2;++phase) {
+        auto cb=[queue commandBuffer];auto enc=[cb computeCommandEncoder];
+        [enc setComputePipelineState:pipe];[enc setBuffer:ab offset:0 atIndex:0];
+        [enc setBytes:&pc length:sizeof(pc) atIndex:1];[enc setBuffer:local offset:0 atIndex:3];
+        [enc setBuffer:control offset:0 atIndex:4];[enc setBuffer:aux offset:0 atIndex:5];
+        [enc setBuffer:raw offset:0 atIndex:6];[enc setBytes:&patches length:4 atIndex:7];
+        [enc setBuffer:fault offset:0 atIndex:8];[enc setBytes:&phase length:4 atIndex:9];
+        [enc setBytes:sizes.data() length:sizeof(sizes) atIndex:25];[enc useResource:dummy usage:MTLResourceUsageRead];
+        [enc dispatchThreadgroups:MTLSizeMake(patches,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+        [enc endEncoding];[cb commit];[cb waitUntilCompleted];
+        Check(cb.status==MTLCommandBufferStatusCompleted,"control readback dispatch");
+        const auto* cw=static_cast<const uint32_t*>(control.contents);
+        const auto* aw=static_cast<const uint32_t*>(aux.contents);
+        const auto* rw=static_cast<const uint32_t*>(raw.contents);
+        for(uint32_t p=0;p<patches;++p) {
+            Check(static_cast<const uint32_t*>(fault.contents)[p]==0,"control readback bounds fault");
+            for(uint32_t cp=0;cp<4;++cp) {
+                Check(cw[p*192+cp*48]==100*p+input_cp-1-cp,"control point value mismatch");
+                for(uint32_t j=1;j<48;++j)Check(cw[p*192+cp*48+j]==0xcdcdcdcdu,"control point padding modified");
+            }
+            Check(aw[p*4]==(phase?400*p+4*(input_cp-1)-6:0xcdcdcdcdu),"ordered control reduction mismatch");
+            for(uint32_t i=0;i<6;++i)Check(rw[p*6+i]==(phase?std::bit_cast<uint32_t>(2.f):0x7fc00000u),"factor written in wrong phase");
+        }
+        Check(cw[patches*192]==0xcdcdcdcdu && aw[patches*4]==0xcdcdcdcdu &&
+              rw[patches*6]==0x7fc00000u,"patch scratch guard changed");
+    }
+    f.Emit(0,ValueOpcode::SetTessellationAttribute,{Value(uint32_t(Kind::ControlOutput)),own,value,active});
+    Check(!EmitTessellationProgram(f.program,input,layout).success,"read-before-control-write accepted");
+    std::printf("Patch %u->4 control readback: 3 patches, 2 GPU phases, exact values and guards; unsafe replay rejected\n",input_cp);
 }
 
 static void RawBufferBounds() {
@@ -644,6 +924,130 @@ static void SubwordLoads() {
 	Check(std::memcmp(output.data(), expected, 8) == 0, "unaligned/boundary subword loads incorrect");
 }
 
+static void BvhIntersections() {
+    // Independent analytic geometry cases; actual BvhIntersect IR emission
+    // and guest-page translation, not a hand-written alternative shader.
+    Fixture f;
+    f.program.bindings.descriptors.push_back({IR::DescriptorBindingKind::BdaPagetable,{}});
+    const auto ud=[&](uint32_t i){return f.Emit(0,ValueOpcode::GetUserData,{Value(IR::ScalarReg(i))});};
+    const auto desc=f.Emit(0,ValueOpcode::CompositeConstructU32x4,{ud(0),ud(1),ud(2),ud(3)});
+    const auto ray=f.Emit(0,ValueOpcode::MakeImageAddress,{ud(4),ud(5),ud(6),ud(7),ud(8),ud(9),ud(10),ud(11),
+        ud(12),ud(13),ud(14),Value(0u),Value(0u)});
+    const auto active=f.Emit(0,ValueOpcode::INotEqual32,{ud(15),Value(0u)});
+    const auto result=f.Emit(0,ValueOpcode::BvhIntersect,{desc,ray,active});
+    auto out=f.Buffer(0);auto mem=f.Memory(0);
+    for(uint32_t i=0;i<4;++i)f.Store(0,out,i*4,f.Emit(0,ValueOpcode::CompositeExtractU32x4,{result,Value(i)}),mem);
+    const auto wide=f.Emit(0,ValueOpcode::CompositeConstructU64,{ud(16),ud(17)});
+    const auto mask=f.Emit(0,ValueOpcode::CompositeConstructU64,{Value(0x00ff00ffu),Value(0xff00ff00u)});
+    const auto anded=f.Emit(0,ValueOpcode::BitwiseAnd64,{wide,mask});
+    for(uint32_t i=0;i<2;++i)f.Store(0,out,(4+i)*4,f.Emit(0,ValueOpcode::CompositeExtractU64,{anded,Value(i)}),mem);
+    constexpr uint32_t page_words=4096;
+    constexpr uint64_t base=0x8123400000ull;
+    const auto F=[](float x){return std::bit_cast<uint32_t>(x);};
+    std::vector<uint32_t> nodes(page_words*3,0xdeadbeefu);
+    const float vertices[]={0,0,0,1,0,0,0,1,0,1,1,0,1,2,0};
+    for(unsigned j=0;j<15;++j)nodes[j]=F(vertices[j]);
+    nodes[15]=0x04040404u;
+    const float boxes[4][6]={{-1,-1,5,1,1,6},{-1,-1,1,1,1,2},{3,-1,2,4,1,3},{-1,-1,3,1,1,4}};
+    const auto half=[](float x){return std::bit_cast<uint16_t>(static_cast<_Float16>(x));};
+    for(unsigned i=0;i<4;++i) {
+        nodes[64+i]=10+i; // compressed box at byte 256
+        for(unsigned j=0;j<3;++j)nodes[68+i*3+j]=uint32_t(half(boxes[i][2*j]))|(uint32_t(half(boxes[i][2*j+1]))<<16);
+        nodes[page_words-16+i]=10+i; // full box spans two nonadjacent physical pages
+        for(unsigned j=0;j<6;++j) {
+            const unsigned k=4+i*6+j;
+            nodes[k<16?page_words-16+k:2*page_words+k-16]=F(boxes[i][j]);
+        }
+    }
+    IR::PushData push{};
+    const auto reset=[&] {
+        push={};
+        push.dwords[0]=uint32_t(base>>8);push.dwords[1]=uint32_t(base>>40);
+        push.dwords[2]=512;push.dwords[3]=0x80000000u;
+        push.dwords[5]=F(100.f);push.dwords[6]=F(.25f);push.dwords[7]=F(.25f);push.dwords[8]=F(-1.f);
+        push.dwords[11]=F(1.f);push.dwords[12]=push.dwords[13]=0x7f800000u;push.dwords[14]=F(1.f);push.dwords[15]=1;
+        push.dwords[16]=0x12345678;push.dwords[17]=0xfedcba98;
+    };
+    unsigned cases=0;
+    const auto run=[&] {
+        auto bytes=Run(f,32,{},push,nodes,true);
+        std::array<uint32_t,8> words;
+        std::memcpy(words.data(),bytes.data(),32);
+        Check(words[4]==0x00340078u&&words[5]==0xfe00ba00u,"BVH-associated 64-bit AND corrupted bits");
+        Check(words[6]==0xcdcdcdcdu&&words[7]==0xcdcdcdcdu,"BVH output guard overwritten");
+        ++cases;return std::array<uint32_t,4>{words[0],words[1],words[2],words[3]};
+    };
+    const std::array<uint32_t,4> bad_triangle{0x7f800000u,F(1.f),~0u,0u},bad_box{~0u,~0u,~0u,~0u};
+    for(unsigned kind=0;kind<4;++kind) {
+        reset();push.dwords[4]=kind;
+        constexpr float xy[4][2]={{.25,.25},{.75,.75},{.75,1.25},{.25,.75}};
+        push.dwords[6]=F(xy[kind][0]);push.dwords[7]=F(xy[kind][1]);
+        const auto r=run();
+        Check(r[0]==r[1]&&std::fabs(std::bit_cast<float>(r[0]))==1.f&&r[2]==0x04040404u+kind&&r[3]==1u,
+            "triangle kind or winding result mismatch");
+    }
+    reset();push.dwords[3]|=0x01000000u;
+    Check(run()==std::array<uint32_t,4>{F(-1),F(-1),F(-.5f),F(-.25f)},"barycentric remap mismatch");
+    reset();push.dwords[6]=F(2.f);
+    auto miss=run();Check(miss[0]==0x7f800000u&&miss[1]==F(1)&&miss[3]==0,"triangle outside ray hit");
+    reset();push.dwords[8]=F(1.f);miss=run();Check(miss[0]==0x7f800000u&&miss[3]==0,"backwards triangle ray hit");
+    reset();push.dwords[6]=0x7fc00000u;Check(run()==bad_triangle,"NaN ray accepted");
+    reset();push.dwords[8]=0x7f800000u;Check(run()==bad_triangle,"infinite origin accepted");
+    reset();push.dwords[3]=0;Check(run()==bad_triangle,"invalid descriptor type accepted");
+    reset();push.dwords[0]+=0x80u;Check(run()==bad_triangle,"unmapped node accepted");
+    reset();push.dwords[15]=0;Check(run()==std::array<uint32_t,4>{},"inactive lane intersected node");
+    for(bool full:{false,true})for(bool sorted:{false,true}) {
+        reset();push.dwords[4]=full?(255u<<3)|5u:(4u<<3)|4u;
+        if(sorted)push.dwords[1]|=0x80000000u;
+        push.dwords[6]=push.dwords[7]=push.dwords[8]=0;
+        Check(run()==(sorted?std::array<uint32_t,4>{11,13,10,~0u}:std::array<uint32_t,4>{10,11,~0u,13}),"box order/precision mismatch");
+        push.dwords[5]=F(4);
+        Check(run()==(sorted?std::array<uint32_t,4>{11,13,~0u,~0u}:std::array<uint32_t,4>{~0u,11,~0u,13}),"box extent clip mismatch");
+    }
+    reset();push.dwords[4]=(255u<<3)|5u;push.dwords[2]=255;
+    Check(run()==bad_box,"two-block node exceeded descriptor extent");
+    reset();push.dwords[4]=(511u<<3)|5u;Check(run()==bad_box,"unmapped second block accepted");
+    reset();push.dwords[4]=6;Check(run()==bad_box,"unsupported node kind accepted");
+    reset();push.dwords[0]=~0u;push.dwords[1]=0xffu;push.dwords[4]=(4u<<3)|4u;
+    Check(run()==bad_box,"address overflow accepted");
+    std::printf("BVH intersection: %u real GPU cases, triangle kinds, barycentrics, FP16/FP32 boxes, sort, clipping, invalid/missing pages, inactive lanes and 64-bit masks\n",cases);
+    setenv("KYTY_METAL_DISABLE_RAYTRACING","1",1);
+    reset();Check(run()==bad_triangle,"RT-off triangle did not return miss sentinel");
+    reset();push.dwords[4]=(4u<<3)|4u;Check(run()==bad_box,"RT-off box did not return miss sentinel");
+    reset();push.dwords[15]=0;Check(run()==std::array<uint32_t,4>{},"RT-off inactive lane changed");
+    unsetenv("KYTY_METAL_DISABLE_RAYTRACING");
+    std::puts("Ray tracing disabled: 3 GPU cases, valid miss results and inactive lane");
+
+}
+
+static void IndirectScalarBufferReads() {
+    Fixture f;
+    f.program.bindings.descriptors.push_back({IR::DescriptorBindingKind::BdaPagetable,{}});
+    const auto output = f.Buffer(0);
+    const auto store = f.Memory(0);
+    const auto load = [&](uint32_t index, uint32_t low, uint32_t high, uint32_t records,
+                          uint32_t word3, uint32_t offset, uint32_t immediate) {
+        const auto handle = f.Emit(0, ValueOpcode::GetBufferResource,
+            {Value(low),Value(high),Value(records),Value(word3)});
+        const auto memory = f.program.memory_info.size();
+        f.program.memory_info.push_back({.kind=IR::ResourceKind::IndirectBuffer,.offset=immediate});
+        const auto value = f.Emit(0, ValueOpcode::ReadConstBuffer, {handle,Value(offset)}, memory);
+        f.Store(0,output,index*4,value,store);
+    };
+    load(0,0x23400000u,0x81u,8u,0u,4u,0u); // zero stride, last full dword
+    load(1,0x23400000u,0x81u | (4u<<16),2u,0u,7u,0u); // stride, alignment
+    load(2,0x23400000u,0x81u,7u,0u,4u,0u); // incomplete dword
+    load(3,0x23400000u,0x81u,8u,0x40000000u,4u,0u); // invalid descriptor type
+    load(4,0x23408000u,0x81u,8u,0u,4u,0u); // unmapped page
+    load(5,0x23400000u,0x81u,8u,0u,0u,4u); // immediate
+    load(6,0x23400000u,0x81u,8u,0u,0xfffffffcu,4u); // no 32-bit wraparound
+    load(7,0x23400000u,0x81u | (4u<<16),0xffffffffu,0u,4u,0u); // 64-bit size
+    const auto result = Run(f);
+    const uint32_t expected[] = {0x12345678u,0x12345678u,0,0,0,0x12345678u,0,0x12345678u};
+    Check(std::memcmp(result.data(),expected,sizeof(expected))==0,"indirect scalar descriptor load bounds or data incorrect");
+    std::puts("Indirect scalar buffer: 8 GPU cases passed");
+}
+
 static void GuestAddressLoads() {
 	Fixture f;
 	f.program.bindings.descriptors.push_back({IR::DescriptorBindingKind::BdaPagetable,{}});
@@ -824,6 +1228,249 @@ static void VertexReadFirstLane() {
 	Check(*static_cast<uint32_t*>(result.contents) == 10u, "vertex ReadFirstLane did not broadcast the first active vertex");
 }
 
+static void NativePixelLinkage() {
+    // The same physical export (3) is consumed with two interpolation
+    // modes; locn0 is occupied by an unused real VS export. The link
+    // plan must replace ONLY that unused location with the real alias.
+    ShaderPixelInputInfo ps{};ps.input_num=7;
+    const uint32_t settings[]={3u,0x403u,0x120u,0x220u,0x20u,0x320u,0x423u};
+    std::copy_n(settings,7,ps.interpolator_settings);
+    ps.custom_interpolation_mask=1u<<6;
+    const uint32_t active[]={0,1,2,3,4,5,6};
+    auto plan=BuildNativePixelParameterPlan(ps,active);
+    Check(plan.locations[0]==4 && plan.locations[1]==1 && plan.locations[6]==4 &&
+          plan.aliases[0]==4 && plan.defaults[6]==0,"native flat/smooth/passthrough linkage incorrect");
+    Check(plan.defaults[2]==2 && plan.defaults[3]==3 && plan.defaults[4]==1 && plan.defaults[5]==4,
+          "hardware default selector incorrect");
+    auto forced=BuildNativePixelParameterPlan(ps,active,1u);
+    Check((forced.flat_mask&1u)!=0 && forced.locations[0]==forced.locations[1],
+          "IR force-flat ignored by linkage plan");
+    // For the actual raster test, use non-custom inputs. All four hardware
+    // constant patterns are consumed in the pixel shader.
+    ps.input_num=6;ps.custom_interpolation_mask=0;
+    plan=BuildNativePixelParameterPlan(ps,std::span(active).first(6));
+    ShaderVertexInputInfo vs{};vs.metal_parameter_aliases=plan.aliases;
+    Fixture v;v.program.stage=ShaderType::Vertex;
+    v.program.info.outputs.push_back({.kind=IR::StageOutputKind::Position,.index=0});
+    v.program.info.outputs.push_back({.kind=IR::StageOutputKind::Parameter,.index=3});
+    v.program.info.outputs.push_back({.kind=IR::StageOutputKind::Parameter,.index=0});
+    v.program.export_info.push_back({.kind=IR::ExportTargetKind::Position,.index=0,.en=15});
+    v.program.export_info.push_back({.kind=IR::ExportTargetKind::Parameter,.index=3,.en=15});
+    v.program.export_info.push_back({.kind=IR::ExportTargetKind::Parameter,.index=0,.en=15});
+    const auto vid=v.Emit(0,ValueOpcode::GetBuiltin,{Value(uint32_t(IR::StageInputKind::VertexIndex)),Value(0u)});
+    const auto offset=v.Emit(0,ValueOpcode::IMul32,{vid,Value(16u)});
+    const auto pos=v.Emit(0,ValueOpcode::LoadBufferU32x4,
+        {v.Buffer(0),Value(0u),offset,Value(0u),Value(true)},v.Memory(0));
+    v.Emit(0,ValueOpcode::SetAttribute,{pos,Value(true)},0);
+    v.Emit(0,ValueOpcode::SetAttribute,{pos,Value(true)},1);
+    const auto wrong=v.Emit(0,ValueOpcode::CompositeConstructU32x4,
+        {Value(0x42c60000u),Value(0u),Value(0u),Value(0u)});
+    v.Emit(0,ValueOpcode::SetAttribute,{wrong,Value(true)},2);
+    Fixture p(0);p.program.stage=ShaderType::Pixel;
+    p.program.bindings.descriptors.clear();
+    for(uint32_t i=0;i<6;++i)p.program.info.inputs.push_back({IR::StageInputKind::Parameter,i,4,"param"});
+    p.program.info.outputs.push_back({.kind=IR::StageOutputKind::Mrt,.index=0});
+    p.program.export_info.push_back({.kind=IR::ExportTargetKind::Mrt,.index=0,.en=15});
+    const auto read=[&](uint32_t i,uint32_t c){return p.Emit(0,ValueOpcode::GetAttribute,{Value(i),Value(c)});};
+    Value valid(true);
+    for(uint32_t i=2;i<6;++i)for(uint32_t c=0;c<4;++c) {
+        const auto bits=read(i,c);
+        const auto expect=NativePixelDefaultBits(plan.defaults[i]-1u,c);
+        valid=p.Emit(0,ValueOpcode::LogicalAnd,{valid,p.Emit(0,ValueOpcode::IEqual32,{bits,Value(expect)})});
+    }
+    const auto default_mov=p.Emit(0,ValueOpcode::GetInterpolationParameter,{Value(5u),Value(3u),Value(2u)});
+    valid=p.Emit(0,ValueOpcode::LogicalAnd,{valid,p.Emit(0,ValueOpcode::IEqual32,{default_mov,Value(0x3f800000u)})});
+    const auto color=p.Emit(0,ValueOpcode::CompositeConstructU32x4,
+        {read(0,0),read(1,0),p.Emit(0,ValueOpcode::SelectU32,{valid,Value(0x3f800000u),Value(0u)}),Value(0x3f800000u)});
+    p.Emit(0,ValueOpcode::SetAttribute,{color,Value(true)},0);
+    auto vertex=Compile(v,nullptr,nullptr,&vs),pixel=Compile(p,&ps);
+    NSError* err=nil;auto pd=[MTLRenderPipelineDescriptor new];
+    pd.vertexFunction=vertex;pd.fragmentFunction=pixel;pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA32Float;
+    auto pipe=[device newRenderPipelineStateWithDescriptor:pd error:&err];
+    if(!pipe)std::fprintf(stderr,"%s\n",err.localizedDescription.UTF8String);
+    Check(pipe!=nil,"native mixed-mode varying pipeline failed");
+    const float vertices[3][4]={{-1,-1,0,1},{3,-1,0,1},{-1,3,0,1}};
+    auto vb=[device newBufferWithBytes:vertices length:sizeof(vertices) options:MTLResourceStorageModeShared];
+    auto ae=[vertex newArgumentEncoderWithBufferIndex:0];
+    auto ab=[device newBufferWithLength:ae.encodedLength options:MTLResourceStorageModeShared];
+    [ae setArgumentBuffer:ab offset:0];[ae setBuffer:vb offset:0 atIndex:0];
+    auto pe=[pixel newArgumentEncoderWithBufferIndex:0];
+    auto pb=pe?[device newBufferWithLength:pe.encodedLength options:MTLResourceStorageModeShared]:nil;
+    auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:1 height:1 mipmapped:NO];
+    td.usage=MTLTextureUsageRenderTarget;td.storageMode=MTLStorageModeShared;
+    auto target=[device newTextureWithDescriptor:td];
+    auto pass=[MTLRenderPassDescriptor renderPassDescriptor];pass.colorAttachments[0].texture=target;
+    pass.colorAttachments[0].loadAction=MTLLoadActionClear;pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+    auto cb=[[device newCommandQueue] commandBuffer];auto enc=[cb renderCommandEncoderWithDescriptor:pass];
+    uint32_t sizes[96]{};sizes[0]=sizeof(vertices);uint32_t push[32]{};
+    [enc setRenderPipelineState:pipe];[enc setVertexBuffer:ab offset:0 atIndex:0];
+    [enc setVertexBytes:push length:sizeof(push) atIndex:1];[enc setVertexBytes:sizes length:sizeof(sizes) atIndex:25];
+    [enc setVertexBytes:push length:16 atIndex:26];
+    if(pb)[enc setFragmentBuffer:pb offset:0 atIndex:0];
+    [enc setFragmentBytes:push length:sizeof(push) atIndex:1];[enc setFragmentBytes:sizes length:sizeof(sizes) atIndex:25];
+    [enc useResource:vb usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];[cb commit];[cb waitUntilCompleted];
+    Check(cb.status==MTLCommandBufferStatusCompleted,"native varying draw failed");
+    float result[4];[target getBytes:result bytesPerRow:sizeof(result) fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0];
+    std::printf("Native linkage GPU sample %g %g %g %g\n",result[0],result[1],result[2],result[3]);
+    Check(std::fabs(result[0])<0.001f && (result[1]==-1.f||result[1]==3.f) &&
+          result[2]==1.f && result[3]==1.f,"mixed-mode alias or hardware default value incorrect");
+    std::puts("PASS: actual native VS+PS pipeline, conflicting unused export, flat/smooth alias, four hardware defaults");
+}
+
+static void NativeFixedUserClip() {
+    namespace Msl = ShaderRecompiler::Msl;
+    NSError* error=nil;
+    auto fs_lib=[device newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nfragment float4 clip_fs() { return float4(1,0,0,1); }" options:nil error:&error];
+    Check(fs_lib!=nil,"fixed clip fragment compile failed");
+    auto fragment=[fs_lib newFunctionWithName:@"clip_fs"];
+    auto queue=[device newCommandQueue];
+    // Perspective W differs per vertex; clipping x - 0.25*w must still
+    // produce the same screen-space boundary. Dividing clip distances by
+    // W before rasterizer clipping gives a visibly wrong boundary.
+    const float triangle[3][4]={{-1,-1,0.2f,1},{6,-2,0.4f,2},{-3,9,0.6f,3}};
+    const float rectangle[3][4]={{-1,1,0.2f,1},{-1,-1,0.2f,1},{1,1,0.2f,1}};
+    const uint32_t indices[6]={0,1,2,2,1,0x00ffffffu};
+    const uint32_t args[4]={4,1,0,0}, original_args[4]={3,1,0,0};
+    auto ib=[device newBufferWithBytes:indices length:sizeof(indices) options:MTLResourceStorageModeShared];
+    auto indirect=[device newBufferWithBytes:args length:sizeof(args) options:MTLResourceStorageModeShared];
+    auto original=[device newBufferWithBytes:original_args length:sizeof(original_args) options:MTLResourceStorageModeShared];
+    uint32_t cases=0;
+    for(bool tess : {false,true}) for(bool dispatcher : {false,true}) for(uint8_t mask : {0u,1u,0x20u,0x21u,0x3fu}) {
+        Fixture v(tess?0:1);
+        v.program.stage=tess?ShaderType::TessellationEvaluation:ShaderType::Vertex;
+        v.program.dispatcher_fallback=dispatcher;
+        v.program.info.outputs.push_back({.kind=IR::StageOutputKind::Position,.index=0});
+        v.program.export_info.push_back({.kind=IR::ExportTargetKind::Position,.index=0,.en=15});
+        ShaderVertexInputInfo vi{};vi.metal_fixed_clip_mask=mask;
+        if(tess) {
+            const auto f32=[&](uint32_t bits) { return v.Emit(0,ValueOpcode::BitCastF32U32,{Value(bits)}); };
+            const auto coord=[&](uint32_t component) {
+                auto raw=v.Emit(0,ValueOpcode::GetBuiltin,{Value(uint32_t(IR::StageInputKind::TessCoord)),Value(component)});
+                auto value=v.Emit(0,ValueOpcode::BitCastF32U32,{raw});
+                auto scaled=v.Emit(0,ValueOpcode::FPMul32,{value,f32(0x40000000u)});
+                auto shifted=v.Emit(0,ValueOpcode::FPSub32,{scaled,f32(0x3f800000u)});
+                return v.Emit(0,ValueOpcode::BitCastU32F32,{shifted});
+            };
+            auto pos=v.Emit(0,ValueOpcode::CompositeConstructU32x4,
+                {coord(0),coord(1),Value(std::bit_cast<uint32_t>(0.2f)),Value(0x3f800000u)});
+            v.Emit(0,ValueOpcode::SetAttribute,{pos,Value(true)},0);
+            vi.logical_stage=ShaderType::TessellationEvaluation;
+            vi.tess={4,4,16,16,2,2,3};
+        } else {
+            auto vid=v.Emit(0,ValueOpcode::GetBuiltin,{Value(uint32_t(IR::StageInputKind::VertexIndex)),Value(0u)});
+            auto offset=v.Emit(0,ValueOpcode::IMul32,{vid,Value(16u)});
+            auto pos=v.Emit(0,ValueOpcode::LoadBufferU32x4,
+                {v.Buffer(0),Value(0u),offset,Value(0u),Value(true)},v.Memory(0));
+            v.Emit(0,ValueOpcode::SetAttribute,{pos,Value(true)},0);
+        }
+        ShaderStageInputInfo input{};input.vertex=&vi;
+        auto emitted=tess ? Msl::EmitTessellationProgram(v.program,input,{16,16,0,0,false})
+                          : Msl::EmitProgram(v.program,input);
+        for(const auto& reason:emitted.unsupported)std::fprintf(stderr,"%s\n",reason.c_str());
+        Check(emitted.success,"fixed clip VS/TES emission failed");
+        auto opts=[MTLCompileOptions new];opts.languageVersion=MTLLanguageVersion3_0;
+        if(@available(macOS 15.0,*)) {
+            opts.mathMode=MTLMathModeSafe;
+            opts.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
+        } else opts.fastMathEnabled=NO;
+        auto lib=[device newLibraryWithSource:[NSString stringWithUTF8String:emitted.source.c_str()] options:opts error:&error];
+        if(!lib)std::fprintf(stderr,"%s\n%s\n",error.localizedDescription.UTF8String,emitted.source.c_str());
+        Check(lib!=nil,"fixed clip VS/TES Metal compile failed");
+        auto vertex=[lib newFunctionWithName:@"main0"];
+        auto pd=[MTLRenderPipelineDescriptor new];
+        pd.vertexFunction=vertex;pd.fragmentFunction=fragment;
+        pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
+        if(tess)Check(Libs::Graphics::Metal::ConfigureQuadPipeline(pd,vertex,3,2),"fixed clip TES pipeline configuration failed");
+        auto pipeline=[device newRenderPipelineStateWithDescriptor:pd error:&error];
+        if(!pipeline)std::fprintf(stderr,"%s\n",error.localizedDescription.UTF8String);
+        Check(pipeline!=nil,"fixed clip raster pipeline failed");
+        auto ae=[vertex newArgumentEncoderWithBufferIndex:0];
+        auto ab=ae?[device newBufferWithLength:std::max<NSUInteger>(ae.encodedLength,8) options:MTLResourceStorageModeShared]:nil;
+        if(ae)[ae setArgumentBuffer:ab offset:0];
+        auto dummy=[device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        const uint16_t one_factors[6]={0x3c00,0x3c00,0x3c00,0x3c00,0x3c00,0x3c00};
+        auto factors=[device newBufferWithBytes:one_factors length:sizeof(one_factors) options:MTLResourceStorageModeShared];
+        for(uint32_t geometry=0;geometry<(tess?1u:4u);++geometry) {
+            auto vb=[device newBufferWithBytes:geometry?rectangle:triangle length:sizeof(triangle) options:MTLResourceStorageModeShared];
+            if(!tess)[ae setBuffer:vb offset:0 atIndex:0];
+            // Both draws use the SAME function/pipeline and CB; setVertexBytes
+            // must snapshot distinct coefficient blocks in submission order.
+            auto cb=[queue commandBuffer];
+            std::array<id<MTLTexture>,2> targets{};
+            std::array<std::array<std::array<float,4>,6>,2> planes{};
+            for(uint32_t change=0;change<2;++change) {
+                auto& eq=planes[change];
+                for(auto& plane:eq)plane={0,0,0,1};
+                eq[0]={change?-1.f:1.f,0,0,change?0.25f:-0.25f};
+                eq[1]={-1,0,0,0.85f};eq[2]={0,-1,0,0.85f};
+                eq[3]={0,0,1,-0.1f};eq[4]={0,0,-1,0.3f};
+                eq[5]={0,change?-1.f:1.f,0,change?0.125f:-0.125f};
+                auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:32 height:32 mipmapped:NO];
+                td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageRenderTarget;
+                targets[change]=[device newTextureWithDescriptor:td];
+                auto pass=[MTLRenderPassDescriptor renderPassDescriptor];
+                pass.colorAttachments[0].texture=targets[change];
+                pass.colorAttachments[0].loadAction=MTLLoadActionClear;
+                pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+                pass.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,0);
+                auto enc=[cb renderCommandEncoderWithDescriptor:pass];
+                [enc setRenderPipelineState:pipeline];[enc setCullMode:MTLCullModeNone];
+                if(ab)[enc setVertexBuffer:ab offset:0 atIndex:0];
+                uint32_t push[32]{},patch_count=1;
+                std::array<uint32_t,Msl::TessStageMetadataWords> sizes{};
+                sizes[0]=sizeof(triangle);sizes[59]=0;sizes[60]=1;sizes[61]=2;sizes[62]=0x00ffffffu;
+                sizes[63]=geometry;
+                for(uint32_t plane=0;plane<6;++plane)for(uint32_t component=0;component<4;++component)
+                    sizes[Msl::FixedClipPlaneBase+plane*4+component]=std::bit_cast<uint32_t>(eq[plane][component]);
+                [enc setVertexBytes:push length:sizeof(push) atIndex:1];
+                [enc setVertexBytes:sizes.data() length:sizeof(sizes) atIndex:25];
+                [enc setVertexBuffer:original offset:0 atIndex:26];
+                if(tess) {
+                    [enc setVertexBuffer:dummy offset:0 atIndex:4];
+                    [enc setVertexBytes:&patch_count length:sizeof(patch_count) atIndex:7];
+                    [enc setTessellationFactorBuffer:factors offset:0 instanceStride:0];
+                    [enc drawPatches:4 patchStart:0 patchCount:1 patchIndexBuffer:nil patchIndexBufferOffset:0 instanceCount:1 baseInstance:0];
+                } else {
+                    [enc useResource:vb usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+                    if(geometry==0)[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    if(geometry==1)[enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+                    if(geometry==2)[enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt32 indexBuffer:ib indexBufferOffset:0];
+                    if(geometry==3)[enc drawPrimitives:MTLPrimitiveTypeTriangleStrip indirectBuffer:indirect indirectBufferOffset:0];
+                }
+                [enc endEncoding];
+            }
+            [cb commit];[cb waitUntilCompleted];
+            if(cb.status!=MTLCommandBufferStatusCompleted)std::fprintf(stderr,"%s\n",cb.error.localizedDescription.UTF8String);
+            Check(cb.status==MTLCommandBufferStatusCompleted,"fixed clip GPU execution failed");
+            for(uint32_t change=0;change<2;++change) {
+                std::array<uint8_t,32*32*4> pixels{};
+                [targets[change] getBytes:pixels.data() bytesPerRow:32*4 fromRegion:MTLRegionMake2D(0,0,32,32) mipmapLevel:0];
+                uint32_t wrong=0,checked=0;
+                for(uint32_t y=1;y<31;++y)for(uint32_t x=1;x<31;++x) {
+                    const float nx=(float(x)+0.5f)/16.f-1.f,ny=1.f-(float(y)+0.5f)/16.f;
+                    bool visible=true,boundary=false;
+                    for(uint32_t plane=0;plane<6;++plane)if(mask&(1u<<plane)) {
+                        const auto& q=planes[change][plane];
+                        const float d=q[0]*nx+q[1]*ny+q[2]*0.2f+q[3];
+                        boundary|=std::fabs(d)<0.035f;
+                        visible&=d>=0;
+                    }
+                    if(boundary)continue;
+                    ++checked;
+                    const auto* pixel=pixels.data()+(y*32+x)*4;
+                    wrong+=visible ? pixel[0]!=255 || pixel[3]!=255 : pixel[0]!=0 || pixel[3]!=0;
+                }
+                if(wrong)std::fprintf(stderr,"Fixed clip tess=%u dispatcher=%u mask=%02x geometry=%u change=%u wrong=%u/%u\n",tess,dispatcher,mask,geometry,change,wrong,checked);
+                Check(checked>500 && wrong==0,"fixed clip pixel coverage or dynamic coefficient snapshot incorrect");
+                ++cases;
+            }
+        }
+    }
+    std::printf("PASS: fixed user clip VS/RECTLIST/TES, sparse and six-plane masks, unequal W, dynamic coefficients, structured/dispatcher: %u raster cases\n",cases);
+}
+
 static void IndirectRectList() {
 	Fixture f;
 	f.program.stage = ShaderType::Vertex;
@@ -926,6 +1573,84 @@ static void IndirectRectList() {
 		std::printf("Indirect RECTLIST case %u: %u/1024 wrong pixels%s\n", test, wrong, test ? "" : " (Triangle topology control)");
 		Check(test ? wrong==0 : wrong>0, "indirect RECTLIST coverage/UV regression");
 	}
+}
+
+// IMAGE_GET_LOD returns clamped and unclamped floating point LOD bits.
+static void PixelImageQueryLod() {
+    NSError* error = nil;
+    NSString* src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct Out { float4 pos [[position]]; float4 uv [[user(locn0)]]; };\n"
+        "vertex Out vs(uint i [[vertex_id]]) { const float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)}; Out o; o.pos=float4(p[i],0,1); o.uv=float4(p[i]*0.5f+0.5f,0,0); return o; }";
+    id<MTLLibrary> vertex = [device newLibraryWithSource:src options:nil error:&error];
+    Check(vertex != nil, "LOD test vertex compile failed");
+    using Dim = ShaderRecompiler::Decoder::ImageDimension;
+    for (auto dim : {Dim::Dim2D, Dim::Dim2DArray, Dim::Dim3D}) {
+        Fixture f(0);
+        f.program.stage = ShaderType::Pixel;
+        f.program.info.inputs.push_back({.kind=IR::StageInputKind::Parameter,.location=0,.component_count=4});
+        f.program.info.outputs.push_back({.kind=IR::StageOutputKind::Mrt,.index=0});
+        f.program.export_info.push_back({.kind=IR::ExportTargetKind::Mrt,.index=0,.en=15});
+        IR::ImageResource image {};
+        image.resource_class = IR::ImageResourceClass::Sampled;
+        image.numeric_class = Prospero::TextureNumericClass::Float;
+        image.dimension = dim;
+        image.mip_mode = IR::ImageMipMode::Dynamic;
+        image.mip_count = 7;
+        image.read = true;
+        f.program.info.images.push_back(image);
+        f.program.info.samplers.emplace_back();
+        f.program.bindings.descriptors.push_back({*IR::DescriptorBindingForImage(image), {0}});
+        f.program.bindings.descriptors.push_back({IR::DescriptorBindingKind::Samplers, {0}});
+        const auto handle=f.Emit(0,ValueOpcode::GetImageResource,{Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u)});
+        const auto sh=f.Emit(0,ValueOpcode::GetSamplerResource,{Value(0u),Value(0u),Value(0u),Value(0u)});
+        const auto u=f.Emit(0,ValueOpcode::GetAttribute,{Value(0u),Value(0u)});
+        const auto v=f.Emit(0,ValueOpcode::GetAttribute,{Value(0u),Value(1u)});
+        const auto coords=f.Emit(0,ValueOpcode::MakeImageAddress,{u,v,Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u),Value(0u)});
+        IR::MemoryInfo mem {};
+        mem.kind=IR::ResourceKind::Image; mem.image_dimension=dim;
+        mem.image_address_components=dim==Dim::Dim3D ? 3u : 2u; mem.dmask=3;
+        f.program.memory_info.push_back(mem);
+        const auto lod=f.Emit(0,ValueOpcode::ImageQueryLod,{handle,sh,coords});
+        f.Emit(0,ValueOpcode::SetAttribute,{lod,Value(true)});
+        ShaderPixelInputInfo pixel {}; pixel.input_num=1; pixel.target_integer[0]=1;
+        id<MTLFunction> fragment=Compile(f,&pixel);
+        MTLRenderPipelineDescriptor* pd=[MTLRenderPipelineDescriptor new];
+        pd.vertexFunction=[vertex newFunctionWithName:@"vs"]; pd.fragmentFunction=fragment;
+        pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA32Uint;
+        id<MTLRenderPipelineState> pipeline=[device newRenderPipelineStateWithDescriptor:pd error:&error];
+        if (!pipeline) std::fprintf(stderr,"%s\n",error.localizedDescription.UTF8String);
+        Check(pipeline!=nil,"LOD test pipeline failed");
+        MTLTextureDescriptor* tex=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:YES];
+        tex.textureType=dim==Dim::Dim2DArray ? MTLTextureType2DArray : dim==Dim::Dim3D ? MTLTextureType3D : MTLTextureType2D;
+        tex.arrayLength=dim==Dim::Dim2DArray ? 2 : 1; tex.depth=dim==Dim::Dim3D ? 64 : 1;
+        tex.storageMode=MTLStorageModeShared; tex.usage=MTLTextureUsageShaderRead;
+        id<MTLTexture> texture=[device newTextureWithDescriptor:tex]; Check(texture!=nil,"LOD texture allocation failed");
+        MTLSamplerDescriptor* sd=[MTLSamplerDescriptor new]; sd.supportArgumentBuffers=YES;
+        sd.minFilter=sd.magFilter=MTLSamplerMinMagFilterLinear; sd.mipFilter=MTLSamplerMipFilterLinear;
+        sd.lodMinClamp=0.0f; sd.lodMaxClamp=1.0f;
+        id<MTLSamplerState> sampler=[device newSamplerStateWithDescriptor:sd];
+        id<MTLArgumentEncoder> args=[fragment newArgumentEncoderWithBufferIndex:0];
+        id<MTLBuffer> ab=[device newBufferWithLength:args.encodedLength options:MTLResourceStorageModeShared];
+        [args setArgumentBuffer:ab offset:0]; [args setTexture:texture atIndex:64]; [args setSamplerState:sampler atIndex:128];
+        MTLTextureDescriptor* rt=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Uint width:8 height:8 mipmapped:NO];
+        rt.storageMode=MTLStorageModeShared; rt.usage=MTLTextureUsageRenderTarget;
+        id<MTLTexture> target=[device newTextureWithDescriptor:rt];
+        MTLRenderPassDescriptor* pass=[MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture=target; pass.colorAttachments[0].loadAction=MTLLoadActionClear; pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+        id<MTLCommandBuffer> cb=[[device newCommandQueue] commandBuffer];
+        id<MTLRenderCommandEncoder> enc=[cb renderCommandEncoderWithDescriptor:pass];
+        [enc setRenderPipelineState:pipeline]; [enc setFragmentBuffer:ab offset:0 atIndex:0];
+        const uint32_t push[32] {}, sizes[ShaderRecompiler::Msl::StageMetadataWords] {};
+        [enc setFragmentBytes:push length:sizeof(push) atIndex:1]; [enc setFragmentBytes:sizes length:sizeof(sizes) atIndex:25];
+        [enc useResource:texture usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        Check(cb.status==MTLCommandBufferStatusCompleted,"LOD GPU execution failed");
+        uint32_t words[4] {}; [target getBytes:words bytesPerRow:16 fromRegion:MTLRegionMake2D(4,4,1,1) mipmapLevel:0];
+        const float clamped=std::bit_cast<float>(words[0]), unclamped=std::bit_cast<float>(words[1]);
+        std::printf("ImageQueryLod dim=%u clamped=%g unclamped=%g\n", (unsigned)dim, clamped, unclamped);
+        Check(std::abs(clamped-1.0f)<0.1f && std::abs(unclamped-3.0f)<0.1f && words[2]==0 && words[3]==0,
+              "LOD clamp, derivative or result ordering incorrect");
+    }
 }
 
 static void PixelInterpolation() {
@@ -1124,6 +1849,202 @@ static void PackFloat2x16Rtz() {
 	std::puts("PackFloat2x16Rtz: 8 GPU values passed (overflow saturates, inf/NaN kept, truncation, subnormal)");
 }
 
+// Exercise the optimized normal-half path and the exceptional fallback on
+// exact bit patterns, including exponent boundaries.
+static void PackFloat2x16RtzBoundaries() {
+    const uint32_t inputs[] = {0u, 0x80000000u, 0x32ffffffu, 0x33000000u,
+        0x337fffffu, 0x33800000u, 0x387fffffu, 0x38800000u,
+        0x38800001u, 0x3f8fffffu, 0x477fdfffu, 0x477fe000u,
+        0x477fffffu, 0x7f7fffffu, 0x7f800000u, 0x7f800001u,
+        0x7fc12345u, 0xff812345u, 0xb8800000u, 0xc77fe001u};
+    auto reference = [](uint32_t b) -> uint32_t {
+        const uint32_t s=(b>>16)&0x8000u, e=(b>>23)&255u, m=b&0x7fffffu;
+        if (e==255u) return s|0x7c00u|(m ? 0x0200u|(m>>13) : 0u);
+        if (e>=143u) return s|0x7bffu;
+        if (e>112u) return s|((e-112u)<<10)|(m>>13);
+        if (e<103u) return s;
+        return s|((m|0x00800000u)>>(126u-e));
+    };
+    for (size_t start=0; start<std::size(inputs); start+=4) {
+        Fixture f;
+        const auto h=f.Buffer(0); const auto mem=f.Memory(0);
+        for (unsigned j=0;j<4;++j) {
+            const auto lo=f.Emit(0,ValueOpcode::BitCastF32U32,{Value(inputs[start+j])});
+            const auto hi=f.Emit(0,ValueOpcode::BitCastF32U32,{Value(inputs[start+j]^0x80000000u)});
+            f.Store(0,h,j*4,f.Emit(0,ValueOpcode::PackFloat2x16Rtz,{lo,hi}),mem);
+        }
+        auto output=Run(f);
+        for(unsigned j=0;j<4;++j) {
+            uint32_t got; std::memcpy(&got,output.data()+j*4,4);
+            const uint32_t expected=reference(inputs[start+j])|(reference(inputs[start+j]^0x80000000u)<<16);
+            Check(got==expected,"optimized half RTZ boundary mismatch");
+        }
+    }
+    std::puts("PackFloat2x16Rtz boundaries: 40 exact half conversions passed");
+}
+
+static void Fp64RaceArithmetic() {
+    Fixture f(2);
+    const auto h=f.Buffer(0); const auto read=f.Memory(0), write=f.Memory(1);
+    const auto group=f.Emit(0,ValueOpcode::GetBuiltin,{Value(uint32_t(IR::StageInputKind::WorkgroupId)),Value(0u)});
+    const auto tid=f.Emit(0,ValueOpcode::GetBuiltin,{Value(uint32_t(IR::StageInputKind::LocalInvocationIndex)),Value(0u)});
+    const auto index=f.Emit(0,ValueOpcode::IAdd32,{f.Emit(0,ValueOpcode::IMul32,{group,Value(32u)}),tid});
+    const auto input_byte=f.Emit(0,ValueOpcode::IMul32,{index,Value(24u)});
+    const auto output_byte=f.Emit(0,ValueOpcode::IMul32,{index,Value(20u)});
+    const auto add=[&](Value a,uint32_t b){return f.Emit(0,ValueOpcode::IAdd32,{a,Value(b)});};
+    const auto input_word=[&](uint32_t i){return f.Emit(0,ValueOpcode::LoadBufferU32,{h,Value(0u),add(input_byte,i*4u),Value(0u),Value(true)},read);};
+    const auto input_bits=[&](uint32_t i){return f.Emit(0,ValueOpcode::CompositeConstructU64,{input_word(i*2),input_word(i*2+1)});};
+    const auto a=input_bits(0),b=input_bits(1),c=input_bits(2);
+    const auto fp=[&](Value bits){return f.Emit(0,ValueOpcode::BitCastF64U64,{bits});};
+    const auto reciprocal=f.Emit(0,ValueOpcode::FPRecip64,{fp(a)});
+    const auto fused=f.Emit(0,ValueOpcode::FPFma64,{fp(a),fp(b),fp(c)});
+    const auto put=[&](uint32_t i,Value value){f.Emit(0,ValueOpcode::StoreBufferU32,{h,Value(0u),add(output_byte,i*4u),Value(0u),value,Value(true)},write);};
+    for (uint32_t i=0;i<2;++i) {
+        const auto bits=f.Emit(0,ValueOpcode::BitCastU64F64,{i==0?reciprocal:fused});
+        for (uint32_t j=0;j<2;++j) put(i*2+j,f.Emit(0,ValueOpcode::CompositeExtractU64,{bits,Value(j)}));
+    }
+    const auto ne=f.Emit(0,ValueOpcode::INotEqual64,{a,b});
+    put(4,f.Emit(0,ValueOpcode::SelectU32,{ne,Value(1u),Value(0u)}));
+    ShaderComputeInputInfo ci{};ci.wave_size=32;ci.threads_num[0]=32;ci.threads_num[1]=ci.threads_num[2]=1;
+    id<MTLFunction> fn=Compile(f,nullptr,&ci);NSError* err=nil;
+    id<MTLComputePipelineState> pipeline=[device newComputePipelineStateWithFunction:fn error:&err];
+    if(!pipeline) std::fprintf(stderr,"%s\n",err.localizedDescription.UTF8String);
+    Check(pipeline!=nil,"FP64 race pipeline failed");
+    constexpr uint32_t n=4096;
+    id<MTLBuffer> in=[device newBufferWithLength:n*24 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out=[device newBufferWithLength:n*20 options:MTLResourceStorageModeShared];
+    auto* data=static_cast<uint64_t*>(in.contents);
+    uint64_t rng=0x123456789abcdef0ull;
+    auto random=[&](){rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;return rng;};
+    for(uint32_t i=0;i<n;++i)for(uint32_t j=0;j<3;++j)data[i*3+j]=random();
+    // Balanced exponents exercise actual addition, and nearly cancelling
+    // products exercise the exact fused intermediate rather than mul+add.
+    for(uint32_t i=n/2;i<n;++i)for(uint32_t j=0;j<3;++j) {
+        uint64_t bits=random();data[i*3+j]=(bits&0x800fffffffffffffull)|(uint64_t(1020u+(random()%7u))<<52u);
+    }
+    const double special[][3]={{1.0+0x1p-27,1.0-0x1p-27,-1.0},{0x1.fffffffffffffp1023,2.0,-0x1.fffffffffffffp1023},
+        {0x1p-1022,0.5,0x1p-1074},{0x1p-1074,2.0,-0x1p-1074},{-0.0,1.0,-0.0},{0.0,-1.0,0.0},
+        {3.0,3.0,-9.0},{-7.0,2.0,3.0},{0x1.fffffffffffffp1023,1.0,-0x1.ffffffffffffep1023},
+        {INFINITY,0.0,1.0},{INFINITY,2.0,-INFINITY},{NAN,2.0,1.0},{0x1p1023,0x1p-1023,-1.0}};
+    for(size_t i=0;i<std::size(special);++i)for(size_t j=0;j<3;++j)data[i*3+j]=std::bit_cast<uint64_t>(special[i][j]);
+    id<MTLArgumentEncoder> args=[fn newArgumentEncoderWithBufferIndex:0];
+    id<MTLBuffer> ab=[device newBufferWithLength:args.encodedLength options:MTLResourceStorageModeShared];
+    [args setArgumentBuffer:ab offset:0];[args setBuffer:in offset:0 atIndex:0];[args setBuffer:out offset:0 atIndex:1];
+    id<MTLCommandBuffer> cb=[[device newCommandQueue] commandBuffer];id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
+    uint32_t sizes[64]={n*24,n*20};IR::PushData push{};
+    [enc setComputePipelineState:pipeline];[enc setBuffer:ab offset:0 atIndex:0];[enc setBytes:&push length:sizeof(push) atIndex:1];
+    [enc setBytes:sizes length:sizeof(sizes) atIndex:25];[enc useResource:in usage:MTLResourceUsageRead];[enc useResource:out usage:MTLResourceUsageWrite];
+    [enc dispatchThreadgroups:MTLSizeMake(n/32,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];[enc endEncoding];[cb commit];[cb waitUntilCompleted];
+    Check(cb.status==MTLCommandBufferStatusCompleted,"FP64 race dispatch failed");
+    auto* result=static_cast<uint32_t*>(out.contents);uint32_t errors=0;
+    for(uint32_t i=0;i<n;++i) {
+        const double da=std::bit_cast<double>(data[i*3]),db=std::bit_cast<double>(data[i*3+1]),dc=std::bit_cast<double>(data[i*3+2]);
+        const double ref[]={1.0/da,std::fma(da,db,dc)};
+        for(uint32_t j=0;j<2;++j) {
+            const uint64_t got=uint64_t(result[i*5+j*2])|(uint64_t(result[i*5+j*2+1])<<32);
+            const uint64_t exp=std::bit_cast<uint64_t>(ref[j]);
+            const bool ok=std::isnan(ref[j]) ? std::isnan(std::bit_cast<double>(got)) : got==exp;
+            if(!ok && errors++<8)std::fprintf(stderr,"FP64 case %u op %u got %016llx want %016llx inputs %016llx %016llx %016llx\n",i,j,(unsigned long long)got,(unsigned long long)exp,(unsigned long long)data[i*3],(unsigned long long)data[i*3+1],(unsigned long long)data[i*3+2]);
+        }
+        if(result[i*5+4]!=(data[i*3]!=data[i*3+1]))++errors;
+    }
+    std::printf("FP64 reciprocal/FMA and INotEqual64: %u GPU comparisons, %u failures\n",n*3,errors);
+    Check(errors==0,"FP64 reciprocal, fused arithmetic or 64-bit integer compare mismatch");
+}
+
+static void SharedFloatCompareReplace() {
+    Fixture f; f.lds_dwords=8;
+    const auto lds=f.program.memory_info.size();f.program.memory_info.push_back({.kind=IR::ResourceKind::Lds});
+    const auto h=f.Buffer(0);const auto write=f.Memory(0);
+    struct Case{ValueOpcode op;uint32_t old,replace,compare,expected;bool active;};
+    constexpr uint32_t p1=0x3f800000u,p2=0x40000000u,m1=0xbf800000u,nan=0x7fc00000u,sentinel=0x12345678u;
+    const Case cases[]={
+        {ValueOpcode::SharedAtomicFMin32,p2,sentinel,p1,sentinel,true},
+        {ValueOpcode::SharedAtomicFMax32,m1,sentinel,p1,sentinel,true},
+        {ValueOpcode::SharedAtomicFMin32,p1,sentinel,p2,p1,true},
+        {ValueOpcode::SharedAtomicFMax32,p1,sentinel,m1,p1,true},
+        {ValueOpcode::SharedAtomicFMin32,p1,sentinel,nan,p1,true},
+        {ValueOpcode::SharedAtomicFMax32,nan,sentinel,p2,nan,true},
+        {ValueOpcode::SharedAtomicFMin32,0u,sentinel,0x80000000u,0u,true},
+        {ValueOpcode::SharedAtomicFMin32,p2,sentinel,p1,p2,false}};
+    for(uint32_t i=0;i<std::size(cases);++i){const auto& c=cases[i];f.Emit(0,ValueOpcode::WriteSharedU32,{Value(i*4),Value(c.old),Value(true)},lds);f.Emit(0,c.op,{Value(i*4),Value(c.replace),Value(c.compare),Value(c.active)},lds);f.Store(0,h,i*4,f.Emit(0,ValueOpcode::LoadSharedU32,{Value(i*4),Value(true)},lds),write);}
+    const auto out=Run(f);for(uint32_t i=0;i<std::size(cases);++i){uint32_t got;std::memcpy(&got,out.data()+i*4,4);Check(got==cases[i].expected,"LDS float compare-and-replace semantics");}
+    std::puts("Shared float atomics: 8 GPU cases passed");
+}
+
+static void SwizzledBufferAtomics() {
+    // stride=8, index stride=8: index 1 offset 0 -> byte 4;
+    // index 0 offset 4 -> byte 32 (out of bounds in the fixture).
+    Fixture f(2);
+    f.program.info.buffers[0].packed_stride=8u|(1u<<14);
+    f.program.info.buffers[0].atomic=true;
+    const auto handle=f.Buffer(0);const auto mem=f.Memory(0), out=f.Memory(1);
+    const auto apply=[&](ValueOpcode op,uint32_t index,uint32_t offset,uint32_t bits,bool active) {
+        return f.Emit(0,op,{handle,Value(index),Value(offset),Value(0u),Value(bits),Value(active)},mem);
+    };
+    f.Store(0,handle,0,apply(ValueOpcode::BufferAtomicOr32,1,0,0x30u,true),out);
+    f.Store(0,handle,4,apply(ValueOpcode::BufferAtomicAnd32,1,0,0xfffffff0u,true),out);
+    f.Store(0,handle,8,apply(ValueOpcode::BufferAtomicXor32,1,0,0x01000000u,true),out);
+    f.Store(0,handle,12,apply(ValueOpcode::BufferAtomicOr32,0,4,0xffffffffu,true),out);
+    f.Store(0,handle,16,apply(ValueOpcode::BufferAtomicOr32,1,0,0xffffffffu,false),out);
+    const auto cas=f.Emit(0,ValueOpcode::BufferAtomicCmpSwap32,{handle,Value(1u),Value(0u),Value(0u),Value(0x12345678u),Value(0xcccdcdf0u),Value(true)},mem);
+    f.Store(0,handle,20,cas,out);
+    f.Store(0,handle,24,apply(ValueOpcode::BufferAtomicOr32,1,0,0u,true),out);
+    const auto result=Run(f);uint32_t got[7];std::memcpy(got,result.data(),sizeof(got));
+    const uint32_t expected[]={0xcdcdcdcdu,0xcdcdcdfdu,0xcdcdcdf0u,0,0,0xcccdcdf0u,0x12345678u};
+    Check(std::memcmp(got,expected,sizeof(got))==0,"swizzled buffer atomic old value, addressing, bounds or EXEC mismatch");
+    std::puts("Swizzled buffer atomics: 7 GPU cases passed");
+}
+
+static void RaceBufferLayouts() {
+    // Non-contiguous DWORDs in a stride-swizzled bound buffer.
+    {Fixture f(2);f.program.info.buffers[0].packed_stride=8u|(1u<<14);const auto h=f.Buffer(0);const auto read=f.Memory(0),write=f.Memory(1);
+    const auto v=f.Emit(0,ValueOpcode::LoadBufferU32x2,{h,Value(1u),Value(0u),Value(0u),Value(true)},read);
+    f.Emit(0,ValueOpcode::StoreBufferU32x2,{h,Value(0u),Value(0u),Value(0u),v,Value(true)},write);
+    const auto out=Run(f);uint32_t got[2];std::memcpy(got,out.data(),8);Check(got[0]==0xcdcdcdcdu&&got[1]==0,"stride swizzle must rebase each DWORD and check bounds");}
+    {Fixture f;f.program.bindings.descriptors.push_back({IR::DescriptorBindingKind::BdaPagetable,{}});
+    const auto h=f.Buffer(0);const auto write=f.Memory(0);
+    const auto sample=[&](uint32_t offset,uint32_t stride,uint32_t mode,uint32_t records,uint32_t index,bool swizzle,bool active){
+        const auto desc=f.Emit(0,ValueOpcode::GetBufferResource,{Value(0x23400000u),Value(0x81u|(stride<<16)|(swizzle?0x80000000u:0u)),Value(records),Value((mode<<28)|(1u<<12))});
+        const auto mem=f.program.memory_info.size();f.program.memory_info.push_back({.kind=IR::ResourceKind::IndirectBuffer});
+        const auto v=f.Emit(0,ValueOpcode::LoadBufferU32x2,{desc,Value(index),Value(0u),Value(0u),Value(active)},mem);
+        f.Emit(0,ValueOpcode::StoreBufferU32x2,{h,Value(0u),Value(offset),Value(0u),v,Value(true)},write);
+    };
+    sample(0,0,3,8,0,false,true);sample(8,8,0,2,1,true,true);sample(16,0,3,7,0,false,true);sample(24,0,3,8,0,false,false);
+    const auto out=Run(f);uint32_t got[8];std::memcpy(got,out.data(),32);const uint32_t expected[]={0,0x12345678u,0x12345678u,0,0,0,0,0};Check(std::memcmp(got,expected,32)==0,"indirect vector swizzle, OOB or EXEC mismatch");}
+    std::puts("Race buffer layouts: static/indirect swizzle, bounds and inactive lane passed");
+}
+
+static void TruncDouble() {
+    // Check bitwise results rather than narrowing the 64-bit values to float.
+    constexpr uint64_t input[] = {0,0x8000000000000000ull,1,0x8000000000000001ull,
+        0x3fefffffffffffffull,0xbfefffffffffffffull,0x3ff8000000000000ull,0xbff8000000000000ull,
+        0x400fffffffffffffull,0xc00fffffffffffffull,0x432fffffffffffffull,0x4330000000000001ull,
+        0x7ff0000000000000ull,0xfff0000000000000ull,0x7ff8000000000123ull,0xfff8000000000456ull};
+    for (size_t first = 0; first < std::size(input); first += 4) {
+        Fixture f;
+        const auto handle = f.Buffer(0); const auto memory = f.Memory(0);
+        for (size_t i = 0; i < 4; ++i) {
+            const auto bits = f.Emit(0,ValueOpcode::CompositeConstructU64,
+                {Value(uint32_t(input[first+i])),Value(uint32_t(input[first+i]>>32))});
+            const auto source = f.Emit(0,ValueOpcode::BitCastF64U64,{bits});
+            const auto rounded = f.Emit(0,ValueOpcode::FPTrunc64,{source});
+            const auto result = f.Emit(0,ValueOpcode::BitCastU64F64,{rounded});
+            for (unsigned word=0;word<2;++word) f.Store(0,handle,i*8+word*4,
+                f.Emit(0,ValueOpcode::CompositeExtractU64,{result,Value(word)}),memory);
+        }
+        const auto result = Run(f);
+        for (size_t i=0;i<4;++i) {
+            uint64_t actual; std::memcpy(&actual,result.data()+i*8,8);
+            const auto source = input[first+i];
+            const double value = std::bit_cast<double>(source);
+            const uint64_t expected = std::isfinite(value) ? std::bit_cast<uint64_t>(std::trunc(value)) : source;
+            Check(actual==expected,"double truncation bit mismatch");
+        }
+    }
+    std::puts("FPTrunc64: 16 bit-exact GPU cases passed");
+}
+
 static void Shifts64() {
 	constexpr uint64_t input = 0x8123456789abcdefull;
 	for (uint32_t shift : {0u, 1u, 31u, 32u, 33u, 63u, 64u, 65u, 127u}) {
@@ -1146,14 +2067,253 @@ static void Shifts64() {
 	}
 }
 
+
+// This is the production emitter, with three descriptor slots aliasing the
+// same payload. A producer waits for consumer participation, writes the payload,
+// drains stores, then publishes ready; consumers drain their poll before reads.
+static void BuildDeviceCoherenceFixture(Fixture& f, uint32_t lanes) {
+    constexpr uint32_t cap = 4096;
+    const uint32_t ready_base = lanes * 64, start_base = ready_base + lanes * 4;
+    const uint32_t edge = start_base + lanes * 4;
+    f.program.wave_size = lanes;
+    f.program.user_data_base = 0;
+    f.program.info.buffers[0].written = f.program.info.buffers[0].atomic = true;
+    f.program.info.buffers[1].read = true;
+    f.program.info.buffers[2].read = f.program.info.buffers[2].scalar = true;
+    f.program.info.buffers[3].written = true;
+    const auto start=f.Block(), poll=f.Block(), again=f.Block(), after=f.Block();
+    const auto publish=f.Block(), verify=f.Block(), done=f.Block();
+    const auto h=f.Buffer(0);
+    const auto write=f.Memory(0), read=f.Memory(1), polling=f.Memory(1);
+    const auto scalar=f.Memory(2), output=f.Memory(3);
+    f.program.memory_info[polling].coherent=true;
+    f.program.memory_info[scalar].kind=IR::ResourceKind::ScalarBuffer;
+    const auto op=[&](uint32_t b,ValueOpcode o,Value x,Value y){return f.Emit(b,o,{x,y});};
+    const auto add=[&](uint32_t b,Value x,uint32_t y){return op(b,ValueOpcode::IAdd32,x,Value(y));};
+    const auto branch=[&](uint32_t b,uint32_t target) {
+        f.program.block_info[b].terminator={.kind=CFG::TerminatorKind::Branch,.true_block=target};
+    };
+    const auto conditional=[&](uint32_t b,Value c,uint32_t yes,uint32_t no,uint32_t merge) {
+        f.program.block_info[b].condition=c;
+        f.Emit(b,ValueOpcode::Reference,{c});
+        f.program.block_info[b].terminator={.kind=CFG::TerminatorKind::ConditionalBranch,
+            .true_block=yes,.false_block=no,.merge_block=merge};
+    };
+    const auto wait=[&](uint32_t b,IR::WaitcntKind kind,uint32_t raw) {
+        const IR::WaitcntFlags flags{.raw=raw,.kind=kind};
+        f.Emit(b,ValueOpcode::Waitcnt,{},std::bit_cast<uint64_t>(flags));
+    };
+    const auto load=[&](uint32_t b,ValueOpcode o,Value offset,uint64_t mem) {
+        return f.Emit(b,o,{h,Value(0u),offset,Value(0u),Value(true)},mem);
+    };
+    const auto store=[&](uint32_t b,ValueOpcode o,Value offset,Value value,uint64_t mem) {
+        f.Emit(b,o,{h,Value(0u),offset,Value(0u),value,Value(true)},mem);
+    };
+    const auto pack=[&](uint32_t b,uint32_t n,Value a,Value c,Value d,Value e) {
+        if(n==1)return a;
+        if(n==2)return f.Emit(b,ValueOpcode::CompositeConstructU32x2,{a,c});
+        if(n==3)return f.Emit(b,ValueOpcode::CompositeConstructU32x3,{a,c,d});
+        return f.Emit(b,ValueOpcode::CompositeConstructU32x4,{a,c,d,e});
+    };
+    const auto extract=[&](uint32_t b,uint32_t n,Value v,uint32_t c) {
+        if(n==1)return v;
+        const auto o=n==2?ValueOpcode::CompositeExtractU32x2:
+                     n==3?ValueOpcode::CompositeExtractU32x3:ValueOpcode::CompositeExtractU32x4;
+        return f.Emit(b,o,{v,Value(c)});
+    };
+    const auto lane=f.Emit(0,ValueOpcode::GetBuiltin,
+        {Value(uint32_t(IR::StageInputKind::LocalInvocationIndex)),Value(0u)});
+    const auto group=f.Emit(0,ValueOpcode::GetBuiltin,
+        {Value(uint32_t(IR::StageInputKind::WorkgroupId)),Value(0u)});
+    const auto producer=op(0,ValueOpcode::IEqual32,group,Value(0u));
+    const auto epoch=f.Emit(0,ValueOpcode::GetUserData,{Value(IR::ScalarReg(0))});
+    const auto base=op(0,ValueOpcode::IMul32,lane,Value(64u));
+    const auto lane_byte=op(0,ValueOpcode::IMul32,lane,Value(4u));
+    const auto ready_at=add(0,lane_byte,ready_base),start_at=add(0,lane_byte,start_base);
+    const auto poll_at=f.Emit(0,ValueOpcode::SelectU32,{producer,start_at,ready_at});
+    const auto out_record=f.Emit(0,ValueOpcode::SelectU32,{producer,add(0,lane,lanes),lane});
+    const auto out_at=op(0,ValueOpcode::IMul32,out_record,Value(16u));
+    std::array<Value,15> expected;
+    for(uint32_t c=0;c<expected.size();++c) {
+        auto x=op(0,ValueOpcode::IMul32,lane,Value(0x9e3779b9u));
+        x=op(0,ValueOpcode::BitwiseXor32,x,Value(c*0x85ebca6bu^0xa53cc35au));
+        expected[c]=op(0,ValueOpcode::BitwiseXor32,x,epoch);
+    }
+    conditional(0,producer,poll,start,poll);
+    store(start,ValueOpcode::StoreBufferU32,start_at,epoch,write);
+    branch(start,poll);
+    auto& spins=f.program.blocks[poll]->AppendNewInst(ValueOpcode::Phi,{},uint64_t(IR::Type::U32));
+    spins.AddPhiOperand(f.program.blocks[0],Value(0u));
+    spins.AddPhiOperand(f.program.blocks[start],Value(0u));
+    const auto seen=load(poll,ValueOpcode::LoadBufferU32,poll_at,polling);
+    wait(poll,IR::WaitcntKind::Compound,0xbf8c3f70u);
+    const auto missing=op(poll,ValueOpcode::INotEqual32,seen,epoch);
+    const auto mask=f.Emit(poll,ValueOpcode::Ballot,{missing});
+    const auto bits=op(poll,ValueOpcode::BitwiseOr32,extract(poll,4,mask,0),extract(poll,4,mask,1));
+    const auto pending=op(poll,ValueOpcode::INotEqual32,bits,Value(0u));
+    const auto under_cap=op(poll,ValueOpcode::ULessThan32,Value(&spins),Value(cap));
+    conditional(poll,op(poll,ValueOpcode::LogicalAnd,pending,under_cap),again,after,after);
+    f.program.block_info[poll].terminator.loop_header=true;
+    f.program.block_info[poll].terminator.continue_block=again;
+    spins.AddPhiOperand(f.program.blocks[again],add(again,Value(&spins),1u));
+    branch(again,poll);
+    conditional(after,producer,publish,verify,done);
+    const ValueOpcode loads[]{ValueOpcode::LoadBufferU32,ValueOpcode::LoadBufferU32x2,
+        ValueOpcode::LoadBufferU32x3,ValueOpcode::LoadBufferU32x4};
+    const ValueOpcode stores[]{ValueOpcode::StoreBufferU32,ValueOpcode::StoreBufferU32x2,
+        ValueOpcode::StoreBufferU32x3,ValueOpcode::StoreBufferU32x4};
+    uint32_t first=0;
+    for(uint32_t n=1;n<=4;++n) {
+        const auto v=pack(publish,n,expected[first],expected[first+(n>1)],
+            expected[first+(n>2?2:0)],expected[first+(n>3?3:0)]);
+        store(publish,stores[n-1],add(publish,base,first*4),v,write);
+        first+=n;
+    }
+    const auto atomic=[&](ValueOpcode o,uint32_t byte,Value value) {
+        return f.Emit(publish,o,{h,Value(0u),add(publish,base,byte),Value(0u),value,Value(true)},write);
+    };
+    const auto old_add=atomic(ValueOpcode::BufferAtomicIAdd32,40,epoch);
+    const auto old_min=atomic(ValueOpcode::BufferAtomicSMin32,48,Value(0xfffffffdu));
+    const auto old_cas=f.Emit(publish,ValueOpcode::BufferAtomicCmpSwap32,
+        {h,Value(0u),add(publish,base,52),Value(0u),Value(0x55667788u),Value(0x11223344u),Value(true)},write);
+    auto old_bad=op(publish,ValueOpcode::BitwiseOr32,old_add,
+        op(publish,ValueOpcode::BitwiseXor32,old_min,Value(17u)));
+    old_bad=op(publish,ValueOpcode::BitwiseOr32,old_bad,
+        op(publish,ValueOpcode::BitwiseXor32,old_cas,Value(0x11223344u)));
+    store(publish,ValueOpcode::StoreBufferU32,add(publish,base,44),old_bad,write);
+    store(publish,ValueOpcode::StoreBufferU32,add(publish,base,56),expected[14],write);
+    store(publish,ValueOpcode::StoreBufferU32x4,Value(edge),
+        pack(publish,4,Value(0x12345678u),Value(0x11111111u),Value(0x22222222u),Value(0x33333333u)),write);
+    wait(publish,IR::WaitcntKind::Vs,0xbbfd0000u);
+    store(publish,ValueOpcode::StoreBufferU32,ready_at,epoch,write);
+    const auto ps=f.Emit(publish,ValueOpcode::SelectU32,{missing,Value(4u),Value(0u)});
+    store(publish,ValueOpcode::StoreBufferU32x4,out_at,pack(publish,4,ps,Value(&spins),lane,old_bad),output);
+    branch(publish,done);
+    Value bad(0u);
+    const auto compare=[&](Value got,Value want) {
+        bad=op(verify,ValueOpcode::BitwiseOr32,bad,op(verify,ValueOpcode::BitwiseXor32,got,want));
+    };
+    first=0;
+    for(uint32_t n=1;n<=4;++n) {
+        const auto v=load(verify,loads[n-1],add(verify,base,first*4),read);
+        for(uint32_t c=0;c<n;++c)compare(extract(verify,n,v,c),expected[first+c]);
+        first+=n;
+    }
+    const auto atomic_results=load(verify,ValueOpcode::LoadBufferU32x4,add(verify,base,40),read);
+    const Value atomic_expected[]{epoch,Value(0u),Value(0xfffffffdu),Value(0x55667788u)};
+    for(uint32_t c=0;c<4;++c)compare(extract(verify,4,atomic_results,c),atomic_expected[c]);
+    compare(f.Emit(verify,ValueOpcode::ReadConstBuffer,{h,add(verify,base,56)},scalar),expected[14]);
+    const auto edge_value=load(verify,ValueOpcode::LoadBufferU32x4,Value(edge),read);
+    for(uint32_t c=0;c<4;++c)compare(extract(verify,4,edge_value,c),Value(c==0?0x12345678u:0u));
+    const auto mismatch=op(verify,ValueOpcode::INotEqual32,bad,Value(0u));
+    const auto payload_status=f.Emit(verify,ValueOpcode::SelectU32,{mismatch,Value(2u),Value(0u)});
+    const auto cs=f.Emit(verify,ValueOpcode::SelectU32,{missing,Value(1u),payload_status});
+    store(verify,ValueOpcode::StoreBufferU32x4,out_at,pack(verify,4,cs,Value(&spins),lane,bad),output);
+    branch(verify,done);
+    f.program.block_info[done].terminator.kind=CFG::TerminatorKind::Return;
+    Check(IR::PreserveMetalDeviceWaits(f.program,true),"coherence fixture did not retain waits");
+    IR::EliminateDeadCode(f.program.blocks);
+    Check(IR::HasMetalDeviceWaits(f.program) &&
+          IR::MetalDeviceCoherenceUnsupportedReason(f.program)==nullptr,"coherence fixture ineligible");
+}
+
+static void NativeDeviceCoherence() {
+    uint32_t total_records=0;
+    for(bool dispatcher:{false,true}) for(uint32_t lanes:{32u,64u}) {
+        Fixture f(4);BuildDeviceCoherenceFixture(f,lanes);
+        f.program.dispatcher_fallback=dispatcher;
+        ShaderComputeInputInfo ci{};ci.wave_size=lanes;ci.host_subgroup_size=32;
+        ci.threads_num[0]=lanes;ci.threads_num[1]=ci.threads_num[2]=1;
+        ShaderRecompiler::Msl::EmitResult emitted;
+        auto fn=Compile(f,nullptr,&ci,nullptr,&emitted);
+        Check(emitted.wave64_pair==(lanes==64),"coherence wave64 pair not exercised");
+        Check(emitted.source.find("// KYTY_MSL_DEVICE_COHERENCE_3_2")!=std::string::npos,
+              "coherence source lacks language marker");
+        Check((emitted.source.find("switch (pc)")!=std::string::npos)==dispatcher,
+              "coherence fixture did not exercise requested control flow");
+        size_t fences=0,at=0;
+        while((at=emitted.source.find("atomic_thread_fence(",at))!=std::string::npos){++fences;++at;}
+        Check(fences==2,"device fence duplicated or lost across wave halves");
+        NSError* error=nil;
+        auto pipeline=[device newComputePipelineStateWithFunction:fn error:&error];
+        Check(pipeline!=nil,"coherence pipeline creation failed");
+        auto ae=[fn newArgumentEncoderWithBufferIndex:0];
+        auto ab=[device newBufferWithLength:ae.encodedLength options:MTLResourceStorageModeShared];
+        const uint32_t edge=lanes*72,payload_bytes=edge+4,result_bytes=lanes*2*16;
+        auto payload=[device newBufferWithLength:payload_bytes+64 options:MTLResourceStorageModeShared];
+        auto output=[device newBufferWithLength:result_bytes+64 options:MTLResourceStorageModeShared];
+        std::memset(ab.contents,0,ab.length);[ae setArgumentBuffer:ab offset:0];
+        for(uint32_t slot=0;slot<3;++slot)[ae setBuffer:payload offset:0 atIndex:slot];
+        [ae setBuffer:output offset:0 atIndex:3];
+        std::array<uint32_t,ShaderRecompiler::Msl::StageMetadataWords> sizes{};
+        sizes[0]=sizes[1]=sizes[2]=payload_bytes;sizes[3]=result_bytes;
+        auto queue=[device newCommandQueue];
+        uint32_t producer_caps=0,consumer_caps=0,success=0,high_success=0;
+        for(uint32_t epoch:{1u,0x12345678u,0x87654321u,0xffffffffu}) {
+            auto* words=static_cast<uint32_t*>(payload.contents);
+            std::fill_n(words,payload.length/4,0xdeadbeefu);
+            std::fill_n(words,payload_bytes/4,0u);
+            for(uint32_t lane=0;lane<lanes;++lane) {
+                words[lane*16+12]=17;words[lane*16+13]=0x11223344u;
+                words[lane*16+15]=0xdeadbeefu;
+            }
+            words[edge/4]=0x12345678u;
+            std::memset(output.contents,0xcd,output.length);
+            IR::PushData push{};push.dwords[0]=epoch;
+            auto cb=[queue commandBuffer];auto enc=[cb computeCommandEncoder];
+            [enc setComputePipelineState:pipeline];[enc setBuffer:ab offset:0 atIndex:0];
+            [enc setBytes:&push length:sizeof(push) atIndex:1];
+            [enc setBytes:sizes.data() length:sizeof(sizes) atIndex:25];
+            [enc useResource:payload usage:MTLResourceUsageRead|MTLResourceUsageWrite];
+            [enc useResource:output usage:MTLResourceUsageWrite];
+            [enc dispatchThreadgroups:MTLSizeMake(2,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            [enc endEncoding];[cb commit];[cb waitUntilCompleted];
+            if(cb.status!=MTLCommandBufferStatusCompleted)
+                std::fprintf(stderr,"Coherence GPU error: %s\n",cb.error.localizedDescription.UTF8String);
+            Check(cb.status==MTLCommandBufferStatusCompleted,"coherence GPU execution failed");
+            const auto* result=static_cast<const uint32_t*>(output.contents);
+            uint32_t epoch_success=0,epoch_high=0;
+            for(uint32_t lane=0;lane<lanes;++lane) {
+                const auto* c=result+lane*4;const auto* p=result+(lanes+lane)*4;
+                Check(c[2]==lane && p[2]==lane,"coherence lane omitted or aliased");
+                Check(c[0]==0 || c[0]==1,"coherence ready observed with corrupt payload");
+                Check(p[0]==0 || p[0]==4,"coherence producer status invalid");
+                Check(p[3]==0,"coherence atomic return mismatch");
+                if(c[0]==0){Check(c[3]==0,"coherence payload mismatch");++epoch_success;if(lane>=32)++epoch_high;}
+                consumer_caps+=c[0]==1;producer_caps+=p[0]==4;
+                Check(words[lane*16+15]==0xdeadbeefu,"coherence record padding overwritten");
+            }
+            Check(epoch_success>0 && (lanes==32 || epoch_high>0),"coherence handshake not observed in both halves");
+            for(uint32_t i=payload_bytes/4;i<payload.length/4;++i)
+                Check(words[i]==0xdeadbeefu,"coherence truncated-vector bounds violated");
+            for(uint32_t i=result_bytes/4;i<output.length/4;++i)
+                Check(result[i]==0xcdcdcdcdu,"coherence output guard overwritten");
+            success+=epoch_success;high_success+=epoch_high;total_records+=lanes*2;
+        }
+        // The two small groups fit together on this device; timeouts are an
+        // explicit failure, separate from a ready-with-corrupt-data failure.
+        std::printf("NativeDeviceCoherence dispatcher=%u wave=%u success=%u high=%u producer_cap=%u consumer_cap=%u AB=%lu\n",
+            dispatcher,lanes,success,high_success,producer_caps,consumer_caps,(unsigned long)ae.encodedLength);
+        Check(producer_caps==0 && consumer_caps==0,"coherence fixture reached polling cap");
+    }
+    std::printf("NativeDeviceCoherence PASS: %u producer/consumer records, aliases, raw vectors, scalar reads, atomics and bounds\n",total_records);
+}
+
 int main() {
 	@autoreleasepool {
 		try {
 			device = MTLCreateSystemDefaultDevice(); Check(device != nil, "Metal device unavailable");
-			TrigCycles(); StageUserData(); FlattenedSrtReads(); ImageSampling(); StorageImageChannelMapping(); PixelInterpolation(); LocalAppendConsume(); FloatClasses(); PackFloat2x16Rtz(); Shifts64(); FormattedStores(); RawBufferBounds(); DeclaredLds(); LargeLdsEmission(); DeviceBackedLds(); DeviceBackedLds(true); SubwordLoads(); GuestAddressLoads(); DualSourceOutput(); VertexReadFirstLane();
-			IndirectRectList(); LoopPhiSwap(); DiamondPhi(true); DiamondPhi(false); NestedLoops();
+			TrigCycles(); StageUserData(); FlattenedSrtReads(); ImageSampling(); StridedImageSelection(); StorageImageChannelMapping(); PixelInterpolation(); PixelImageQueryLod(); LocalAppendConsume(); FloatClasses(); PackFloat2x16Rtz(); PackFloat2x16RtzBoundaries(); TruncDouble(); Fp64RaceArithmetic(); SharedFloatCompareReplace(); SwizzledBufferAtomics(); RaceBufferLayouts(); Shifts64(); FormattedStores(); RawBufferBounds(); PatchNullResources(); PatchControlReadback(16); PatchControlReadback(22); DeclaredLds(); LargeLdsEmission(); DeviceBackedLds(); DeviceBackedLds(true); SubwordLoads(); GuestAddressLoads(); IndirectScalarBufferReads(); BvhIntersections(); DualSourceOutput(); VertexReadFirstLane();
+			NativeDeviceCoherence(); NativePixelLinkage(); NativeFixedUserClip(); IndirectRectList(); LoopPhiSwap(); DiamondPhi(true); DiamondPhi(false); NestedLoops();
 			setenv("KYTY_MSL_DISPATCHER", "1", 1);
 			LoopPhiSwap(); DiamondPhi(true); DiamondPhi(false); NestedLoops();
+            setenv("KYTY_MSL_DISPATCH_FALLTHROUGH", "1", 1);
+            setenv("KYTY_MSL_DISPATCH_LOCAL", "1", 1);
+            LoopPhiSwap(); DiamondPhi(true); DiamondPhi(false); NestedLoops();
+            unsetenv("KYTY_MSL_DISPATCHER");
+            NativeDeviceCoherence();
+            unsetenv("KYTY_MSL_DISPATCH_LOCAL");
+            unsetenv("KYTY_MSL_DISPATCH_FALLTHROUGH");
 			unsetenv("KYTY_MSL_DISPATCHER");
 			std::puts("Native MSL GPU tests passed (formatted stores, bounds, subword and guest address loads, dual-source blending, phi swaps, diamond, nested loops, dispatcher fallback)");
 		} catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }

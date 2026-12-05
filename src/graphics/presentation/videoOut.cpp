@@ -24,6 +24,14 @@
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "loader/systemContent.h"
+#include "loader/guest_cpu/guest_cpu.h"
+#include "loader/runtimeLinker.h"
+#include "loader/elf.h"
+#include "common/singleton.h"
+#include "kernel/memory.h"
+#include <mutex>
+#include <set>
+#include <tuple>
 
 #include <algorithm>
 #include <array>
@@ -557,6 +565,13 @@ Graphics::ImageInfo BufferAttributeGroup::ImageInfo(const VideoOutBuffer& buffer
 	    attribute.tiling_mode != 0 || attribute.pad0 != 0 || attribute.reserved1[0] != 0 ||
 	    attribute.reserved1[1] != 0 || attribute.reserved1[2] != 0 || buffer.data_address == 0 ||
 	    compression == Graphics::VideoOutCompression::Unsupported) {
+        std::fprintf(stderr, "[VideoOut] rejected surface: %ux%u pitch=%u tile=%u fmt=0x%llx option=0x%llx category=%d data=0x%llx metadata=0x%llx dcc=0x%x clear=0x%llx compression=%u reserved0=%u aspect=%u pad=%u reserved1=%llu,%llu,%llu\n",
+            attribute.width, attribute.height, attribute.pitch_in_pixel, attribute.tiling_mode,
+            (unsigned long long)attribute.pixel_format, (unsigned long long)attribute.option, category,
+            (unsigned long long)buffer.data_address, (unsigned long long)buffer.metadata_address,
+            attribute.dcc_control, (unsigned long long)attribute.dcc_cb_register_clear_color,
+            (unsigned)compression, attribute.reserved0, attribute.aspect_ratio, attribute.pad0,
+            (unsigned long long)attribute.reserved1[0], (unsigned long long)attribute.reserved1[1], (unsigned long long)attribute.reserved1[2]);
 		EXIT("unsupported or invalid video-out surface attributes\n");
 	}
 	Graphics::VideoOutPixelFormatInfo pixel_format {};
@@ -1329,6 +1344,51 @@ KYTY_SYSV_ABI int VideoOutClose(int handle) {
 	return DriverState().Close(handle) ? OK : VIDEO_OUT_ERROR_INVALID_HANDLE;
 }
 
+// Opt-in diagnostic: find the game's resolution selection code, rather than
+// changing an already allocated video buffer and breaking its guest layout.
+static void TraceVideoResolutionCaller(const char* kind, uint32_t width, uint32_t height) {
+#if KYTY_GUEST_CPU_EMULATED
+    static const bool enabled = std::getenv("KYTY_VIDEO_RES_TRACE") != nullptr;
+    if (!enabled) return;
+    Loader::GuestCpu::GuestRegs regs {};
+    if (!Loader::GuestCpu::GetCurrentGuestRegs(&regs)) return;
+    static std::mutex mutex;
+    static std::set<std::tuple<std::string, uint64_t, uint32_t, uint32_t>> seen;
+    std::lock_guard lock(mutex);
+    if (seen.size() >= 32 || !seen.emplace(kind, regs.rip, width, height).second) return;
+    auto* linker = Common::Singleton<Loader::RuntimeLinker>::Instance();
+    std::fprintf(stderr,"[VideoRes] %s %ux%u caller=%llx\n",kind,width,height,(unsigned long long)regs.rip);
+    auto dump = [&](uint64_t addr) {
+        auto* program = linker->FindProgramByAddr(addr);
+        if (!program) return;
+        const auto* eh = program->elf->GetEhdr();
+        const auto* ph = program->elf->GetPhdr();
+        for (uint16_t i=0; i<eh->e_phnum; ++i) {
+            if (ph[i].p_type != Loader::PT_LOAD || !(ph[i].p_flags & Loader::PF_X)) continue;
+            const uint64_t lo=program->base_vaddr+ph[i].p_vaddr, hi=lo+ph[i].p_filesz;
+            if (addr < lo || addr >= hi) continue;
+            const uint64_t start=std::max(lo,addr>256?addr-256:0), end=std::min(hi,addr+96);
+            std::fprintf(stderr,"[VideoRes] code module=%s rva=%llx start_rva=%llx bytes=",program->file_name.filename().string().c_str(),(unsigned long long)(addr-program->base_vaddr),(unsigned long long)(start-program->base_vaddr));
+            const auto* bytes=reinterpret_cast<const uint8_t*>(start);
+            for(uint64_t j=0;j<end-start;++j) std::fprintf(stderr,"%02x",bytes[j]);
+            std::fprintf(stderr,"\n");
+            break;
+        }
+    };
+    dump(regs.rip);
+    uint64_t rbp=regs.gpr[5];
+    for (unsigned i=0;i<5 && rbp!=0;++i) {
+        uint64_t frame[2] {};
+        if (!LibKernel::Memory::TryReadBacking(rbp, frame, sizeof(frame))) break;
+        dump(frame[1]);
+        if(frame[0]<=rbp || frame[0]-rbp>(1ull<<20)) break;
+        rbp=frame[0];
+    }
+#else
+    (void)kind; (void)width; (void)height;
+#endif
+}
+
 KYTY_SYSV_ABI void VideoOutSetBufferAttribute2(VideoOutBufferAttribute2* attribute,
                                                uint64_t pixel_format, uint32_t tiling_mode,
                                                uint32_t width, uint32_t height, uint64_t option,
@@ -1337,6 +1397,7 @@ KYTY_SYSV_ABI void VideoOutSetBufferAttribute2(VideoOutBufferAttribute2* attribu
 	PRINT_NAME();
 
 	EXIT_NOT_IMPLEMENTED(attribute == nullptr);
+	TraceVideoResolutionCaller("SetBufferAttribute2", width, height);
 
 	LOGF("\t pixel_format                = %016" PRIx64 "\n"
 	     "\t tiling_mode                 = %" PRIu32 "\n"
@@ -1472,6 +1533,12 @@ KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer
 		return VIDEO_OUT_ERROR_INVALID_CATEGORY;
 	}
 
+    TraceVideoResolutionCaller("RegisterBuffers2", attribute->width, attribute->height);
+    if (std::getenv("KYTY_VIDEO_RES_TRACE") != nullptr) {
+        std::fprintf(stderr, "[VideoRes] register handle=%d group=%d index=%d count=%d %ux%u category=%d control=0x%x data=%p metadata=%p\n",
+                     handle, set_index, buffer_index_start, buffer_num, attribute->width, attribute->height,
+                     category, attribute->dcc_control, buffers[0].data, buffers[0].metadata);
+    }
 	BufferAttributeGroup group {
 	    .attribute = *attribute,
 	    .category  = category,
@@ -1548,6 +1615,12 @@ KYTY_SYSV_ABI int VideoOutSubmitChangeBufferAttribute2(int handle, int set_index
 		return VIDEO_OUT_ERROR_INVALID_INDEX;
 	}
 
+    TraceVideoResolutionCaller("ChangeBufferAttribute2", attribute->width, attribute->height);
+    if (std::getenv("KYTY_VIDEO_RES_TRACE") != nullptr) {
+        std::fprintf(stderr, "[VideoRes] change handle=%d group=%d %ux%u -> %ux%u control=0x%x\n",
+                     handle, set_index, current.attribute.width, current.attribute.height,
+                     attribute->width, attribute->height, attribute->dcc_control);
+    }
 	BufferAttributeGroup replacement {
 	    .attribute = *attribute,
 	    .category  = current.category,
@@ -1820,6 +1893,7 @@ KYTY_SYSV_ABI int VideoOutGetOutputStatus(int handle, VideoOutOutputStatus* stat
 		return VIDEO_OUT_ERROR_INVALID_HANDLE;
 	}
 
+	TraceVideoResolutionCaller("GetOutputStatus", 0, 0);
 	int32_t attribute3 = 0;
 	Loader::SystemContentParamSfoGetInt("ATTRIBUTE3", &attribute3);
 	ctx->mutex.Lock();

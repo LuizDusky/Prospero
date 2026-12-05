@@ -1342,9 +1342,34 @@ uint32_t EmitReadConst(ValueEmitContext& ctx, const IR::Inst& inst) {
 
 void EmitReadConstBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto mem = ctx.Memory(inst);
-	if (mem.planning_only) return;
-	auto& state        = ctx.state;
-	mem.kind           = IR::ResourceKind::ScalarBuffer;
+    if (mem.planning_only) return;
+    auto& state = ctx.state;
+    if (mem.kind == IR::ResourceKind::IndirectBuffer) {
+        const auto& handle = *inst.Arg(0).ResolveInstruction();
+        const auto word1 = ctx.Arg(handle, 1);
+        const auto word3 = ctx.Arg(handle, 3);
+        const auto u32 = TypeU32(state), u64 = TypeScalarU64(state), boolean = TypeBool(state);
+        const auto stride = EmitBitFieldUExtract(state, word1, ConstantU32(state, 16), ConstantU32(state, 14));
+        const auto factor = Select(state, u32, Binary(state, spv::OpIEqual, boolean, stride, ConstantU32(state, 0)), ConstantU32(state, 1), stride);
+        const auto size = Binary(state, spv::OpIMul, u64,
+            Unary(state, spv::OpUConvert, u64, ctx.Arg(handle, 2)), Unary(state, spv::OpUConvert, u64, factor));
+        const auto offset = Binary(state, spv::OpIAdd, u64,
+            Unary(state, spv::OpUConvert, u64, Binary(state, spv::OpBitwiseAnd, u32, ctx.Arg(inst, 1), ConstantU32(state, ~3u))),
+            ConstantDeviceAddress(state, mem.offset & ~3u));
+        const auto base = DeviceAddressFromWords(state,
+            Binary(state, spv::OpBitwiseAnd, u32, ctx.Arg(handle, 0), ConstantU32(state, ~3u)),
+            Binary(state, spv::OpBitwiseAnd, u32, word1, ConstantU32(state, 0xffffu)));
+        const auto addr = Binary(state, spv::OpIAdd, u64, base, offset);
+        const auto end = Binary(state, spv::OpIAdd, u64, offset, ConstantDeviceAddress(state, 4));
+        const auto type = EmitBitFieldUExtract(state, word3, ConstantU32(state, 30), ConstantU32(state, 2));
+        const auto valid = AndCondition(state,
+            Binary(state, spv::OpIEqual, boolean, type, ConstantU32(state, 0)),
+            AndCondition(state, Binary(state, spv::OpULessThanEqual, boolean, end, size),
+                Binary(state, spv::OpULessThanEqual, boolean, addr, ConstantDeviceAddress(state, 0xffffffffffffull))));
+        ctx.Define(inst, LoadBda(ctx, addr, valid, 32u));
+        return;
+    }
+    mem.kind = IR::ResourceKind::ScalarBuffer;
 	auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), ctx.Arg(inst, 1),
 	                    ConstantU32(state, 2));
 	if (mem.offset >= 4u) {
