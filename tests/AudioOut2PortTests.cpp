@@ -393,6 +393,37 @@ void TestHandleWithoutPcmDoesNotBypassQueue() {
 	AudioOut2::AudioOut2ContextDestroy(context);
 }
 
+void TestObjectMixSharesOutput() {
+	const auto ctx = CreateContext();
+	auto mono = MakeParam(0x101);
+	mono.port_type = 0x100;
+	auto stereo = MakeParam(0x200);
+	stereo.port_type = mono.port_type;
+	AudioOut2::AudioOut2PortHandle a = 0, b = 0;
+	Check(AudioOut2::AudioOut2PortCreate(ctx, AsParam(&mono), &a) == OK, "mono object create failed");
+	Check(AudioOut2::AudioOut2PortCreate(ctx, AsParam(&stereo), &b) == OK, "stereo object create failed");
+	Check(LiveDeviceCount() == 1, "objects must share their destination");
+	std::vector<int16_t> centered(512, 16384);
+	std::vector<float> pair(1024, 0.875f);
+	pair[1] = -0.25f;
+	SetPcm(a, centered.data());
+	SetPcm(b, pair.data());
+	for (int i = 0; i < 2; ++i) {
+		CaptureOutputPcm(sizeof(float) * 2);
+		Check(AudioOut2::AudioOut2ContextPush(ctx, 1) == OK, "object push failed");
+		const auto output = OutputPcm();
+		Check(output.size() == 1, "expected one stereo mix");
+		float lr[2];
+		std::memcpy(lr, output[0].data(), sizeof(lr));
+		Check(lr[0] == 1 && lr[1] > 0.10354f && lr[1] < 0.10356f, "incorrect object mix");
+	}
+	CaptureOutputPcm(0);
+	AudioOut2::AudioOut2PortDestroy(a);
+	Check(LiveDeviceCount() == 1, "peer lost its device");
+	AudioOut2::AudioOut2ContextDestroy(ctx);
+	Check(LiveDeviceCount() == 0, "object device leaked on context teardown");
+}
+
 void TestPcmCopiedBeforeScratchBufferReuse() {
 	const auto context = CreateContext();
 	const auto param   = MakeParam();
@@ -499,6 +530,7 @@ int main() {
 	TestAsynchronousDevicePushKeepsQueueBounded();
 	TestHandleWithoutPcmDoesNotBypassQueue();
 	TestPcmCopiedBeforeScratchBufferReuse();
+	TestObjectMixSharesOutput();
 	Check(AudioOut2::AudioOut2UserDestroy(g_user_handle) == OK, "test user destroy failed");
 	std::printf("AudioOut2PortTests: all cases passed\n");
 	return 0;
