@@ -6,6 +6,7 @@
 #include "common/threads.h"
 #include "common/uniqueFunction.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/guestQueueWake.h"
 
 #include <array>
 #include <atomic>
@@ -77,9 +78,8 @@ private:
 	CommandProcessor& GetProcessor(uint32_t queue_id);
 
 	RenderContext&                                 m_renderer;
-	Common::Mutex                                  m_queue_mutex;
+	std::shared_ptr<GuestQueueWake>                m_queue_wake = std::make_shared<GuestQueueWake>();
 	std::mutex                                     m_shutdown_mutex;
-	Common::CondVar                                m_work_available;
 	Common::CondVar                                m_idle;
 	std::array<std::deque<Submission>, QueueCount> m_queues;
 	std::deque<Common::UniqueFunction<void>>       m_commands;
@@ -97,6 +97,10 @@ private:
 	std::unique_ptr<CommandProcessor>                                m_gfx_cp;
 	std::array<std::unique_ptr<CommandProcessor>, ComputeQueueCount> m_compute_cp;
 
+    std::unique_ptr<Pm4Execution::RootPreparePool> m_pm4_prepare;
+    uint64_t m_pm4_seen=0,m_pm4_ready=0,m_pm4_late=0,m_pm4_invalid=0;
+    uint64_t m_pm4_next_report_ns=0;
+    void ReportPm4Prepare();
 	uint64_t        m_submit_id = 0;
 	std::atomic_int m_done_num  = 0;
 	std::jthread    m_thread;

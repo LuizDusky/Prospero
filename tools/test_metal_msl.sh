@@ -13,7 +13,7 @@ xcrun clang++ -std=c++20 -fobjc-arc -I"$repo_dir/src" -I"$build_dir" \
     "$repo_dir/src/graphics/shader/recompiler/frontend/decode/ImageOps.cpp" \
     "$repo_dir/src/graphics/shader/shaderPixelParameter.cpp" \
     "$ir_dir/Block.cpp" "$ir_dir/Program.cpp" "$ir_dir/Type.cpp" "$ir_dir/Value.cpp" \
-    "$ir_dir/opcodes/ValueOpcodes.cpp" "$ir_dir/passes/BindingLayout.cpp" \
+    "$ir_dir/opcodes/ValueOpcodes.cpp" "$ir_dir/passes/BindingLayout.cpp" "$ir_dir/passes/DeadCodeElimination.cpp" \
     "$build_dir/3rdparty/fmt/libfmt.a" \
     -Wl,-dead_strip -framework Metal -framework Foundation -o "$test_dir/metalMslTests"
 "$test_dir/metalMslTests"

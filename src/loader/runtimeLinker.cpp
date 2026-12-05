@@ -25,6 +25,7 @@
 
 #include <dlfcn.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -47,6 +48,8 @@
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <sys/ucontext.h>
+#include "common/platform/macFaultSnapshot.h"
 #elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 #include <sys/uio.h>
 #include <unistd.h>
@@ -691,6 +694,59 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 	return true;
 }
 
+static bool ReadFaultSnapshot(uint64_t address, void* output, size_t bytes) {
+#if defined(__APPLE__)
+	return Common::ReadMacFaultSnapshot(address, output, bytes);
+#else
+	if (!IsReadableRange(address, bytes)) return false;
+	std::memcpy(output, reinterpret_cast<const void*>(address), bytes);
+	return true;
+#endif
+}
+
+#if defined(__APPLE__) && defined(__aarch64__)
+static void DumpHostFaultSnapshots(const Common::HostException::ExceptionInfo& info) {
+	const char* enabled = std::getenv("KYTY_FEX_FAULT_SNAPSHOTS");
+	if (!enabled || enabled[0] != '1' || !info.native_context) return;
+	const auto* uc = static_cast<const ucontext_t*>(info.native_context);
+	if (!uc->uc_mcontext) return;
+	const auto& state = uc->uc_mcontext->__ss;
+	std::array<uint64_t, 31> registers {};
+	for (uint32_t i = 0; i < 29; ++i) registers[i] = state.__x[i];
+	registers[29] = state.__fp;
+	registers[30] = state.__lr;
+	std::printf("[HostContext] ARM64 x0..x30 (x29=FP, x30=LR); NOT guest GPRs\n");
+	for (uint32_t i = 0; i < registers.size(); ++i)
+		std::printf("[HostContext] x%u=0x%016" PRIx64 "\n", i, registers[i]);
+	std::printf("[HostContext] sp=0x%016llx pc=0x%016llx cpsr=%08x esr=%08x far=0x%016llx\n",
+	            (unsigned long long)state.__sp, (unsigned long long)state.__pc, state.__cpsr,
+	            uc->uc_mcontext->__es.__esr, (unsigned long long)uc->uc_mcontext->__es.__far);
+	// Conservative Apple/FEX user allocation range from memoryAddressSpace.inc.
+	// This is only a filter; the Mach copy still validates each actual mapping.
+	constexpr uint64_t user_min = 0x9000000000ull, user_end = 0xfc00000000ull;
+	std::array<uint64_t, 16> seen {};
+	uint32_t windows = 0;
+	for (uint32_t reg = 0; reg < registers.size() && windows < seen.size(); ++reg) {
+		const uint64_t address = registers[reg];
+		if (address < user_min + 64 || address >= user_end - 128) continue;
+		const uint64_t base = (address & ~uint64_t{15}) - 64;
+		bool duplicate = false;
+		for (uint32_t i = 0; i < windows; ++i) duplicate |= base == seen[i];
+		if (duplicate) continue;
+		seen[windows++] = base;
+		std::array<uint64_t, 24> words {};
+		if (!ReadFaultSnapshot(base, words.data(), sizeof(words))) {
+			std::printf("[FaultSnapshot] host_x%u base=0x%016" PRIx64 " unreadable\n", reg, base);
+			continue;
+		}
+		std::printf("[FaultSnapshot] host_x%u base=0x%016" PRIx64 " bytes=%zu (raw host-address contents)\n", reg, base, sizeof(words));
+		for (uint32_t i = 0; i < words.size(); i += 4)
+			std::printf("[FaultSnapshot] +%03x %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 "\n",
+			            i * 8, words[i], words[i+1], words[i+2], words[i+3]);
+	}
+}
+#endif
+
 static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
@@ -731,8 +787,8 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 				std::printf("[FexFault] host_pc=0x%016" PRIx64 " guest_rip_hint=0x%016" PRIx64
 				            " block_entry=0x%016" PRIx64 " saved_rip=0x%016" PRIx64 "\n",
 				            info->exception_address, location.rip, location.block_entry, location.saved_rip);
-				if (IsReadableRange(location.rip, 32)) {
-					const auto* code = reinterpret_cast<const uint8_t*>(location.rip);
+				std::array<uint8_t, 32> code {};
+				if (ReadFaultSnapshot(location.rip, code.data(), code.size())) {
 					std::printf("guest code at RIP hint:");
 					for (int i = 0; i < 32; ++i) std::printf(" %02x", code[i]);
 					std::printf("\n");
@@ -766,17 +822,20 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 		            info->rax, info->rbx, info->rcx, info->rdx, info->rsi, info->rdi, info->rbp,
 		            info->rsp, info->r8, info->r9, info->r10, info->r11, info->r12, info->r13,
 		            info->r14, info->r15);
-		if (IsReadableRange(info->exception_address - 48, 96)) {
-			const auto* code = reinterpret_cast<const uint8_t*>(info->exception_address - 48);
+#if defined(__APPLE__) && defined(__aarch64__)
+		DumpHostFaultSnapshots(*info);
+#endif
+		std::array<uint8_t, 96> code {};
+		if (info->exception_address >= 48 && ReadFaultSnapshot(info->exception_address - 48, code.data(), code.size())) {
 			std::printf("code (pc-48 .. pc+48, fault at byte 48):");
 			for (int i = 0; i < 96; i++) {
 				std::printf("%s%02x", (i % 16 == 0) ? "\n " : " ", code[i]);
 			}
 			std::printf("\n");
 		}
-		if (IsReadableRange(info->rsp, 32 * sizeof(uint64_t))) {
-			const auto* stack = reinterpret_cast<const uint64_t*>(info->rsp);
-			std::printf("stack:");
+		std::array<uint64_t, 32> stack {};
+		if (ReadFaultSnapshot(info->rsp, stack.data(), sizeof(stack))) {
+			std::printf("host stack (not a reconstructed guest backtrace):");
 			for (int i = 0; i < 32; i++) {
 				std::printf("%s %016" PRIx64, (i % 4 == 0) ? "\n " : "", stack[i]);
 			}

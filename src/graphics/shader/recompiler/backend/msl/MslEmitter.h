@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/shader.h"
+#include "graphics/shader/recompiler/backend/msl/MslStageMetadata.h"
 
 #include <string>
 #include <vector>
@@ -11,10 +12,8 @@
 namespace Libs::Graphics::ShaderRecompiler::Msl {
 
 inline constexpr uint32_t DeviceLdsBufferIndex = 29;
-// Stage metadata at buffer 25 starts with 64 buffer lengths and draw controls.
-inline constexpr uint32_t SamplerCompareBase = 64;
-inline constexpr uint32_t SamplerCount = 32;
-inline constexpr uint32_t StageMetadataWords = SamplerCompareBase + SamplerCount;
+
+
 
 // Direct RDNA (IR) -> Metal Shading Language translation. Bypasses SPIR-V and
 // SPIRV-Cross: the IR already carries typed memory, image and export semantics.
@@ -31,6 +30,27 @@ struct EmitResult {
 
 [[nodiscard]] EmitResult EmitProgram(const IR::Program& program,
                                      ShaderStageInputInfo input_info);
+
+// Experimental native quad pipeline ABI. All scratch buffers are distinct
+// from guest descriptor buffers and shared by the three stage functions.
+// Explicit opt-in: the ordinary renderer must NOT execute these kernels as VS.
+struct TessellationLayout {
+    uint32_t local_stride=0, control_stride=0;
+    uint32_t patch_base=0, patch_bytes=0;
+    bool control_readback=false;
+};
+inline constexpr uint32_t TessInvocationBufferIndex=2;
+inline constexpr uint32_t TessLocalBufferIndex=3;
+inline constexpr uint32_t TessControlBufferIndex=4;
+inline constexpr uint32_t TessPatchBufferIndex=5;
+inline constexpr uint32_t TessFactorBufferIndex=6;
+inline constexpr uint32_t TessCountBufferIndex=7;
+inline constexpr uint32_t TessFaultBufferIndex=8;
+// Derive patch auxiliary storage from the lowered IR, not game-specific hashes.
+[[nodiscard]] bool ReflectTessellationLayout(const IR::Program& program,
+    ShaderStageInputInfo input_info,TessellationLayout& layout,std::string& error);
+[[nodiscard]] EmitResult EmitTessellationProgram(const IR::Program& program,
+    ShaderStageInputInfo input_info,const TessellationLayout& layout);
 
 // A wave64 compute program on a 32-lane host, with whole waves in each workgroup, is lowered "pair-packed" (the SPIR-V backend's
 // lane_count == 2): host thread t of simdgroup s stands for guest lanes 64*s + t and 64*s + 32 + t of a wave, so wave-wide operations

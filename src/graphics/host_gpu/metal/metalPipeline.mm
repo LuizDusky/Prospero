@@ -1,4 +1,6 @@
 #include "graphics/host_gpu/metal/metalEnv.h"
+#include "graphics/host_gpu/metal/metalQuadTessellation.h"
+#include "graphics/host_gpu/metal/metalCompileStatus.h"
 #include "graphics/host_gpu/metal/metalPipeline.h"
 #include "graphics/host_gpu/metal/metalContext.h"
 #include "graphics/host_gpu/metal/metalRenderer.h"
@@ -9,6 +11,8 @@
 #include <atomic>
 #include <cstdio>
 #include <mutex>
+#include <future>
+#include <chrono>
 
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
@@ -73,7 +77,7 @@ bool MetalRenderPipelineKey::operator==(const MetalRenderPipelineKey& other) con
 	    color_target_count != other.color_target_count ||
 	    depth_format != other.depth_format || stencil_format != other.stencil_format ||
 	    sample_count != other.sample_count || primitive_type != other.primitive_type ||
-	    mesh_threads != other.mesh_threads) {
+	    mesh_threads != other.mesh_threads || tess_topology!=other.tess_topology || tess_partitioning!=other.tess_partitioning) {
 		return false;
 	}
 	for (uint32_t i = 0; i < color_target_count; ++i) {
@@ -91,6 +95,9 @@ bool MetalRenderPipelineKey::operator==(const MetalRenderPipelineKey& other) con
 
 size_t MetalRenderPipelineKeyHash::operator()(const MetalRenderPipelineKey& k) const noexcept {
 	size_t h = k.vs_hash ^ (k.fs_hash << 1);
+	h ^= static_cast<size_t>(k.primitive_type) + 0x9e3779b9 + (h << 6) + (h >> 2);
+	h ^= static_cast<size_t>(k.tess_partitioning) + 0x9e3779b9 + (h << 6) + (h >> 2);
+	h ^= static_cast<size_t>(k.tess_topology) + 0x9e3779b9 + (h << 6) + (h >> 2);
 	h ^= static_cast<size_t>(k.mesh_threads) + 0x9e3779b9 + (h << 6) + (h >> 2);
 	h ^= static_cast<size_t>(k.depth_format) + 0x9e3779b9 + (h << 6) + (h >> 2);
 	h ^= static_cast<size_t>(k.stencil_format) + 0x9e3779b9 + (h << 6) + (h >> 2);
@@ -452,8 +459,9 @@ id<MTLRenderPipelineState> MetalPipelineManager::GetOrCreateRenderPipeline(
 	}();
 	// KYTY_DEBUG_PS_ANY=1 widens the gate from RG11B10Float targets to every color target.
 	static const bool s_debug_ps_any = KYTY_ENV("KYTY_DEBUG_PS_ANY") != nullptr;
+	const bool quad_patch = key.primitive_type == static_cast<uint32_t>(Prospero::PrimitiveType::kPatch);
 	const bool debug_ps_active =
-	    key.mesh_threads == 0 && s_debug_ps_enabled && key.color_target_count > 0 &&
+	    !quad_patch && key.mesh_threads == 0 && s_debug_ps_enabled && key.color_target_count > 0 &&
 	    (s_debug_ps_any || key.color_targets[0].pixel_format == MTLPixelFormatRG11B10Float) &&
 	    MetalDrawSequence() >= s_debug_ps_after;
 	// Substitute through a distinct cache key: otherwise a pipeline built before the
@@ -465,9 +473,14 @@ id<MTLRenderPipelineState> MetalPipelineManager::GetOrCreateRenderPipeline(
 	{
 		std::shared_lock lock(m_render_pipeline_mutex);
 		auto it = m_render_pipeline_cache.find(cache_key);
-		if (it != m_render_pipeline_cache.end()) {
-			return it->second;
-		}
+        if (it != m_render_pipeline_cache.end()) {
+            if(it->second==nil) {
+                static std::atomic<uint64_t> cached_failures{0};
+                const auto count=++cached_failures;
+                if(count%1000u==0)std::fprintf(stderr,"[MetalPipeline] repeated incompatible pipeline draws=%llu (not recompiled)\n",(unsigned long long)count);
+            }
+            return it->second;
+        }
 	}
 
 	@autoreleasepool {
@@ -497,7 +510,7 @@ id<MTLRenderPipelineState> MetalPipelineManager::GetOrCreateRenderPipeline(
 				fragment_function = s_debug_ps_func;
 			}
 		}
-		if (s_debug_quad && key.mesh_threads == 0) {
+		if (s_debug_quad && !quad_patch && key.mesh_threads == 0) {
 			dispatch_once_t once = 0;
 			(void)once;
 			if (s_debug_vs == nil || s_debug_ps == nil) {
@@ -598,16 +611,23 @@ id<MTLRenderPipelineState> MetalPipelineManager::GetOrCreateRenderPipeline(
 				break;
 		}
 
+		if (quad_patch && (mesh_desc != nil || !ConfigureQuadPipeline(desc, vertex_function,key.tess_topology,key.tess_partitioning))) {
+            std::fprintf(stderr,"[MetalTess] rejected non-quad or incompatible patch function\n");
+            return nil;
+        }
+
 		id<MTLDevice> device = MetalContext::Instance().GetDevice();
 		if (!device) {
 			return nil;
 		}
 
 		NSError* error = nil;
+		CompileActivity compiling(CompileKind::Pipeline);
 		id<MTLRenderPipelineState> pipeline = mesh_desc != nil
 		    ? [device newRenderPipelineStateWithMeshDescriptor:mesh_desc options:MTLPipelineOptionNone
 		                                         reflection:nil error:&error]
 		    : [device newRenderPipelineStateWithDescriptor:desc error:&error];
+		compiling.Finish(pipeline != nil);
 		if (!pipeline) {
 			static std::atomic<uint32_t> s_pipeline_failures {0};
 			const uint32_t count = s_pipeline_failures.fetch_add(1);
@@ -620,6 +640,15 @@ id<MTLRenderPipelineState> MetalPipelineManager::GetOrCreateRenderPipeline(
 				             static_cast<unsigned long>(device.maxThreadgroupMemoryLength),
 				             error ? [[error localizedDescription] UTF8String] : "Unknown error");
 			}
+            // Cache only a deterministic interface validation failure for
+            // this full shader+attachment key. Never cache transient device,
+            // compiler-memory or allocation failures. Dropped draws remain
+            // visible in DrawStats; this is not a successful pipeline.
+            if(!debug_ps_active && !s_debug_quad && error &&
+               [error.localizedDescription containsString:@"mismatching vertex shader output type(s) or not written by vertex shader"]) {
+                std::unique_lock lock(m_render_pipeline_mutex);
+                m_render_pipeline_cache.try_emplace(cache_key,nil);
+            }
 			LOGF_COLOR(Log::Color::BrightRed, "Metal: Failed to create render pipeline state: %s\n",
 			           error ? [[error localizedDescription] UTF8String] : "Unknown error");
 			return nil;
@@ -656,7 +685,9 @@ id<MTLComputePipelineState> MetalPipelineManager::GetOrCreateComputePipeline(
 		desc.computeFunction = compute_function;
 		desc.label = [NSString stringWithFormat:@"CS %016llx", (unsigned long long)cs_hash];
 		MetalBinaryCache::Instance().AttachToComputeDescriptor(desc);
+		CompileActivity compiling(CompileKind::Pipeline);
 		id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&error];
+		compiling.Finish(pipeline != nil);
 		if (!pipeline) {
 			std::fprintf(stderr, "[MetalPipeline] compute creation failed cs=0x%016llx threadgroup_limit=%lu: %s\n",
 			             static_cast<unsigned long long>(cs_hash),
@@ -672,6 +703,63 @@ id<MTLComputePipelineState> MetalPipelineManager::GetOrCreateComputePipeline(
 		auto [it, inserted] = m_compute_pipeline_cache.try_emplace(cs_hash, pipeline);
 		return it->second;
 	}
+}
+
+MetalPipelineManager::PatchPipelines MetalPipelineManager::GetOrCreatePatchPipelines(
+    uint64_t ls_hash,id<MTLFunction> ls_function,
+    uint64_t hs_hash,id<MTLFunction> hs_function,
+    const MetalRenderPipelineKey& key,id<MTLFunction> tes,id<MTLFunction> ps) {
+    static const bool parallel=[] {
+        const char* v=KYTY_ENV("KYTY_METAL_PARALLEL_PATCH_PIPELINES");
+        return v && v[0]=='1';
+    }();
+    PatchPipelines result;
+    if(parallel && key.primitive_type==static_cast<uint32_t>(Prospero::PrimitiveType::kPatch) &&
+       !KYTY_ENV("KYTY_DEBUG_QUAD") && ls_hash!=hs_hash) {
+        {
+            std::shared_lock lock(m_compute_pipeline_mutex);
+            auto l=m_compute_pipeline_cache.find(ls_hash),h=m_compute_pipeline_cache.find(hs_hash);
+            if(l!=m_compute_pipeline_cache.end())result.ls=l->second;
+            if(h!=m_compute_pipeline_cache.end())result.hs=h->second;
+        }
+        bool render_cached=false;
+        {
+            std::shared_lock lock(m_render_pipeline_mutex);
+            auto it=m_render_pipeline_cache.find(key);
+            if(it!=m_render_pipeline_cache.end()){result.render=it->second;render_cached=true;}
+        }
+        const unsigned misses=unsigned(!result.ls)+unsigned(!result.hs)+unsigned(!render_cached);
+        if(!misses)return result;
+        if(misses>=2) {
+            const auto begin=std::chrono::steady_clock::now();
+            auto& pool=MetalCompilePool::Instance();
+            std::future<id<MTLComputePipelineState>> lf,hf;
+            const auto enqueue=[&](uint64_t hash,id<MTLFunction> fn) {
+                auto task=std::make_shared<std::packaged_task<id<MTLComputePipelineState>()>>(
+                    [this,hash,fn]{return GetOrCreateComputePipeline(hash,fn);});
+                auto future=task->get_future();
+                pool.Enqueue([task]{(*task)();});
+                return future;
+            };
+            if(!result.ls)lf=enqueue(ls_hash,ls_function);
+            if(!result.hs)hf=enqueue(hs_hash,hs_function);
+            if(!render_cached)result.render=GetOrCreateRenderPipeline(key,tes,ps);
+            if(lf.valid())result.ls=lf.get();
+            if(hf.valid())result.hs=hf.get();
+            std::fprintf(stderr,"[MetalPatchParallel] misses=%u wall_ms=%.3f success=%u\n",
+                misses,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count(),
+                unsigned(result.ls && result.hs && result.render));
+            return result;
+        }
+        if(!result.ls)result.ls=GetOrCreateComputePipeline(ls_hash,ls_function);
+        if(!result.hs)result.hs=GetOrCreateComputePipeline(hs_hash,hs_function);
+        if(!render_cached)result.render=GetOrCreateRenderPipeline(key,tes,ps);
+        return result;
+    }
+    result.ls=GetOrCreateComputePipeline(ls_hash,ls_function);
+    result.hs=GetOrCreateComputePipeline(hs_hash,hs_function);
+    result.render=GetOrCreateRenderPipeline(key,tes,ps);
+    return result;
 }
 
 id<MTLRenderPipelineState> MetalPipelineManager::GetOrCreateRenderPipeline(

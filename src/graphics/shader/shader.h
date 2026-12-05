@@ -142,12 +142,24 @@ struct ShaderVertexInputInfo {
 	ShaderClipSpaceTransform clip_space;
 	ShaderMeshInputInfo      mesh;
 	ShaderTessellationInputInfo tess;
+    // Native MSL linkage: zero means unused; otherwise export source+1
+    // into this extra Metal location for a second interpolation mode.
+    std::array<uint8_t,32> metal_parameter_aliases{};
+    // Fixed-function UCP state: only the enable mask specializes the program.
+    // Exact coefficient words are copied into per-draw vertex metadata.
+    uint8_t metal_fixed_clip_mask = 0;
+    std::array<uint32_t,24> metal_fixed_clip_words{};
+
 	bool                    fetch_external      = false;
 	bool                    fetch_embedded      = false;
 };
 
 struct ShaderComputeInputInfo: ShaderWorkgroupInputInfo {
 	uint32_t           metal_threadgroup_limit_dwords = 0;
+    // A direct Metal dispatch may be partitioned into one-Z-group slabs.
+    // UINT32_MAX means the normal GPU-provided group ID; any other value
+    // specializes the original guest Z coordinate, not the host slab index.
+    uint32_t           fixed_group_z=UINT32_MAX;
 	uint8_t            float_mode                 = 0xc0;
 	uint32_t           dispatch_threads_num[3]    = {0, 0, 0};
 	bool               group_id[3]                = {false, false, false};
@@ -212,6 +224,23 @@ uint32_t ShaderPixelParameterLocation(const ShaderPixelInputInfo& info,
                                       std::span<const uint32_t> active_inputs, uint32_t input);
 bool     ShaderPixelParameterIsFlat(const ShaderPixelInputInfo& info, uint32_t input);
 bool     ShaderPixelParameterIsCustom(const ShaderPixelInputInfo& info, uint32_t input);
+
+// The native vertex/pixel pair shares this exact plan. Defaults are actual
+// SPI_PS_INPUT_CNTL constants, not a workaround for missing shader outputs.
+// A zero location entry means no varying; otherwise location+1.
+struct NativePixelParameterPlan {
+    std::array<uint8_t,32> locations{};
+    std::array<uint8_t,32> defaults{}; // zero or DEFAULT_VAL+1
+    std::array<uint8_t,32> aliases{}; // zero or physical export+1
+    uint32_t flat_mask=0;
+};
+NativePixelParameterPlan BuildNativePixelParameterPlan(const ShaderPixelInputInfo& info,
+    std::span<const uint32_t> active_inputs,uint32_t force_flat_mask=0);
+inline uint32_t NativePixelDefaultBits(uint8_t selector,uint32_t channel) {
+    // selector is the hardware DEFAULT_VAL, not the encoded array entry.
+    return (channel==3u ? (selector&1u) : (selector&2u)) ? 0x3f800000u : 0u;
+}
+
 
 struct ShaderSharp {
 	uint16_t offset_dw : 15;

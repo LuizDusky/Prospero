@@ -2,6 +2,7 @@
 #include "graphics/host_gpu/metal/metalOrder.h"
 #include "graphics/host_gpu/metal/metalEnv.h"
 #include "graphics/host_gpu/metal/metalDraw.h"
+#include "graphics/host_gpu/metal/metalResidencyMemo.h"
 #include <mutex>
 #include <chrono>
 #include <atomic>
@@ -12,6 +13,7 @@
 #include <string>
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include "graphics/host_gpu/metal/metalContext.h"
 #include "common/logging/log.h"
 #include "graphics/presentation/traceWindow.h"
@@ -30,6 +32,10 @@ static bool GpuTimeOn() {
 	static const bool on = KYTY_ENV("KYTY_MTL_GPU_TIME") != nullptr;
 	return on;
 }
+static bool WatchdogOpsOn() {
+    static const bool on=KYTY_ENV("KYTY_MTL_WATCHDOG_OPS")!=nullptr;
+    return on;
+}
 // KYTY_MTL_SYNC_EACH=1 (with KYTY_MTL_SYNC_EACH_FROM=<flip>, default 0): every compute dispatch runs alone from that flip on.
 static bool SyncEachActive() {
 	static const bool on = KYTY_ENV("KYTY_MTL_SYNC_EACH") != nullptr;
@@ -38,7 +44,7 @@ static bool SyncEachActive() {
 }
 void KytyFaultOpSet(const char* label) {
 	if (FaultInfoOn() || KYTY_ENV("KYTY_MTL_SYNC_EACH") != nullptr || KYTY_ENV("KYTY_MTL_SPLIT_OPS") != nullptr) s_fault_op = label;
-	if (GpuTimeOn() && s_cb_ops.size() < 16000) {
+	if ((GpuTimeOn() || WatchdogOpsOn()) && s_cb_ops.size() < 16000) {
 		s_cb_ops += label;
 		s_cb_ops += "; ";
 	}
@@ -205,10 +211,92 @@ void MetalDrawExecutor::EndRenderPass() {
 	MetalContext::Instance().EndCurrentEncoder();
 }
 
+// State belongs to a single Metal encoder. Invalidate on the context's
+// monotonically increasing serial, including encoders reopened outside this
+// executor after compute/blit work. Do not cache resource or inline byte binds.
+struct RenderStateCache {
+    uint64_t serial = ~uint64_t(0);
+    std::optional<uintptr_t> pipeline, depth_stencil;
+    std::optional<NSUInteger> cull, winding, fill, depth_clip;
+    std::optional<std::array<float, 3>> bias;
+    std::optional<std::array<float, 4>> blend;
+    std::optional<std::array<double, 6>> viewport;
+    std::optional<std::array<NSUInteger, 4>> scissor;
+    std::optional<std::array<uint32_t, 2>> stencil;
+};
+static RenderStateCache& CurrentRenderState() {
+    static RenderStateCache cache;
+    const auto serial = MetalContext::Instance().EncoderSerial();
+    if (cache.serial != serial) {
+        cache = {};
+        cache.serial = serial;
+    }
+    return cache;
+}
+
+// Optional diagnostic control file. Sample only once per guest flip; the
+// default path does not touch the filesystem. Slots continue to be updated
+// while bypassed, so re-enabling the cache does not resurrect stale state.
+static bool BypassRenderStateCache() {
+    static const bool always_bypass = KYTY_ENV("KYTY_NO_RENDER_STATE_CACHE") != nullptr;
+    static const char* control = KYTY_ENV("KYTY_RENDER_STATE_CACHE_CONTROL");
+    if (always_bypass || control == nullptr) return always_bypass;
+    static uint64_t last_flip = ~uint64_t(0);
+    static bool bypass = false;
+    const auto flip = Libs::Graphics::TraceWindow::g_flip.load(std::memory_order_relaxed);
+    if (flip != last_flip) {
+        const bool next = access(control, F_OK) == 0;
+        if (next != bypass || last_flip == ~uint64_t(0))
+            std::fprintf(stderr, "[RenderStateAB] flip=%llu cache=%s\n", (unsigned long long)flip, next ? "off" : "on");
+        last_flip = flip;
+        bypass = next;
+    }
+    return bypass;
+}
+
+enum class RenderCacheGroup : unsigned { Pipeline=1, Depth=2, Raster=4, Viewport=8, Scissor=16, Bias=32, Stencil=64, Blend=128 };
+static unsigned RenderStateMask() {
+    static const char* path=KYTY_ENV("KYTY_RENDER_STATE_MASK_CONTROL");
+    if(!path)return 255;
+    static uint64_t last=~uint64_t(0);
+    static unsigned mask=0;
+    const auto flip=Libs::Graphics::TraceWindow::g_flip.load(std::memory_order_relaxed);
+    if(flip!=last) {
+        last=flip;
+        unsigned next=0;char extra=0;
+        if(FILE* f=std::fopen(path,"r")) {
+            if(std::fscanf(f,"%u %c",&next,&extra)!=1 || next>255)next=0;
+            std::fclose(f);
+        }
+        if(next!=mask)std::fprintf(stderr,"[RenderStateMask] flip=%llu mask=%u\n",(unsigned long long)flip,next);
+        mask=next;
+    }
+    return mask;
+}
+template <class T>
+static bool RenderStateChanged(std::optional<T>& slot, const T& value,RenderCacheGroup group) {
+    const bool bypass = BypassRenderStateCache() || !(RenderStateMask() & static_cast<unsigned>(group));
+    // Compare bit patterns: signed zero and NaN payloads must not be silently
+    // replaced by floating-point equality. Slots are scalars or packed arrays.
+    const bool changed = bypass || !slot || std::memcmp(&*slot, &value, sizeof(T)) != 0;
+    if (changed) slot = value;
+    static const bool stats = KYTY_ENV("KYTY_RENDER_STATE_STATS") != nullptr;
+    if (stats) {
+        static uint64_t calls = 0, skipped = 0;
+        ++calls;
+        skipped += !changed;
+        if (calls % 100000 == 0)
+            std::fprintf(stderr, "[RenderState] size=%zu calls=%llu skipped=%llu\n", sizeof(T),
+                         (unsigned long long)calls, (unsigned long long)skipped);
+    }
+    return changed;
+}
+
 void MetalDrawExecutor::SetRenderPipeline(id<MTLRenderPipelineState> pipeline) {
 	id<MTLRenderCommandEncoder> encoder = MetalContext::Instance().GetActiveRenderEncoder();
 	if (encoder && pipeline) {
-		[encoder setRenderPipelineState:pipeline];
+		if (RenderStateChanged(CurrentRenderState().pipeline, reinterpret_cast<uintptr_t>((__bridge void*)pipeline),RenderCacheGroup::Pipeline))
+			[encoder setRenderPipelineState:pipeline];
 		m_has_render_pipeline = true;
 	} else {
 		m_has_render_pipeline = false;
@@ -218,7 +306,8 @@ void MetalDrawExecutor::SetRenderPipeline(id<MTLRenderPipelineState> pipeline) {
 void MetalDrawExecutor::SetDepthStencil(id<MTLDepthStencilState> depth_stencil) {
 	id<MTLRenderCommandEncoder> encoder = MetalContext::Instance().GetActiveRenderEncoder();
 	if (encoder && depth_stencil) {
-		[encoder setDepthStencilState:depth_stencil];
+		if (RenderStateChanged(CurrentRenderState().depth_stencil, reinterpret_cast<uintptr_t>((__bridge void*)depth_stencil),RenderCacheGroup::Depth))
+			[encoder setDepthStencilState:depth_stencil];
 	}
 }
 
@@ -235,18 +324,18 @@ void MetalDrawExecutor::SetRasterizerState(const MetalRasterizerState& rasterize
 		std::fprintf(stderr, "[VpRast] cull=%lu winding=%lu fill=%lu\n", (unsigned long)rasterizer.cull_mode,
 		             (unsigned long)rasterizer.winding, (unsigned long)rasterizer.fill_mode);
 	}
-	[encoder setCullMode:rasterizer.cull_mode];
+	auto& state = CurrentRenderState();
+	if (RenderStateChanged(state.cull, static_cast<NSUInteger>(rasterizer.cull_mode),RenderCacheGroup::Raster)) [encoder setCullMode:rasterizer.cull_mode];
 	s_last_winding = rasterizer.winding;
-	[encoder setFrontFacingWinding:rasterizer.winding];
-	[encoder setTriangleFillMode:rasterizer.fill_mode];
-	[encoder setDepthClipMode:rasterizer.depth_clip_mode];
+	if (RenderStateChanged(state.winding, static_cast<NSUInteger>(rasterizer.winding),RenderCacheGroup::Raster)) [encoder setFrontFacingWinding:rasterizer.winding];
+	if (RenderStateChanged(state.fill, static_cast<NSUInteger>(rasterizer.fill_mode),RenderCacheGroup::Raster)) [encoder setTriangleFillMode:rasterizer.fill_mode];
+	if (RenderStateChanged(state.depth_clip, static_cast<NSUInteger>(rasterizer.depth_clip_mode),RenderCacheGroup::Raster)) [encoder setDepthClipMode:rasterizer.depth_clip_mode];
 
 	// Encoder state outlives the draw: a draw without polygon offset must clear the previous draw's bias.
-	if (rasterizer.depth_bias_enable) {
-		[encoder setDepthBias:rasterizer.depth_bias_constant slopeScale:rasterizer.depth_bias_slope clamp:rasterizer.depth_bias_clamp];
-	} else {
-		[encoder setDepthBias:0.0f slopeScale:0.0f clamp:0.0f];
-	}
+	const std::array<float, 3> bias = rasterizer.depth_bias_enable ?
+	    std::array<float, 3>{rasterizer.depth_bias_constant, rasterizer.depth_bias_slope, rasterizer.depth_bias_clamp} :
+	    std::array<float, 3>{0.f, 0.f, 0.f};
+	if (RenderStateChanged(state.bias, bias,RenderCacheGroup::Bias)) [encoder setDepthBias:bias[0] slopeScale:bias[1] clamp:bias[2]];
 }
 
 void MetalDrawExecutor::SetViewport(double x, double y, double width, double height, double znear, double zfar) {
@@ -266,17 +355,16 @@ void MetalDrawExecutor::SetViewport(double x, double y, double width, double hei
 	// Experimental (KYTY_FLIP_WINDING=1): the Y flip mirrors the image and inverts triangle winding.
 	// Not verified to change the output of the black draws; off by default.
 	static const bool s_flip_winding = KYTY_ENV("KYTY_FLIP_WINDING") != nullptr;
-	if (flipped && s_flip_winding) {
-		[encoder setFrontFacingWinding:(s_last_winding == MTLWindingClockwise ? MTLWindingCounterClockwise : MTLWindingClockwise)];
-	} else {
-		[encoder setFrontFacingWinding:s_last_winding];
-	}
+	const MTLWinding winding = flipped && s_flip_winding ?
+	    (s_last_winding == MTLWindingClockwise ? MTLWindingCounterClockwise : MTLWindingClockwise) : s_last_winding;
+	auto& state = CurrentRenderState();
+	if (RenderStateChanged(state.winding, static_cast<NSUInteger>(winding),RenderCacheGroup::Raster)) [encoder setFrontFacingWinding:winding];
 	static const bool s_log_vp2 = KYTY_ENV("KYTY_LOG_VP") != nullptr;
 	if (s_log_vp2) {
 		std::fprintf(stderr, "[VpView] flip=%llu x=%g y=%g w=%g h=%g zn=%g zf=%g flipped=%d\n", static_cast<unsigned long long>(Libs::Graphics::TraceWindow::g_flip.load(std::memory_order_relaxed)), x, y, width, height, znear, zfar, flipped ? 1 : 0);
 	}
 	MTLViewport vp {x, y, width, height, znear, zfar};
-	[encoder setViewport:vp];
+	if (RenderStateChanged(state.viewport, std::array<double, 6>{x,y,width,height,znear,zfar},RenderCacheGroup::Viewport)) [encoder setViewport:vp];
 }
 
 void MetalDrawExecutor::SetScissor(uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
@@ -298,34 +386,38 @@ void MetalDrawExecutor::SetScissor(uint32_t x, uint32_t y, uint32_t width, uint3
 	                        static_cast<NSUInteger>(y),
 	                        static_cast<NSUInteger>(width),
 	                        static_cast<NSUInteger>(height)};
-	[encoder setScissorRect:scissor];
+	if (RenderStateChanged(CurrentRenderState().scissor, std::array<NSUInteger, 4>{x,y,width,height},RenderCacheGroup::Scissor)) [encoder setScissorRect:scissor];
 }
 
 void MetalDrawExecutor::SetDepthBias(float depth_bias, float slope_scale, float clamp) {
 	id<MTLRenderCommandEncoder> encoder = MetalContext::Instance().GetActiveRenderEncoder();
 	if (encoder) {
-		[encoder setDepthBias:depth_bias slopeScale:slope_scale clamp:clamp];
+		if (RenderStateChanged(CurrentRenderState().bias, std::array<float, 3>{depth_bias,slope_scale,clamp},RenderCacheGroup::Bias))
+			[encoder setDepthBias:depth_bias slopeScale:slope_scale clamp:clamp];
 	}
 }
 
 void MetalDrawExecutor::SetStencilReferences(uint32_t front, uint32_t back) {
 	id<MTLRenderCommandEncoder> encoder = MetalContext::Instance().GetActiveRenderEncoder();
 	if (encoder) {
-		[encoder setStencilFrontReferenceValue:front backReferenceValue:back];
+		if (RenderStateChanged(CurrentRenderState().stencil, std::array<uint32_t, 2>{front,back},RenderCacheGroup::Stencil))
+			[encoder setStencilFrontReferenceValue:front backReferenceValue:back];
 	}
 }
 
 void MetalDrawExecutor::SetStencilReference(uint32_t ref) {
 	id<MTLRenderCommandEncoder> encoder = MetalContext::Instance().GetActiveRenderEncoder();
 	if (encoder) {
-		[encoder setStencilReferenceValue:ref];
+		if (RenderStateChanged(CurrentRenderState().stencil, std::array<uint32_t, 2>{ref,ref},RenderCacheGroup::Stencil))
+			[encoder setStencilReferenceValue:ref];
 	}
 }
 
 void MetalDrawExecutor::SetBlendColor(float r, float g, float b, float a) {
 	id<MTLRenderCommandEncoder> encoder = MetalContext::Instance().GetActiveRenderEncoder();
 	if (encoder) {
-		[encoder setBlendColorRed:r green:g blue:b alpha:a];
+		if (RenderStateChanged(CurrentRenderState().blend, std::array<float, 4>{r,g,b,a},RenderCacheGroup::Blend))
+			[encoder setBlendColorRed:r green:g blue:b alpha:a];
 	}
 }
 
@@ -380,6 +472,19 @@ void MetalDrawExecutor::SetComputeBytes(const void* bytes, size_t length, uint32
 
 void MetalDrawExecutor::UseResource(id<MTLResource> resource, MTLResourceUsage usage) {
 	if (!resource) return;
+    static const bool memo_enabled=KYTY_ENV("KYTY_METAL_FAST_RESIDENCY")!=nullptr;
+    if(memo_enabled) {
+        // Cache collisions and thread switches only repeat declarations.
+        static thread_local ResidencyMemo<> memo;
+        auto& ctx=MetalContext::Instance();const auto serial=ctx.EncoderSerial();
+        const auto key=reinterpret_cast<uintptr_t>((__bridge void*)resource);
+        if(memo.Contains(serial,key,static_cast<uint32_t>(usage)))return;
+        auto render=ctx.GetActiveRenderEncoder();auto compute=ctx.GetActiveComputeEncoder();
+        if(render)[render useResource:resource usage:usage stages:MTLRenderStageVertex|MTLRenderStageFragment|MTLRenderStageMesh];
+        if(compute)[compute useResource:resource usage:usage];
+        if(render || compute)memo.Record(serial,key,static_cast<uint32_t>(usage));
+        return;
+    }
 	// Residency declared on an encoder lasts for the whole encoder, and every draw used to declare all the buffers and textures it
 	// binds again (hundreds per draw, the same guest-memory chunks over and over; with the GPU capture layer each call is far dearer).
 	// Declare a resource once per encoder per usage.
@@ -629,7 +734,7 @@ static bool SplitOpsActive() {
 static void SplitOp(uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tx, uint32_t ty, uint32_t tz) {
 	char extra[96];
 	std::snprintf(extra, sizeof(extra), "groups=%ux%ux%u threads=%ux%ux%u; ", gx, gy, gz, tx, ty, tz);
-	if (GpuTimeOn() && s_cb_ops.size() < 16000) s_cb_ops += extra;
+	if ((GpuTimeOn() || WatchdogOpsOn()) && s_cb_ops.size() < 16000) s_cb_ops += extra;
 	MetalContext::Instance().CommitCommandBuffer(false);
 }
 

@@ -1,5 +1,6 @@
 #include "common/assert.h"
 #include "graphics/shader/recompiler/frontend/translate/Translator.h"
+#include "graphics/shader/recompiler/ir/Waitcnt.h"
 
 namespace Libs::Graphics::ShaderRecompiler::Frontend {
 namespace {
@@ -181,8 +182,21 @@ void Translator::EmitControlNop() {
 	ir.Emit(IR::ValueOpcode::ControlNop);
 }
 
-void Translator::EmitWaitcnt() {
-	ir.Emit(IR::ValueOpcode::Waitcnt);
+void Translator::EmitWaitcnt(const Decoder::Instruction& inst) {
+    IR::WaitcntFlags flags{.raw = inst.raw[0]};
+    if (inst.family == Decoder::Family::SOPP) {
+        if (inst.opcode_id == 0x0cu) flags.kind = IR::WaitcntKind::Compound;
+        else if (inst.opcode_id == 0x23u) flags.kind = IR::WaitcntKind::Depctr;
+    } else if (inst.family == Decoder::Family::SOPK) {
+        switch (inst.opcode_id) {
+            case 0x17u: flags.kind = IR::WaitcntKind::Vs; break;
+            case 0x18u: flags.kind = IR::WaitcntKind::Vm; break;
+            case 0x19u: flags.kind = IR::WaitcntKind::Exp; break;
+            case 0x1au: flags.kind = IR::WaitcntKind::Lgkm; break;
+            default: break;
+        }
+    }
+    ir.Emit(IR::ValueOpcode::Waitcnt, {}, flags);
 }
 
 void Translator::S_BARRIER() {

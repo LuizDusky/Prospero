@@ -8,7 +8,7 @@ enum class FlatSrtAction { Reference, Compare, Candidate };
 
 inline FlatSrtAction ChooseFlatSrtAction(ShaderRecompiler::IR::DescriptorEvaluationMode mode,
                                         bool has_recipes, bool verified, uint64_t checks,
-                                        uint64_t sequence, bool rejected) {
+                                        uint64_t sequence, bool rejected, uint64_t verified_mask=511u) {
 	using ShaderRecompiler::IR::DescriptorEvaluationMode;
 	if (rejected || mode == DescriptorEvaluationMode::Off) return FlatSrtAction::Reference;
 	if (mode == DescriptorEvaluationMode::Shadow) {
@@ -17,7 +17,7 @@ inline FlatSrtAction ChooseFlatSrtAction(ShaderRecompiler::IR::DescriptorEvaluat
 	}
 	if (!has_recipes) return FlatSrtAction::Reference;
 	if (checks == 0 || (!verified && (sequence & 63u) == 0) ||
-	    (verified && (sequence & 511u) == 0)) return FlatSrtAction::Compare;
+	    (verified && (sequence & verified_mask) == 0)) return FlatSrtAction::Compare;
 	return verified ? FlatSrtAction::Candidate : FlatSrtAction::Reference;
 }
 

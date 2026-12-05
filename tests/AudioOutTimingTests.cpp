@@ -22,24 +22,35 @@ struct Stream {
 	SDL_AudioSpec spec;
 	uint64_t      frames = 0; // Millionths of a frame retain exact simulated consumption.
 	uint64_t      updated;
+	uint64_t      period_progress = 0;
+	bool          playing = false;
 };
 
 uint64_t                             now       = 1000000;
-uint32_t                             oversleep = 0, processing = 0;
+uint32_t                             oversleep = 0, processing = 0, device_period_frames = 0;
 std::vector<uint32_t>                sleeps;
 std::vector<std::unique_ptr<Stream>> streams;
 bool                                 fail_open = false, fail_put = false, stalled = false;
 bool                                 pad_connected = false, pad_bluetooth = false;
 uint64_t                             pad_queue_us = 0;
-int                                  clears = 0;
+int                                  clears = 0, underruns = 0;
 
 Stream& GetStream(SDL_AudioStream* stream) {
 	return *reinterpret_cast<Stream*>(stream);
 }
 
 void Drain(Stream& stream) {
-	if (!stalled) {
-		const auto consumed = (now - stream.updated) * stream.spec.freq;
+	if (!stalled && stream.playing) {
+		auto consumed = (now - stream.updated) * stream.spec.freq;
+		if (device_period_frames != 0) {
+			const auto period = uint64_t {device_period_frames} * 1000000;
+			consumed += stream.period_progress;
+			stream.period_progress = consumed % period;
+			consumed -= stream.period_progress;
+			if (consumed > stream.frames) {
+				underruns++;
+			}
+		}
 		stream.frames -= std::min(stream.frames, consumed);
 	}
 	stream.updated = now;
@@ -51,7 +62,17 @@ bool InitSubSystem(SDL_InitFlags) {
 	return true;
 }
 void QuitSubSystem(SDL_InitFlags) {}
-bool ResumeAudioStreamDevice(SDL_AudioStream*) {
+bool ResumeAudioStreamDevice(SDL_AudioStream* stream) {
+	auto& state = GetStream(stream);
+	Drain(state);
+	state.playing = true;
+	return true;
+}
+bool PauseAudioStreamDevice(SDL_AudioStream* stream) {
+	auto& state = GetStream(stream);
+	Drain(state);
+	state.playing = false;
+	state.period_progress = 0;
 	return true;
 }
 
@@ -116,6 +137,7 @@ public:
 #define SDL_QuitSubSystem           Fake::QuitSubSystem
 #define SDL_OpenAudioDeviceStream   Fake::OpenAudioDeviceStream
 #define SDL_ResumeAudioStreamDevice Fake::ResumeAudioStreamDevice
+#define SDL_PauseAudioStreamDevice  Fake::PauseAudioStreamDevice
 #define SDL_DestroyAudioStream      Fake::DestroyAudioStream
 #define SDL_GetAudioStreamQueued    Fake::GetAudioStreamQueued
 #define SDL_PutAudioStreamData      Fake::PutAudioStreamData
@@ -126,6 +148,7 @@ public:
 #undef SDL_QuitSubSystem
 #undef SDL_OpenAudioDeviceStream
 #undef SDL_ResumeAudioStreamDevice
+#undef SDL_PauseAudioStreamDevice
 #undef SDL_DestroyAudioStream
 #undef SDL_GetAudioStreamQueued
 #undef SDL_PutAudioStreamData
@@ -176,8 +199,8 @@ struct Fixture {
 	Fixture() {
 		Check(streams.empty(), "stream leaked between tests");
 		now        = 1000000;
-		processing = oversleep = 0;
-		clears                 = 0;
+		processing = oversleep = device_period_frames = 0;
+		clears = underruns = 0;
 		fail_open = fail_put = stalled = false;
 		pad_connected = pad_bluetooth = false;
 		pad_queue_us = 0;
@@ -227,6 +250,21 @@ void TestPrimingAndSteadyCadence() {
 	      "processing, sleep overshoot, or fractional periods accumulated timing drift");
 }
 
+void TestGuestCadenceWithBatchedDeviceRequests() {
+	Fixture f;
+	device_period_frames = 1024;
+	const auto port = f.Open(256);
+	f.Prime(port);
+
+	for (int i = 0; i < 300; i++) {
+		const auto before = now;
+		f.Output(port);
+		Check(now - before >= 5333 && now - before <= 5334,
+		      "hardware requests paced guest audio in bursts");
+	}
+	Check(underruns == 0, "batched device requests exhausted primed audio");
+}
+
 void TestUnderrunAndStalledQueueRecovery() {
 	Fixture    f;
 	const auto port = f.Open();
@@ -236,7 +274,7 @@ void TestUnderrunAndStalledQueueRecovery() {
 
 	// A stopped device must clear its stale queue and restart priming, not catch up old deadlines.
 	stalled = true;
-	for (int i = 0; i < 3 && clears == 0; i++) {
+	for (int i = 0; i < 17 && clears == 0; i++) {
 		f.Output(port);
 	}
 	Check(clears == 1, "stalled playback queue was not cleared");
@@ -390,6 +428,7 @@ void TestZeroOutputFrequency() {
 
 int main() {
 	TestPrimingAndSteadyCadence();
+	TestGuestCadenceWithBatchedDeviceRequests();
 	TestUnderrunAndStalledQueueRecovery();
 	TestFallbackClockAndLongGap();
 	TestAsyncDoesNotAccumulateDeadlines();

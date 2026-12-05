@@ -628,6 +628,13 @@ private:
 		if (memory == nullptr) return;
 		const auto offset = inst->Arg(1).Resolve();
 		if (!offset.IsImmediate() || offset.GetType() != Type::U32) return;
+        // A constant byte offset does not make a GPU-selected base address uniform
+        // across the dispatch. In particular, lane spills and loop-carried scalar
+        // pointers can feed another scalar load without feeding any host descriptor.
+        // Leave such reads in the shader; descriptor collection still rejects a
+        // genuinely unsupported dynamic image/buffer descriptor.
+        uint32_t bad_word = 0;
+        if (!ValidateSource(source, bad_word)) return;
 		m_scalar_reads.push_back(inst);
 	}
 
@@ -771,7 +778,7 @@ private:
 				const auto& b = *descriptor.indirect_image;
 				if (a.material_source != b.material_source || a.table_source != b.table_source ||
 				    a.selector_stride != b.selector_stride || a.selector_offset != b.selector_offset ||
-				    a.table_offset != b.table_offset || a.sources != b.sources ||
+				    a.table_offset != b.table_offset || a.direct_record_stride != b.direct_record_stride || a.sources != b.sources ||
 				    !EquivalentValue(m_program, a.key_count, b.key_count) ||
 				    a.selector_mask.IsEmpty() != b.selector_mask.IsEmpty() ||
 				    (!a.selector_mask.IsEmpty() &&
@@ -1311,9 +1318,9 @@ private:
 		return true;
 	}
 
-	Value BoundedLoopCount(Value key, const Block* use) const {
+	Value BoundedLoopCount(Value key, const Block* use, bool direct_record=false) const {
 		const auto* phi = key.Resolve().TryInstruction();
-		if (m_shader_writes || phi == nullptr || phi->GetOpcode() != ValueOpcode::Phi ||
+		if ((!direct_record && m_shader_writes) || phi == nullptr || phi->GetOpcode() != ValueOpcode::Phi ||
 		    phi->GetType() != Type::U32 || phi->NumArgs() != 2u ||
 		    m_program.blocks.size() != m_program.block_info.size()) return {};
 		const Block* increment_block = nullptr;
@@ -1322,7 +1329,9 @@ private:
 			const auto* step = phi->Arg(initial ^ 1u).Resolve().TryInstruction();
 			if (!zero.IsImmediate() || zero.GetType() != Type::U32 || zero.U32() != 0u ||
 			    step == nullptr || step->GetOpcode() != ValueOpcode::IAdd32 ||
-			    step->Parent() != phi->PhiBlock(initial ^ 1u)) continue;
+			    (step->Parent() != phi->PhiBlock(initial ^ 1u) &&
+                 (!direct_record || phi->PhiBlock(initial ^ 1u)->ImmPredecessors().size()!=1u ||
+                  phi->PhiBlock(initial ^ 1u)->ImmPredecessors()[0]!=step->Parent()))) continue;
 			uint32_t increment = 0;
 			if ((step->Arg(0).Resolve() == key &&
 			     ImmediateU32(step->Arg(1), increment) && increment == 1u) ||
@@ -1350,7 +1359,8 @@ private:
 		};
 		for (const auto& use_of_key: phi->Uses()) {
 			const auto* compare = use_of_key.user;
-			if (compare->GetOpcode() != ValueOpcode::SLessThan32 || use_of_key.operand != 0u ||
+			if ((compare->GetOpcode() != ValueOpcode::SLessThan32 &&
+                 !(direct_record && compare->GetOpcode()==ValueOpcode::ULessThan32)) || use_of_key.operand != 0u ||
 			    !ValidateRuntimeValue(m_program, compare->Arg(1))) continue;
 			if (!guarded_on_entry(use, [&](const EdgePredicate& edge) {
 				return edge.positive && Implies(edge.condition, Value(use_of_key.user));
@@ -1364,6 +1374,101 @@ private:
 		}
 		return {};
 	}
+
+    // Masked lane selector followed by subtraction of one, used for
+    // one-based material IDs. Prove the active lane's selects before looking
+    // through them. The zero ID gives UINT_MAX, which is an out-of-range
+    // scalar-buffer read, not a texture-table entry.
+    Value MaskedRecordCount(Value key) const {
+        const auto* lane=key.Resolve().TryInstruction();
+        if(!lane || lane->GetOpcode()!=ValueOpcode::ReadFirstLane || lane->NumArgs()!=2 ||
+           !HasActiveLane(lane->Arg(1),lane->Parent()))return {};
+        auto guard=lane->Arg(1).Resolve();
+        const auto* phi=guard.TryInstruction();
+        if(phi && phi->GetOpcode()==ValueOpcode::Phi && phi->GetType()==Type::U1 && phi->NumArgs()==2) {
+            for(unsigned i=0;i<2;++i)if(Implies(phi->Arg(i^1u),guard)){guard=phi->Arg(i).Resolve();break;}
+        }
+        const auto unwrap=[&](Value value) {
+            for(unsigned depth=0;depth<16;++depth) {
+                value=value.Resolve();
+                const auto* select=value.TryInstruction();
+                if(!select || select->GetOpcode()!=ValueOpcode::SelectU32 || select->NumArgs()!=3 ||
+                   !Implies(guard,select->Arg(0)))break;
+                value=select->Arg(1);
+            }
+            return value.Resolve();
+        };
+        const auto* add=unwrap(lane->Arg(0)).TryInstruction();
+        uint32_t minus_one;
+        if(!add || add->GetOpcode()!=ValueOpcode::IAdd32 || add->NumArgs()!=2)return {};
+        Value masked;
+        if(ImmediateU32(add->Arg(0),minus_one) && minus_one==UINT32_MAX)masked=add->Arg(1);
+        else if(ImmediateU32(add->Arg(1),minus_one) && minus_one==UINT32_MAX)masked=add->Arg(0);
+        else return {};
+        const auto* mask=unwrap(masked).TryInstruction();
+        uint32_t bits;
+        if(!mask || mask->GetOpcode()!=ValueOpcode::BitwiseAnd32 || mask->NumArgs()!=2 ||
+           (!ImmediateU32(mask->Arg(0),bits) && !ImmediateU32(mask->Arg(1),bits)) ||
+           bits==0 || bits>255 || (bits&(bits+1u)))return {};
+        return Value(bits);
+    }
+
+    bool TryMakeStridedImage(Inst& handle,IndirectImagePlan& plan) {
+        if(m_program.stage!=ShaderType::Compute || handle.GetOpcode()!=ValueOpcode::GetImageResource || handle.NumArgs()!=8)return false;
+        // Only sampling is lowered through the existing indirect-image ABI.
+        if(handle.Uses().empty() || !std::ranges::all_of(handle.Uses(),[](const Use& use){
+            return use.operand==0 && use.user->GetOpcode()==ValueOpcode::ImageSampleRaw;
+        }))return false;
+
+        const Inst* table=nullptr;
+        Value key;
+        uint32_t stride=0,offset=0;
+        for(uint32_t i=0;i<8;++i) {
+            auto* read=handle.Arg(i).Resolve().TryInstruction();
+            uint32_t mi=0;
+            const auto* mem=read?ScalarReadMemory(*read,mi):nullptr;
+            if(!mem || mem->kind!=ResourceKind::ScalarBuffer || mem->formatted || mem->typed ||
+               (mem->offset&3u) || !MemoryIndexBelongsTo(mi,*read))return false;
+            const auto* current=read->Arg(0).Resolve().TryInstruction();
+            const auto* mul=read->Arg(1).Resolve().TryInstruction();
+            uint32_t step=0;Value index;
+            if(!current || current->GetOpcode()!=ValueOpcode::GetBufferResource ||
+               !mul || mul->GetOpcode()!=ValueOpcode::IMul32 || mul->NumArgs()!=2)return false;
+            if(ImmediateU32(mul->Arg(0),step))index=mul->Arg(1).Resolve();
+            else if(ImmediateU32(mul->Arg(1),step))index=mul->Arg(0).Resolve();
+            else return false;
+            if(step<32 || step>0x3fffu || (step&3u) || index.GetType()!=Type::U32)return false;
+            if(i==0){table=current;key=index;stride=step;offset=mem->offset;}
+            else if(step!=stride || mem->offset!=uint64_t(offset)+4u*i ||
+                    !EquivalentValue(m_program,Value(table),Value(current)) ||
+                    !EquivalentValue(m_program,key,index))return false;
+            const std::array<const Inst*,1> users{&handle};
+            if(!UsesOnly(*read,users))return false;
+            plan.reads[i]=read;plan.memory[i]=mi;
+        }
+        if(offset>stride-32u)return false;
+        DescriptorSource source;
+        if(!MakeRuntimeTableSource(*plan.reads[0],source)||source.dword_count!=4)return false;
+        // All table reads and the loop bound must be checked against the same
+        // materialized V#. Direct images keep the live record index in IR.
+        auto count=MaskedRecordCount(key);
+        if(count.IsEmpty()) {
+            count=BoundedLoopCount(key,handle.Parent(),true);
+            if(count.IsEmpty() || !EquivalentValue(m_program,count,source.dwords[2]))return false;
+        }
+        DescriptorSource::IndirectImage direct;
+        direct.direct_record_stride=stride;
+        direct.table_offset=offset;
+        direct.table_source=InternSource(source);
+        direct.key_count=count;
+        DescriptorSource image_source;
+        image_source.dword_count=8;
+        image_source.dwords.fill(Value(0u));
+        std::copy_n(source.dwords.begin(),4,image_source.dwords.begin()+4);
+        image_source.indirect_image=direct;
+        plan.handle=&handle;plan.key=key;plan.source=InternSource(image_source);plan.roots=image_source.dwords;
+        return true;
+    }
 
 	bool TryMakeIndirectImage(Inst& handle, IndirectImagePlan& plan) {
 		if (handle.GetOpcode() != ValueOpcode::GetImageResource || handle.NumArgs() != 8u) {
@@ -1658,7 +1763,7 @@ private:
 					continue;
 				}
 				IndirectImagePlan plan;
-				if (TryMakeIndirectImage(*handle, plan) || TryMakeFiniteImage(*handle, plan)) {
+				if (TryMakeIndirectImage(*handle, plan) || TryMakeStridedImage(*handle, plan) || TryMakeFiniteImage(*handle, plan)) {
 					m_indirect_images.push_back(std::move(plan));
 				}
 			}
@@ -1871,10 +1976,13 @@ private:
 		if (buffer != BufferAccess::None) {
 			if (!GetHandle(inst.Arg(0), ValueOpcode::GetBufferResource, 4, flags.pc,
 			               memory.resource * 4u, handle, source)) {
-				if (memory.kind != ResourceKind::Buffer || !memory.SupportsIndirectBufferLoad(op)) {
+                const bool scalar_read = memory.kind == ResourceKind::ScalarBuffer &&
+                    op == ValueOpcode::ReadConstBuffer && memory.data_bits == 32u &&
+                    !memory.formatted && !memory.typed;
+                if (!scalar_read && (memory.kind != ResourceKind::Buffer || !memory.SupportsIndirectBufferLoad(op))) {
 					Fail(flags.pc,
 					     "buffer descriptor is not a valid runtime value; GPU-selected access "
-					     "requires a raw DWORD x2/x3/x4 load");
+					     "requires a scalar DWORD or raw DWORD x2/x3/x4 load");
 				}
 				m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
 				m_info.uses_dma                         = true;

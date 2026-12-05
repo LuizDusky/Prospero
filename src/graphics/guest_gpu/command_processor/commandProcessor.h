@@ -4,6 +4,9 @@
 #include "common/assert.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/command_processor/pm4RootSnapshot.h"
+#include "graphics/guest_gpu/command_processor/pm4PreparePool.h"
+#include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
+#include "graphics/guest_gpu/command_processor/pm4WaitRetry.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
@@ -40,6 +43,13 @@ private:
         std::array<uint32_t,14> parent{};
     };
     Pm4RootSnapshot m_root_snapshot;
+    using RootPreparePool=Pm4PreparePool<cp_op_parser_func_t>;
+    std::shared_ptr<RootPreparePool::Job> m_root_prepare;
+    // CP alone updates usage counters. The worker only publishes immutable data.
+    bool m_prepare_used=false;
+    // Non-owning identity of a live graphics root; workers only own a copy.
+    const uint32_t* m_prepare_live_base=nullptr;
+
     TraceEntry m_submitted{};
     TraceEntry m_initial_fetch{};
     std::array<TraceEntry,16> m_indirect_history{};
@@ -51,6 +61,7 @@ private:
 	struct BufferCursor {
 		std::span<const uint32_t> commands;
 		uint32_t                  offset_dw = 0;
+        size_t prepared_hint=0;
 	};
 
 	std::vector<BufferCursor> m_buffer_stack;
@@ -157,7 +168,7 @@ public:
 	void SetFlip(const FlipInfo& flip) { m_flip = flip; }
 
 	[[nodiscard]] uint64_t GetSubmitId() const { return m_submit_id; }
-	void                   SetSubmitId(uint64_t submit_id) { m_submit_id = submit_id; }
+	void                   SetSubmitId(uint64_t submit_id) { m_submit_id = submit_id; m_wait_retry.Clear(); }
 	[[nodiscard]] bool     IsAsyncComputeQueue() const { return m_interrupt_event_id >= 0x20; }
 
 private:
@@ -194,6 +205,7 @@ private:
 
 	FlipInfo  m_flip;
 	const int m_interrupt_event_id;
+	Pm4WaitRetry m_wait_retry;
 	uint64_t  m_submit_id                   = 0;
 	uint64_t  m_synthetic_occlusion_counter = 0;
 	bool      m_predicate_skip              = false;

@@ -70,14 +70,14 @@ size_t DefaultCompileThreadCount() {
 	if (const char* env = KYTY_ENV("KYTY_METAL_COMPILE_THREADS")) {
 		const int parsed = std::atoi(env);
 		if (parsed > 0) {
-			return static_cast<size_t>(std::clamp(parsed, 1, 16));
+			return static_cast<size_t>(std::clamp(parsed, 1, 64));
 		}
 	}
 	const unsigned hw = std::thread::hardware_concurrency();
 	if (hw == 0) {
 		return 2;
 	}
-	return static_cast<size_t>(std::clamp(hw / 2u, 2u, 6u));
+	return static_cast<size_t>(std::clamp(hw, 1u, 64u));
 }
 
 bool EnsureJournalHeader(std::FILE* file) {
@@ -110,6 +110,7 @@ void MetalCompilePool::Start(size_t worker_count) {
 	}
 	m_stopping        = false;
 	const size_t n    = worker_count > 0 ? worker_count : DefaultCompileThreadCount();
+    std::fprintf(stderr,"[MetalCompilePool] workers=%zu\n",n);
 	m_workers.reserve(n);
 	for (size_t i = 0; i < n; ++i) {
 		m_workers.emplace_back([this]() { WorkerLoop(); });
@@ -149,6 +150,7 @@ void MetalCompilePool::Enqueue(std::function<void()> task) {
 		if (m_workers.empty()) {
 			m_stopping     = false;
 			const size_t n = DefaultCompileThreadCount();
+            std::fprintf(stderr,"[MetalCompilePool] workers=%zu\n",n);
 			m_workers.reserve(n);
 			for (size_t i = 0; i < n; ++i) {
 				m_workers.emplace_back([this]() { WorkerLoop(); });

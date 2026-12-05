@@ -898,6 +898,7 @@ void IncludeInstructionVectorRegisters(const Decoder::Instruction& inst, uint32_
 		case Decoder::Opcode::V_MUL_F64:
 		case Decoder::Opcode::V_MIN_F64:
 		case Decoder::Opcode::V_MAX_F64: include_vector(inst.src1, 2u); [[fallthrough]];
+		case Decoder::Opcode::V_TRUNC_F64:
 		case Decoder::Opcode::V_RCP_F64: include_vector(inst.dst, 2u); [[fallthrough]];
 		case Decoder::Opcode::V_CVT_F32_F64: include_vector(inst.src0, 2u); break;
 		case Decoder::Opcode::V_CMP_EQ_F64:
@@ -1124,7 +1125,9 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				if (cs->group_id[index]) {
 					entry_ir.SetScalarReg(
 					    static_cast<IR::ScalarReg>(cs->workgroup_register + reg_offset++),
-					    builtin(IR::StageInputKind::WorkgroupId, index));
+                        index==2u && cs->fixed_group_z!=UINT32_MAX
+                            ? IR::U32(IR::Value(cs->fixed_group_z))
+                            : builtin(IR::StageInputKind::WorkgroupId,index));
 				}
 			}
 			if (cs->tg_size_en) {

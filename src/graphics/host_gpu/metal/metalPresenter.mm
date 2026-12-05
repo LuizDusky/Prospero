@@ -437,8 +437,7 @@ bool MetalPresenter::PresentTexture(void* texture) {
 						[blit endEncoding];
 					}
 				}
-				KytyWatchCommandBuffer(dump_cb, "metalPresenter.mm:dump_cb#1");
-				[dump_cb commit];
+				KytyCommitTrackedCommandBuffer(dump_cb, "metalPresenter.mm:dump_cb#1");
 				[dump_cb waitUntilCompleted];
 
 				FILE* f = std::fopen(dump_path, "wb");
@@ -468,16 +467,15 @@ bool MetalPresenter::PresentTexture(void* texture) {
 		pass.colorAttachments[0].storeAction = MTLStoreActionStore;
 
 		id<MTLRenderCommandEncoder> enc = [cmd_buf renderCommandEncoderWithDescriptor:pass];
-		if (enc) {
-			[enc setRenderPipelineState:m_impl->blit_tex_pipeline];
-			[enc setFragmentTexture:src_tex atIndex:0];
-			[enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
-			[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-			[enc endEncoding];
-		}
+		if (!enc) return false;
+		[enc setRenderPipelineState:m_impl->blit_tex_pipeline];
+		[enc setFragmentTexture:src_tex atIndex:0];
+		[enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+		[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[enc endEncoding];
 
 		[cmd_buf presentDrawable:drawable];
-		[cmd_buf commit];
+		KytyCommitTrackedCommandBuffer(cmd_buf, "MetalPresenter::PresentTexture");
 		return true;
 	}
 }
@@ -512,8 +510,7 @@ bool MetalPresenter::DumpTextureToPpm(void* texture, const char* path) {
 			         sourceSize:MTLSizeMake(src.width, src.height, 1) toTexture:flat destinationSlice:0
 			         destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
 			[bl endEncoding];
-			KytyWatchCommandBuffer(sb, "metalPresenter.mm:sb#2");
-			[sb commit];
+			KytyCommitTrackedCommandBuffer(sb, "metalPresenter.mm:sb#2");
 			[sb waitUntilCompleted];
 			std::fprintf(stderr, "[DumpTex] 3D source %lux%lux%lu slice %lu copied\n", (unsigned long)src.width,
 			             (unsigned long)src.height, (unsigned long)src.depth, (unsigned long)slice);
@@ -573,8 +570,7 @@ bool MetalPresenter::DumpTextureToPpm(void* texture, const char* path) {
 			     destinationBytesPerImage:row_bytes * height];
 			[blit endEncoding];
 		}
-		KytyWatchCommandBuffer(cmd, "metalPresenter.mm:cmd#3");
-		[cmd commit];
+		KytyCommitTrackedCommandBuffer(cmd, "metalPresenter.mm:cmd#3");
 		[cmd waitUntilCompleted];
 
 		FILE* f = std::fopen(path, "wb");
@@ -653,7 +649,7 @@ bool MetalPresenter::PresentFrame(const void* guest_vaddr, uint32_t width, uint3
 			id<MTLRenderCommandEncoder> enc = [cmd_buf renderCommandEncoderWithDescriptor:pass];
 			if (enc) [enc endEncoding];
 			[cmd_buf presentDrawable:drawable];
-			[cmd_buf commit];
+			KytyCommitTrackedCommandBuffer(cmd_buf, "MetalPresenter::PresentBlack");
 			return true;
 		}
 
@@ -719,7 +715,7 @@ bool MetalPresenter::PresentFrame(const void* guest_vaddr, uint32_t width, uint3
 		}
 
 		[cmd_buf presentDrawable:drawable];
-		[cmd_buf commit];
+		KytyCommitTrackedCommandBuffer(cmd_buf, "MetalPresenter::PresentBuffer");
 		return true;
 	}
 }

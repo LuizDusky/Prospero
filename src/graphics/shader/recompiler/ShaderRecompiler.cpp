@@ -13,6 +13,7 @@
 #include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
+#include "graphics/shader/recompiler/ir/passes/MetalDeviceCoherence.h"
 #include "graphics/shader/recompiler/ir/passes/ReadLaneElimination.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
@@ -591,6 +592,8 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 	IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
 	IR::ResolveControlFlowIdentities(ir);
 	IR::RemoveIdentities(ir.blocks);
+    const bool device_protocol_loop = options.metal_device_coherence && !cfg.back_edges.empty();
+    if (device_protocol_loop) IR::PreserveMetalDeviceWaits(ir, true);
 	IR::EliminateDeadCode(ir.blocks);
 	const auto read_lane_stats = IR::EliminateReadLane(ir, ir.wave_size);
 	if (read_lane_stats.remaining_reads != 0 || read_lane_stats.undefined_path_reads != 0) {
@@ -608,6 +611,8 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 		IR::RemoveIdentities(ir.blocks);
 		IR::EliminateDeadCode(ir.blocks);
 	}
+    if (device_protocol_loop && !IR::PreserveMetalDeviceWaits(ir, true))
+        IR::EliminateDeadCode(ir.blocks);
 	LowerTessellationMemory(ir, options);
 	std::string cfg_dump;
 	if (options.dump_ir) {
@@ -617,7 +622,15 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 			     MakeIrDump(cfg_dump, ir).c_str());
 		}
 	}
+    if(const char* path=std::getenv("KYTY_IR_PRETRACK_PATH")) {
+        const auto dump=MakeIrDump(CFG::GraphToString(cfg),ir);
+        if(auto* f=std::fopen(path,"w")){std::fwrite(dump.data(),1,dump.size(),f);std::fclose(f);}
+    }
 	IR::TrackResources(ir, decoded, native_cfg);
+    // Resource tracking may remove descriptor-only reads. Do not let a dead
+    // protocol disable uniform-fill detection in the extracted resource plan.
+    if (device_protocol_loop && !IR::PreserveMetalDeviceWaits(ir, true))
+        IR::EliminateDeadCode(ir.blocks);
 	TranslateResult result;
 	result.program = std::move(ir);
 	if (options.dump_ir) {
@@ -627,11 +640,8 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 	return result;
 }
 
-CompileResult CompileProgram(TranslateResult translated, const CompileOptions& options,
-                             const IR::ResourceSpecialization& specialization,
-                             uint32_t                          push_data_start_dword) {
-	const auto emit_begin = std::chrono::steady_clock::now();
-	auto&      ir         = translated.program;
+void PrepareProgramForEmission(IR::Program& ir,const CompileOptions& options,
+    const IR::ResourceSpecialization& specialization,uint32_t push_data_start_dword) {
 	IR::ApplyResourceSpecialization(ir, specialization);
 	// The resource plan owns host descriptor evaluation now. Keep only dependencies consumed
 	// by GPU memory operations; bound descriptor dwords must not retain shader instructions.
@@ -669,6 +679,24 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 
 	IR::CollectShaderInfo(ir, options.input_info);
 	IR::AllocateBindings(ir, push_data_start_dword);
+    if (IR::HasMetalDeviceWaits(ir)) {
+        const char* reason = IR::MetalDeviceCoherenceUnsupportedReason(ir);
+        if (reason != nullptr) {
+            IR::ClearMetalDeviceWaits(ir);
+            IR::EliminateDeadCode(ir.blocks);
+        }
+        std::fprintf(stderr, "[MslDeviceCoherence] guest=%016" PRIx64 " enabled=%u reason=%s\n",
+                     ir.shader_hash, reason == nullptr ? 1u : 0u,
+                     reason == nullptr ? "raw32-device-protocol" : reason);
+    }
+}
+
+CompileResult CompileProgram(TranslateResult translated, const CompileOptions& options,
+                             const IR::ResourceSpecialization& specialization,
+                             uint32_t                          push_data_start_dword) {
+	const auto emit_begin = std::chrono::steady_clock::now();
+	auto&      ir         = translated.program;
+    PrepareProgramForEmission(ir,options,specialization,push_data_start_dword);
 	std::string ir_dump;
 	if (options.dump_ir) {
 		ir_dump = MakeIrDump(translated.cfg_dump, ir);

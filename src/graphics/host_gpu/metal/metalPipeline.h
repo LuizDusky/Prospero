@@ -108,6 +108,8 @@ struct MetalRenderPipelineKey {
 	uint32_t                                       sample_count    = 1;
 	uint32_t                                       primitive_type  = 0;
 	uint32_t                                       mesh_threads    = 0;
+    uint32_t                                       tess_topology=3;
+    uint32_t                                       tess_partitioning=2;
 
 	bool operator==(const MetalRenderPipelineKey& other) const noexcept;
 };
@@ -166,6 +168,15 @@ public:
 	    const MetalRenderPipelineKey& key,
 	    void* vertex_function,
 	    void* fragment_function);
+
+    struct PatchPipelines {
+        id<MTLComputePipelineState> ls=nil,hs=nil;
+        id<MTLRenderPipelineState> render=nil;
+    };
+    [[nodiscard]] PatchPipelines GetOrCreatePatchPipelines(
+        uint64_t ls_hash,id<MTLFunction> ls_function,
+        uint64_t hs_hash,id<MTLFunction> hs_function,
+        const MetalRenderPipelineKey& key,id<MTLFunction> tes,id<MTLFunction> ps);
 
 	// Compute pipeline creation
 	[[nodiscard]] id<MTLComputePipelineState> GetOrCreateComputePipeline(
