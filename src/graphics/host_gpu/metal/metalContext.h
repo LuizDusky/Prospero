@@ -23,6 +23,8 @@ namespace Libs::Graphics { struct GuestQueueWake; }
 
 namespace Libs::Graphics::Metal {
 
+void PrintPhysicalSubmitCensus();
+
 struct MetalDeviceCapabilities {
 	std::string device_name;
 	bool        has_unified_memory          = true;
@@ -78,6 +80,34 @@ public:
 	// Grows with every encoder the context starts. Residency declared on an encoder holds for that encoder only, so callers keying a
 	// cache of "already declared" resources on it must drop the cache when this changes.
 	[[nodiscard]] uint64_t EncoderSerial() const noexcept { return m_encoder_serial; }
+    [[nodiscard]] bool HasPendingEncoderFills() const noexcept {return !m_pending_fills.empty();}
+    // Every renderer-side completion callback (including validation,
+    // readback and scratch retirement) excludes this physical CB from
+    // early EOP label publication. Renderer owner only.
+    void RequireHostCompletionForLabelTail() noexcept {m_label_tail_host_required=true;}
+    // Called on the serialized renderer lane after a guest compute dispatch.
+    // Count actual dispatches per physical command buffer, not per encoder or
+    // logical PM4 tick. Reset only when a new physical buffer is acquired.
+    [[nodiscard]] bool GuestComputeBatchFull(uint32_t limit) noexcept {
+        if(!m_current_command_buffer)return false;
+        if(m_guest_compute_dispatches<UINT32_MAX)++m_guest_compute_dispatches;
+        return limit && m_guest_compute_dispatches>=limit;
+    }
+    // Charge real render work to the current physical CB. A patch draw
+    // includes LS, HS, optional readback and factors in addition to TES.
+    // Saturate: an indivisible indirect batch may exceed the soft budget.
+    [[nodiscard]] bool GuestRenderBatchFull(uint32_t limit,uint32_t units) noexcept {
+        if(!m_current_command_buffer)return false;
+        const auto left=UINT32_MAX-m_guest_render_units;
+        m_guest_render_units+=units<left?units:left;
+        return limit && m_guest_render_units>=limit;
+    }
+    // Caller owns the serialized renderer lane. Never create an empty CB
+    // or bypass a pending GPU EOP label/tick merely to overlap compilation.
+    [[nodiscard]] bool HasEncodedGuestWorkForCompile() const noexcept {
+        return m_current_command_buffer && (m_guest_render_units || m_guest_compute_dispatches) &&
+            m_pending_eop_labels.empty();
+    }
 	// A byte fill of guest memory requested while a render pass is open: it runs, in GPU order after that pass, in one blit encoder
 	// when the pass ends, instead of splitting the pass after every draw (hundreds of 1920x1080 load/store round trips per frame).
 	void QueueBlitFill(id buffer, uint64_t offset, uint64_t length, uint8_t value);
@@ -89,9 +119,18 @@ public:
                            const std::shared_ptr<GuestQueueWake>& wake);
 
 	void CommitCommandBuffer(bool wait = false, std::shared_ptr<CompletionTimeline> timeline = {}, uint64_t tick = 0,
-                             QueueCompletionPrefix::Action publication = {});
+                             QueueCompletionPrefix::Action publication = {}, bool chain_safe = false);
 	void WaitUntilIdle();
     [[nodiscard]] bool HasOpenWork();
+    // Owner-only experimental batching: preserve encoder boundary but keep
+    // the physical buffer open. Generation and count are actual work identity.
+    bool KeepComputeRoundOpen(uint64_t& generation,uint32_t& dispatches);
+    bool ComputeRoundExtended(uint64_t generation,uint32_t dispatches);
+    // Observe only the actual chained shared-event arm for this thread's
+    // most recent physical submission and exact logical tick. Never retire
+    // a host tick, fabricate a label, or poll an independent recycled slot.
+    enum class TailPollResult {Unavailable,Timeout,Observed};
+    TailPollResult PollSubmittedLabelTail(uint64_t tick,uint32_t budget_us);
 
 	[[nodiscard]] const MetalDeviceCapabilities& GetCapabilities() const noexcept { return m_capabilities; }
 
@@ -107,12 +146,14 @@ private:
 
 	id<MTLRenderCommandEncoder>  m_active_render_encoder  = nil;
 	id<MTLComputeCommandEncoder> m_active_compute_encoder = nil;
+    id<MTLEvent> m_compute_epoch_event=nil;
 #else
 	id m_device                 = nullptr;
 	id m_command_queue          = nullptr;
 	id m_current_command_buffer = nullptr;
 	id m_active_render_encoder  = nullptr;
 	id m_active_compute_encoder = nullptr;
+    id m_compute_epoch_event=nullptr;
 #endif
 
     std::shared_ptr<InflightBudget> m_inflight_budget;
@@ -134,7 +175,12 @@ private:
     uint64_t m_eop_label_tick = 0;
 
 	uint64_t                     m_encoder_serial = 0;
+    uint64_t m_compute_epoch_value=0;
+    uint64_t m_guest_buffer_generation=0;
+    uint32_t m_guest_compute_dispatches=0;
+    uint32_t m_guest_render_units=0;
 	bool                         m_command_buffer_handed_out = false;
+    bool m_label_tail_host_required=false;
 
 	MetalDeviceCapabilities m_capabilities {};
 	std::mutex              m_mutex;

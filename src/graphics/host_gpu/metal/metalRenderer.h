@@ -90,7 +90,7 @@ public:
 	[[nodiscard]] std::vector<TrackedRenderTarget> GetTrackedRenderTargets() const;
 
 	void Flush(std::shared_ptr<CompletionTimeline> timeline = {}, uint64_t tick = 0,
-               QueueCompletionPrefix::Action publication = {});
+               QueueCompletionPrefix::Action publication = {}, bool chain_safe = false);
     bool TryQueueEopLabelBlit(uint64_t address,uint64_t value,uint32_t size,
                               const std::shared_ptr<CompletionTimeline>& timeline,uint64_t tick,
                               const std::shared_ptr<GuestQueueWake>& wake);

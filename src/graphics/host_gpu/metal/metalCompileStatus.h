@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <chrono>
 
 namespace Libs::Graphics::Metal {
 
@@ -14,6 +15,30 @@ struct CompileCounters {
     std::atomic<uint64_t> failed {0};
 };
 inline CompileCounters g_shader_compiles, g_pipeline_compiles;
+inline std::atomic<uint32_t> g_foreground_compile_requests{0};
+// Sum of request wall times (overlap is possible). Distinguish this from
+// actual GPU idle time. Counts and timings include exact-key gate waits.
+inline std::atomic<uint64_t> g_foreground_compile_count{0},g_foreground_compile_ns{0};
+// Covers a required exact cache miss, including waiting for an already
+// active compiler. Hot cache hits and speculative work bypass this scope.
+class ForegroundCompileScope {
+public:
+    explicit ForegroundCompileScope(bool required=true):active(required){
+        if(active){begin=std::chrono::steady_clock::now();g_foreground_compile_requests.fetch_add(1,std::memory_order_acq_rel);}
+    }
+    ~ForegroundCompileScope(){
+        if(active){
+            g_foreground_compile_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-begin).count(),std::memory_order_relaxed);
+            g_foreground_compile_count.fetch_add(1,std::memory_order_relaxed);
+            g_foreground_compile_requests.fetch_sub(1,std::memory_order_acq_rel);
+        }
+    }
+    ForegroundCompileScope(const ForegroundCompileScope&)=delete;
+    ForegroundCompileScope& operator=(const ForegroundCompileScope&)=delete;
+private:
+    bool active;
+    std::chrono::steady_clock::time_point begin{};
+};
 
 class CompileActivity {
 public:

@@ -3,12 +3,18 @@
 #include "common/logging/log.h"
 #include "graphics/host_gpu/metal/metalEnv.h"
 #include "graphics/host_gpu/metal/metalShader.h"
+#include "graphics/host_gpu/metal/metalCompileStatus.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cstddef>
+#include <type_traits>
 #include <fstream>
+#include <charconv>
+#include <string_view>
+#include <pthread.h>
 #include <sys/sysctl.h>
 #include <xxhash.h>
 
@@ -20,7 +26,8 @@ namespace Libs::Graphics::Metal {
 namespace {
 
 constexpr uint32_t kJournalMagic   = 0x4A54594Bu; // "KYTJ"
-constexpr uint32_t kJournalVersion = 1u;
+constexpr uint32_t kJournalVersion = 2u;
+constexpr size_t kMaxJournalRecords=32768;
 
 enum class JournalRecordKind : uint8_t {
 	Compute = 1,
@@ -48,9 +55,112 @@ struct SerializedRenderRecord {
 	uint32_t                  stencil_format     = 0;
 	uint32_t                  sample_count       = 1;
 	uint32_t                  primitive_type     = 0;
-	uint32_t                  reserved           = 0;
+	uint32_t                  mesh_threads       = 0;
+    uint32_t                  tess_topology       = 3;
+    uint32_t                  tess_partitioning   = 2;
+    uint32_t                  reserved           = 0;
 	SerializedColorAttachment color_targets[8]   = {};
+    uint32_t                  tail_reserved      = 0; // Explicitly occupy v2 ABI tail padding.
 };
+static_assert(sizeof(SerializedColorAttachment)==36);
+static_assert(sizeof(SerializedRenderRecord)==344);
+static_assert(offsetof(SerializedRenderRecord,tail_reserved)==340);
+static_assert(std::has_unique_object_representations_v<SerializedRenderRecord>);
+
+SerializedRenderRecord SerializeRenderKey(const MetalRenderPipelineKey& key) {
+	SerializedRenderRecord rec {};
+	rec.vs_hash            = key.vs_hash;
+	rec.fs_hash            = key.fs_hash;
+	rec.color_target_count = key.color_target_count;
+	rec.depth_format       = static_cast<uint32_t>(key.depth_format);
+	rec.stencil_format     = static_cast<uint32_t>(key.stencil_format);
+	rec.sample_count       = key.sample_count;
+	rec.primitive_type     = key.primitive_type;
+    rec.mesh_threads=key.mesh_threads;rec.tess_topology=key.tess_topology;rec.tess_partitioning=key.tess_partitioning;
+	for (uint32_t i = 0; i < 8u; ++i) {
+		const auto& src      = key.color_targets[i];
+		auto&       dst      = rec.color_targets[i];
+		dst.pixel_format     = static_cast<uint32_t>(src.pixel_format);
+		dst.blending_enabled = src.blending_enabled ? 1u : 0u;
+		dst.write_mask       = static_cast<uint32_t>(src.write_mask);
+		dst.src_rgb          = static_cast<uint32_t>(src.src_rgb);
+		dst.dst_rgb          = static_cast<uint32_t>(src.dst_rgb);
+		dst.rgb_op           = static_cast<uint32_t>(src.rgb_op);
+		dst.src_alpha        = static_cast<uint32_t>(src.src_alpha);
+		dst.dst_alpha        = static_cast<uint32_t>(src.dst_alpha);
+		dst.alpha_op         = static_cast<uint32_t>(src.alpha_op);
+	}
+    return rec;
+}
+uint64_t DemandToken(uint64_t cs) {return XXH3_64bits_withSeed(&cs,sizeof(cs),0x43532d44454d414eull);}
+uint64_t DemandToken(const MetalRenderPipelineKey& key) {
+    auto rec=SerializeRenderKey(key);
+    // Equality ignores inactive attachment slots. Canonicalize them here.
+    for(size_t i=std::min<size_t>(key.color_target_count,8);i<8;++i)rec.color_targets[i]={};
+    return XXH3_64bits_withSeed(&rec,sizeof(rec),0x52502d44454d414eull);
+}
+// Generated offline from exact native capture replays. Only a prewarm
+// hint, never a shader alias or a recorded game demand. Invalid or
+// ambiguous files fail closed. Actual CompileMslToFunction still verifies
+// the complete emitted input digest and exact native key at use.
+std::unordered_map<uint64_t,uint64_t> ReadFragmentPredictions() {
+    const char* path=KYTY_ENV("KYTY_METAL_FRAGMENT_PREDICTIONS");
+    if(!path || !*path)return {};
+    std::error_code ec;const auto bytes=std::filesystem::file_size(path,ec);
+    if(ec || bytes>128*1024)return {};
+    std::ifstream file(path);std::string line;
+    if(!std::getline(file,line) || line!="KYEZ1")return {};
+    std::unordered_map<uint64_t,uint64_t> pairs;
+    auto parse=[](std::string_view v,uint64_t& value){
+        if(v.size()!=16)return false;
+        auto r=std::from_chars(v.data(),v.data()+v.size(),value,16);
+        return r.ec==std::errc{} && r.ptr==v.data()+v.size() && value;
+    };
+    while(std::getline(file,line)) {
+        uint64_t old=0,updated=0;
+        if(line.size()!=33 || line[16]!=' ' ||
+           !parse(std::string_view(line).substr(0,16),old) ||
+           !parse(std::string_view(line).substr(17),updated) ||
+           old==updated || pairs.size()>=2048)return {};
+        auto [it,inserted]=pairs.try_emplace(old,updated);
+        if(!inserted && it->second!=updated)return {};
+    }
+    return pairs;
+}
+
+constexpr uint64_t kDemandMagic=0x31444e4d444b5954ull; // versioned hints, not pipeline identity
+struct DemandRecord {uint64_t token,check;};
+uint64_t DemandChecksum(uint64_t token){return XXH3_64bits_withSeed(&token,sizeof(token),kDemandMagic);}
+std::vector<uint64_t> ReadDemandTrace(const std::filesystem::path& path) {
+    std::vector<uint64_t> result;std::unordered_set<uint64_t> seen;
+    auto* f=std::fopen(path.c_str(),"rb");if(!f)return result;
+    uint64_t magic=0;if(std::fread(&magic,sizeof(magic),1,f)==1 && magic==kDemandMagic) {
+        DemandRecord rec{};size_t records=0;
+        while(records++<kMaxJournalRecords && std::fread(&rec,sizeof(rec),1,f)==1) {
+            if(rec.check!=DemandChecksum(rec.token))break;
+            if(seen.insert(rec.token).second)result.push_back(rec.token);
+        }
+    }
+    std::fclose(f);return result;
+}
+
+// Atomic sidecar replacement; existing checksummed trace remains intact
+// if disk I/O fails. This file only affects speculative ordering.
+bool WriteDemandCoverage(const std::filesystem::path& path,const std::vector<uint64_t>& tokens) {
+    auto tmp=path;tmp+=".tmp";
+    auto* f=std::fopen(tmp.c_str(),"wb");if(!f)return false;
+    bool ok=std::fwrite(&kDemandMagic,sizeof(kDemandMagic),1,f)==1;
+    for(const auto token:tokens) {
+        if(!ok)break;
+        const DemandRecord rec{token,DemandChecksum(token)};
+        ok=std::fwrite(&rec,sizeof(rec),1,f)==1;
+    }
+    if(std::fclose(f)!=0)ok=false;
+    std::error_code ec;
+    if(ok){std::filesystem::rename(tmp,path,ec);ok=!ec;}
+    if(!ok)std::filesystem::remove(tmp,ec);
+    return ok;
+}
 
 uint64_t ComputeDeviceFingerprint(id<MTLDevice> device) {
 	std::string seed = "kyty-fast-metal-v1|";
@@ -197,15 +307,14 @@ MetalBinaryCache& MetalBinaryCache::Instance() {
 
 MetalBinaryCache::~MetalBinaryCache() { Shutdown(); }
 
-bool MetalBinaryCache::Initialize(id<MTLDevice> device, const std::string& cache_root) {
-	if (KYTY_ENV("KYTY_METAL_NO_BINARY_ARCHIVE") != nullptr) {
-		m_enabled.store(false, std::memory_order_release);
-		return false;
-	}
+bool MetalBinaryCache::Initialize(id<MTLDevice> device, const std::string& cache_root, bool enable_archive) {
+    enable_archive=enable_archive && KYTY_ENV("KYTY_METAL_NO_BINARY_ARCHIVE")==nullptr;
 	if (device == nil) {
 		return false;
 	}
 
+    StopPrewarmAhead();
+    EndDemandTrace();
 	std::lock_guard<std::mutex> lock(m_mutex);
 	if (m_device == device && m_enabled.load(std::memory_order_relaxed) && cache_root.empty()) {
 		return true;
@@ -221,6 +330,7 @@ bool MetalBinaryCache::Initialize(id<MTLDevice> device, const std::string& cache
 	m_stats.journal_entries_written.store(0, std::memory_order_relaxed);
 	m_stats.prewarmed_pipelines.store(0, std::memory_order_relaxed);
 	m_loaded_compute_hashes.clear();
+    m_loaded_order.clear();
 	m_loaded_render_keys.clear();
 	m_recorded_compute_hashes.clear();
 	m_recorded_render_keys.clear();
@@ -247,7 +357,13 @@ bool MetalBinaryCache::Initialize(id<MTLDevice> device, const std::string& cache
 	m_cache_dir    = root_path / fp_hex;
 	m_msl_dir      = m_cache_dir / "msl";
 	m_archive_path = m_cache_dir / "archive.metallib";
-	m_journal_path = m_cache_dir / "pipelines.journal";
+	// Do not import the v1 records: they lack exact mesh and tessellation state.
+    std::string tag="native";
+    if(const char* requested=KYTY_ENV("KYTY_METAL_PIPELINE_JOURNAL_TAG")) {
+        const std::string v=requested;
+        if(!v.empty() && v.size()<=64 && std::all_of(v.begin(),v.end(),[](char c){return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'||c=='_';}))tag=v;
+    }
+    m_journal_path = m_cache_dir / ("pipelines-v2-"+tag+".journal");
 
 	std::error_code ec;
 	std::filesystem::create_directories(m_msl_dir, ec);
@@ -257,7 +373,7 @@ bool MetalBinaryCache::Initialize(id<MTLDevice> device, const std::string& cache
 		return false;
 	}
 
-	@autoreleasepool {
+	if(enable_archive) @autoreleasepool {
 		MTLBinaryArchiveDescriptor* bin_desc = [[MTLBinaryArchiveDescriptor alloc] init];
 		if (std::filesystem::exists(m_archive_path, ec)) {
 			NSString* path_ns = [NSString stringWithUTF8String:m_archive_path.c_str()];
@@ -281,12 +397,15 @@ bool MetalBinaryCache::Initialize(id<MTLDevice> device, const std::string& cache
 	}
 
 	LoadJournalLocked();
+    std::fprintf(stderr,"[PipelineJournal] version=2 archive=%u compute=%zu render=%zu path=%s\n",unsigned(m_archive!=nil),m_loaded_compute_hashes.size(),m_loaded_render_keys.size(),m_journal_path.c_str());
 	MetalCompilePool::Instance().Start();
 	m_enabled.store(true, std::memory_order_release);
 	return true;
 }
 
 void MetalBinaryCache::Shutdown() {
+    StopPrewarmAhead();
+    EndDemandTrace();
 	MetalCompilePool::Instance().WaitIdle();
 	MetalCompilePool::Instance().Stop();
 	std::lock_guard<std::mutex> lock(m_mutex);
@@ -436,19 +555,25 @@ void MetalBinaryCache::LoadJournalLocked() {
 	if (std::fread(header, sizeof(uint32_t), 2, file) != 2 || header[0] != kJournalMagic ||
 	    header[1] != kJournalVersion) {
 		std::fclose(file);
+        m_journal_path.clear(); // incompatible file: do not append behind it
 		return;
 	}
 
+    long valid_end=std::ftell(file);
+    size_t records=0;
 	uint8_t kind_raw = 0;
-	while (std::fread(&kind_raw, 1, 1, file) == 1) {
+	while (records<kMaxJournalRecords && std::fread(&kind_raw, 1, 1, file) == 1) {
 		const auto kind = static_cast<JournalRecordKind>(kind_raw);
 		if (kind == JournalRecordKind::Compute) {
 			uint64_t cs_hash = 0;
 			if (std::fread(&cs_hash, sizeof(cs_hash), 1, file) != 1) {
 				break;
 			}
+            uint64_t checksum=0;
+            if(!cs_hash || std::fread(&checksum,sizeof(checksum),1,file)!=1 || checksum!=XXH3_64bits(&cs_hash,sizeof(cs_hash)))break;
 			if (m_recorded_compute_hashes.insert(cs_hash).second) {
 				m_loaded_compute_hashes.push_back(cs_hash);
+                m_loaded_order.emplace_back(cs_hash);
 				m_stats.journal_entries_loaded.fetch_add(1, std::memory_order_relaxed);
 			}
 		} else if (kind == JournalRecordKind::Render) {
@@ -456,7 +581,13 @@ void MetalBinaryCache::LoadJournalLocked() {
 			if (std::fread(&rec, sizeof(rec), 1, file) != 1) {
 				break;
 			}
+            uint64_t checksum=0;
+            if(std::fread(&checksum,sizeof(checksum),1,file)!=1 || checksum!=XXH3_64bits(&rec,sizeof(rec)) ||
+                !rec.vs_hash || rec.color_target_count>8 || !rec.sample_count || rec.sample_count>16 || rec.mesh_threads>1024 ||
+                rec.tess_topology<2 || rec.tess_topology>3 || rec.tess_partitioning>3 || rec.reserved)break;
 			MetalRenderPipelineKey key {};
+			key.mesh_threads=rec.mesh_threads;
+            key.tess_topology=rec.tess_topology;key.tess_partitioning=rec.tess_partitioning;
 			key.vs_hash            = rec.vs_hash;
 			key.fs_hash            = rec.fs_hash;
 			key.color_target_count = std::min<uint32_t>(rec.color_target_count, 8u);
@@ -479,17 +610,28 @@ void MetalBinaryCache::LoadJournalLocked() {
 			}
 			if (m_recorded_render_keys.insert(key).second) {
 				m_loaded_render_keys.push_back(key);
+                m_loaded_order.emplace_back(key);
 				m_stats.journal_entries_loaded.fetch_add(1, std::memory_order_relaxed);
 			}
 		} else {
 			break;
 		}
+        valid_end=std::ftell(file);++records;
 	}
+    std::fseek(file,0,SEEK_END);const auto total=std::ftell(file);
 	std::fclose(file);
+    // A killed process may leave only the last record incomplete. Recover
+    // the checksummed prefix; never append after an unreadable record.
+    if(valid_end>=8 && total>valid_end && records<kMaxJournalRecords){
+        std::error_code ec;std::filesystem::resize_file(m_journal_path,valid_end,ec);
+        if(ec)m_journal_path.clear();
+        else std::fprintf(stderr,"[PipelineJournal] recovered %zu valid records, removed incomplete tail=%ld bytes\n",records,total-valid_end);
+    }
+    if(records>=kMaxJournalRecords)m_journal_path.clear();
 }
 
 bool MetalBinaryCache::AppendJournalComputeLocked(uint64_t cs_hash) {
-	if (cs_hash == 0 || m_journal_path.empty()) {
+	if (cs_hash == 0 || m_journal_path.empty() || m_recorded_compute_hashes.size()+m_recorded_render_keys.size()>=kMaxJournalRecords) {
 		return false;
 	}
 	if (!m_recorded_compute_hashes.insert(cs_hash).second) {
@@ -504,8 +646,8 @@ bool MetalBinaryCache::AppendJournalComputeLocked(uint64_t cs_hash) {
 		return false;
 	}
 	const uint8_t kind = static_cast<uint8_t>(JournalRecordKind::Compute);
-	const bool    ok   = std::fwrite(&kind, 1, 1, file) == 1 &&
-	                     std::fwrite(&cs_hash, sizeof(cs_hash), 1, file) == 1;
+	const uint64_t checksum=XXH3_64bits(&cs_hash,sizeof(cs_hash));
+    const bool ok=std::fwrite(&kind,1,1,file)==1 && std::fwrite(&cs_hash,sizeof(cs_hash),1,file)==1 && std::fwrite(&checksum,sizeof(checksum),1,file)==1;
 	std::fclose(file);
 	if (ok) {
 		m_stats.journal_entries_written.fetch_add(1, std::memory_order_relaxed);
@@ -514,7 +656,7 @@ bool MetalBinaryCache::AppendJournalComputeLocked(uint64_t cs_hash) {
 }
 
 bool MetalBinaryCache::AppendJournalRenderLocked(const MetalRenderPipelineKey& key) {
-	if (key.vs_hash == 0 || key.fs_hash == 0 || m_journal_path.empty()) {
+	if (key.vs_hash == 0 || key.color_target_count>8 || m_journal_path.empty() || m_recorded_compute_hashes.size()+m_recorded_render_keys.size()>=kMaxJournalRecords) {
 		return false;
 	}
 	if (!m_recorded_render_keys.insert(key).second) {
@@ -528,30 +670,10 @@ bool MetalBinaryCache::AppendJournalRenderLocked(const MetalRenderPipelineKey& k
 		std::fclose(file);
 		return false;
 	}
-	SerializedRenderRecord rec {};
-	rec.vs_hash            = key.vs_hash;
-	rec.fs_hash            = key.fs_hash;
-	rec.color_target_count = key.color_target_count;
-	rec.depth_format       = static_cast<uint32_t>(key.depth_format);
-	rec.stencil_format     = static_cast<uint32_t>(key.stencil_format);
-	rec.sample_count       = key.sample_count;
-	rec.primitive_type     = key.primitive_type;
-	for (uint32_t i = 0; i < 8u; ++i) {
-		const auto& src      = key.color_targets[i];
-		auto&       dst      = rec.color_targets[i];
-		dst.pixel_format     = static_cast<uint32_t>(src.pixel_format);
-		dst.blending_enabled = src.blending_enabled ? 1u : 0u;
-		dst.write_mask       = static_cast<uint32_t>(src.write_mask);
-		dst.src_rgb          = static_cast<uint32_t>(src.src_rgb);
-		dst.dst_rgb          = static_cast<uint32_t>(src.dst_rgb);
-		dst.rgb_op           = static_cast<uint32_t>(src.rgb_op);
-		dst.src_alpha        = static_cast<uint32_t>(src.src_alpha);
-		dst.dst_alpha        = static_cast<uint32_t>(src.dst_alpha);
-		dst.alpha_op         = static_cast<uint32_t>(src.alpha_op);
-	}
+    const auto rec=SerializeRenderKey(key);
 	const uint8_t kind = static_cast<uint8_t>(JournalRecordKind::Render);
-	const bool    ok   = std::fwrite(&kind, 1, 1, file) == 1 &&
-	                     std::fwrite(&rec, sizeof(rec), 1, file) == 1;
+	const uint64_t checksum=XXH3_64bits(&rec,sizeof(rec));
+    const bool ok=std::fwrite(&kind,1,1,file)==1 && std::fwrite(&rec,sizeof(rec),1,file)==1 && std::fwrite(&checksum,sizeof(checksum),1,file)==1;
 	std::fclose(file);
 	if (ok) {
 		m_stats.journal_entries_written.fetch_add(1, std::memory_order_relaxed);
@@ -574,23 +696,190 @@ void MetalBinaryCache::PrewarmJournalAsync() {
 	auto& shaders = MetalShaderManager::Instance();
 	auto& pipes   = MetalPipelineManager::Instance();
 
+    // Limit queued startup work; each batch is complete before enqueueing
+    // the next. This prevents a very large journal from monopolizing memory.
+    constexpr size_t batch=32;size_t queued=0;
+    const auto throttle=[&]{if(++queued%batch==0)pool.WaitIdle();};
 	for (uint64_t cs_hash: computes) {
 		pool.Enqueue([this, &shaders, &pipes, cs_hash]() {
-			id<MTLFunction> fn = shaders.GetFunction(cs_hash);
-			if (fn != nil && pipes.GetOrCreateComputePipeline(cs_hash, fn) != nil) {
+			id<MTLFunction> fn = shaders.LoadNativePrewarmFunction(cs_hash);
+			if (fn != nil && pipes.GetOrCreateComputePipeline(cs_hash, fn,true) != nil) {
 				m_stats.prewarmed_pipelines.fetch_add(1, std::memory_order_relaxed);
 			}
 		});
+        throttle();
 	}
 	for (const auto& key: renders) {
 		pool.Enqueue([this, &shaders, &pipes, key]() {
-			id<MTLFunction> vs = shaders.GetFunction(key.vs_hash);
-			id<MTLFunction> fs = shaders.GetFunction(key.fs_hash);
-			if (vs != nil && fs != nil && pipes.GetOrCreateRenderPipeline(key, vs, fs) != nil) {
+			id<MTLFunction> vs = shaders.LoadNativePrewarmFunction(key.vs_hash);
+			id<MTLFunction> fs = key.fs_hash?shaders.LoadNativePrewarmFunction(key.fs_hash):nil;
+			if (vs != nil && (!key.fs_hash || fs != nil) && pipes.GetOrCreateRenderPipeline(key, vs, fs,true) != nil) {
 				m_stats.prewarmed_pipelines.fetch_add(1, std::memory_order_relaxed);
 			}
 		});
+        throttle();
 	}
+}
+
+std::vector<uint64_t> MetalBinaryCache::BeginDemandTrace() {
+    std::filesystem::path path;{std::lock_guard lock(m_mutex);path=m_journal_path;}
+    if(path.empty())return {};
+    std::lock_guard lock(m_demand_mutex);
+    m_demand_enabled=false;m_demand_count=0;m_demand_seen.clear();m_forecast.reset();
+    auto current=path;current+=".demand-v1.current";
+    auto previous=path;previous+=".demand-v1.previous";
+    auto cur=ReadDemandTrace(current),prev=ReadDemandTrace(previous);
+    std::vector<uint64_t> coverage;
+    const bool merge=KYTY_ENV("KYTY_METAL_PREWARM_MERGE_HISTORY")!=nullptr;
+    if(merge) {
+        auto path_coverage=path;path_coverage+=".demand-v1.coverage";
+        coverage=cur.size()>=prev.size()?cur:prev;
+        const size_t primary_count=coverage.size();
+        AppendObservedDemand(coverage,cur.size()>=prev.size()?prev:cur,kMaxJournalRecords);
+        AppendObservedDemand(coverage,ReadDemandTrace(path_coverage),kMaxJournalRecords);
+        const bool saved=WriteDemandCoverage(path_coverage,coverage);
+        std::fprintf(stderr,"[DemandCoverage] primary=%zu union=%zu added=%zu persisted=%u\n",
+            primary_count,coverage.size(),coverage.size()-primary_count,unsigned(saved));
+        if(!saved) {
+            // Preserve both actual traces if the new coverage cannot be
+            // persisted; do not truncate the only copy of a branch.
+            m_previous_demand_count=coverage.size();m_demand_path.clear();m_demand_enabled=true;return coverage;
+        }
+    }
+    // Keep the longest valid observed path; a short aborted boot must not
+    // destroy the only trace which reached the race. Recover checksummed
+    // prefixes without touching the actual journal or library cache.
+    if(!cur.empty() && cur.size()>=prev.size()) {
+        std::error_code ec;std::filesystem::rename(current,previous,ec);
+        if(ec){m_previous_demand_count=cur.size();m_demand_path.clear();m_demand_enabled=true;return cur;}
+        prev=std::move(cur);
+    }
+    if(merge)prev=std::move(coverage);
+    m_previous_demand_count=prev.size();m_demand_path.clear();
+    if(auto* file=std::fopen(current.c_str(),"wb")) {
+        const bool written=std::fwrite(&kDemandMagic,sizeof(kDemandMagic),1,file)==1;
+        if(std::fclose(file)==0 && written)m_demand_path=current;
+    }
+    m_demand_enabled=true;
+    return prev;
+}
+void MetalBinaryCache::EndDemandTrace() {
+    m_demand_enabled=false;std::lock_guard lock(m_demand_mutex);m_forecast.reset();m_demand_path.clear();m_demand_seen.clear();
+}
+void MetalBinaryCache::NotePipelineDemand(uint64_t cs_hash){if(DemandTraceEnabled())NoteDemandToken(DemandToken(cs_hash));}
+void MetalBinaryCache::NotePipelineDemand(const MetalRenderPipelineKey& key){if(DemandTraceEnabled())NoteDemandToken(DemandToken(key));}
+void MetalBinaryCache::NoteDemandToken(uint64_t token) {
+    std::lock_guard lock(m_demand_mutex);if(!DemandTraceEnabled())return;
+    if(m_forecast)m_forecast->Observe(token);
+    if(m_demand_seen.size()>=kMaxJournalRecords || !m_demand_seen.insert(token).second)return;
+    ++m_demand_count;
+    if(m_demand_path.empty())return;
+    auto* f=std::fopen(m_demand_path.c_str(),"ab");if(!f){m_demand_path.clear();return;}
+    const DemandRecord rec{token,DemandChecksum(token)};
+    const bool ok=std::fwrite(&rec,sizeof(rec),1,f)==1;
+    if(std::fclose(f)!=0 || !ok)m_demand_path.clear();
+}
+
+size_t MetalBinaryCache::PrewarmJournalAhead(size_t worker_count,size_t lookahead) {
+    std::lock_guard control(m_ahead_mutex);
+    if(!IsEnabled() || !m_ahead_workers.empty())return 0;
+    // Snapshot the journal while no compilation locks are held. Only exact
+    // persisted libraries are eligible: never start speculative source
+    // compilation, never publish guessed functions or change draw order.
+    auto plan=std::make_shared<std::vector<JournalJob>>();
+    {std::lock_guard lock(m_mutex);*plan=m_loaded_order;}
+    std::shared_ptr<PipelineForecast> forecast;
+    if(lookahead) {
+        const auto actual=BeginDemandTrace();
+        const auto token=[](const JournalJob& job){return std::visit([](const auto& key){return DemandToken(key);},job);};
+        auto prior=actual;
+        const auto pairs=ReadFragmentPredictions();
+        if(!actual.empty() && !pairs.empty()) {
+            std::unordered_set<uint64_t> observed(actual.begin(),actual.end());
+            std::unordered_set<MetalRenderPipelineKey,MetalRenderPipelineKeyHash> known;
+            for(const auto& job:*plan)if(auto* key=std::get_if<MetalRenderPipelineKey>(&job))known.insert(*key);
+            std::unordered_map<uint64_t,std::vector<uint64_t>> predictions;
+            std::vector<JournalJob> additional;
+            // Use only a full, already checksummed journal key, with
+            // singleton depth-enabled pipeline shape and one exact
+            // changed fragment identity. No guest state or draw changes.
+            for(const auto& job:*plan) {
+                if(additional.size()>=2048)break;
+                const auto* key=std::get_if<MetalRenderPipelineKey>(&job);
+                if(!key || key->sample_count!=1 || !uint32_t(key->depth_format))continue;
+                const auto predecessor=DemandToken(*key);
+                if(!observed.contains(predecessor))continue;
+                const auto it=pairs.find(key->fs_hash);
+                if(it==pairs.end())continue;
+                auto updated=*key;updated.fs_hash=it->second;
+                const auto candidate=DemandToken(updated);
+                if(candidate==predecessor || observed.contains(candidate))continue;
+                // Also include already journaled but never observed
+                // candidates in the ephemeral ordering.
+                auto& list=predictions[predecessor];
+                if(std::find(list.begin(),list.end(),candidate)==list.end())list.push_back(candidate);
+                if(known.insert(updated).second)additional.emplace_back(updated);
+            }
+            const auto added=additional.size();
+            plan->insert(plan->end(),additional.begin(),additional.end());
+            prior=ExpandPredictedDemand(actual,predictions,2048);
+            std::fprintf(stderr,"[PipelinePredictions] pairs=%zu additional_keys=%zu extra_order=%zu actual=%zu\n",
+                pairs.size(),added,prior.size()-actual.size(),actual.size());
+        }
+        // Only previous actual demand establishes scene ordering. Predictions
+        // are ephemeral neighbors of those exact predecessor tokens. Historical
+        // journal-only keys remain available to foreground compilation, but
+        // cannot cause an arbitrary rank jump past thousands of likely keys.
+        const auto excluded=OrderForecastJobs(*plan,prior,token);
+        std::vector<uint64_t> tokens;tokens.reserve(plan->size());for(const auto& job:*plan)tokens.push_back(token(job));
+        forecast=std::make_shared<PipelineForecast>(tokens,lookahead);
+        {std::lock_guard lock(m_demand_mutex);m_forecast=forecast;for(auto seen:m_demand_seen)forecast->Observe(seen);}
+        std::fprintf(stderr,"[PipelineForecast] previous=%zu window=%zu exact_candidates=%zu historical_excluded=%zu\n",prior.size(),lookahead,plan->size(),excluded);
+    }
+    m_ahead_planned=plan->size();m_ahead_attempted=0;m_ahead_ready=0;m_ahead_skipped=0;m_ahead_active=0;
+    if(plan->empty())return 0;
+    auto cursor=std::make_shared<std::atomic<size_t>>(0);
+    const size_t workers=std::min(plan->size(),std::clamp(worker_count,size_t(1),size_t(8)));
+    std::fprintf(stderr,"[PipelineAhead] start planned=%zu workers=%zu library_only=1\n",plan->size(),workers);
+    for(size_t i=0;i<workers;++i)m_ahead_workers.emplace_back([this,plan,cursor,forecast](std::stop_token stop){
+        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY,0);
+        auto& shaders=MetalShaderManager::Instance();auto& pipes=MetalPipelineManager::Instance();
+        while(!stop.stop_requested()) {
+            const auto claimed=forecast?forecast->Claim(stop,g_foreground_compile_requests):std::optional<size_t>(cursor->fetch_add(1,std::memory_order_relaxed));
+            if(!claimed || *claimed>=plan->size())break;const auto index=*claimed;
+            if(stop.stop_requested())break;
+            ++m_ahead_attempted;++m_ahead_active;
+            bool ready=false;
+            @autoreleasepool {
+                if(auto* cs=std::get_if<uint64_t>(&(*plan)[index])) {
+                    auto fn=shaders.LoadNativePrewarmFunction(*cs,true);
+                    ready=fn && !stop.stop_requested() && pipes.GetOrCreateComputePipeline(*cs,fn,true)!=nil;
+                }else{
+                    const auto& key=std::get<MetalRenderPipelineKey>((*plan)[index]);
+                    auto vs=shaders.LoadNativePrewarmFunction(key.vs_hash,true);
+                    auto fs=key.fs_hash && vs && !stop.stop_requested()?shaders.LoadNativePrewarmFunction(key.fs_hash,true):nil;
+                    ready=vs && (!key.fs_hash || fs) && !stop.stop_requested() && pipes.GetOrCreateRenderPipeline(key,vs,fs,true)!=nil;
+                }
+            }
+            if(ready){++m_ahead_ready;m_stats.prewarmed_pipelines.fetch_add(1,std::memory_order_relaxed);}else ++m_ahead_skipped;
+            --m_ahead_active;
+            const auto done=m_ahead_ready.load()+m_ahead_skipped.load();
+            if(done%128==0 || done==plan->size()) {
+                std::fprintf(stderr,"[PipelineAhead] completed=%zu/%zu ready=%zu skipped=%zu\n",done,plan->size(),m_ahead_ready.load(),m_ahead_skipped.load());
+                if(forecast){auto progress=forecast->GetSnapshot();std::fprintf(stderr,"[PipelineForecast] demand=%zu frontier=%zu claimed_to=%zu deferred_total=%zu backfilled=%zu remaining_deferred=%zu foreground=%u\n",DemandCount(),progress.frontier,progress.next,progress.omitted,progress.backfilled,progress.omitted-progress.backfilled,g_foreground_compile_requests.load());}
+            }
+        }
+    });
+    return plan->size();
+}
+void MetalBinaryCache::WaitPrewarmAhead() {
+    std::lock_guard control(m_ahead_mutex);for(auto& t:m_ahead_workers)if(t.joinable())t.join();m_ahead_workers.clear();
+}
+void MetalBinaryCache::StopPrewarmAhead() {
+    std::lock_guard control(m_ahead_mutex);for(auto& t:m_ahead_workers)t.request_stop();for(auto& t:m_ahead_workers)if(t.joinable())t.join();m_ahead_workers.clear();
+}
+MetalBinaryCache::AheadStats MetalBinaryCache::GetAheadStats() const noexcept {
+    return {m_ahead_planned.load(),m_ahead_attempted.load(),m_ahead_ready.load(),m_ahead_skipped.load(),m_ahead_active.load()};
 }
 
 size_t MetalBinaryCache::PrewarmJournalSync() {

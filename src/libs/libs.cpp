@@ -42,6 +42,10 @@ namespace LibPsml {
 LIB_DEFINE(InitPsml_1);
 } // namespace LibPsml
 
+namespace Usbd {
+LIB_DEFINE(InitUsbd_1);
+}
+
 namespace LibCes {
 LIB_DEFINE(InitCes_1);
 } // namespace LibCes
@@ -129,6 +133,7 @@ void InitAll(Loader::SymbolDatabase* s) {
 	InitPad_1(s);
 	InitPlayGo_1(s);
 	LibPsml::InitPsml_1(s);
+	Usbd::InitUsbd_1(s);
 	InitPngDec_1(s);
 	InitPngEnc_1(s);
 	InitPlatform_1(s);

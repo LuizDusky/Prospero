@@ -20,7 +20,7 @@ constexpr uint64_t kLeafEntries = 1ull << GuestAddressLeafBits;
 constexpr uint64_t kLowerSize = 1ull << 40;
 constexpr uint64_t kPackedSize = kLowerSize + LibKernel::Memory::kExtendedMemorySize;
 constexpr uint64_t kRootEntries = kPackedSize / (kPageSize * kLeafEntries);
-constexpr uint64_t kChunkSize = 64ull << 20;
+constexpr uint64_t kChunkSize = CanonicalBackingChunkBytes;
 
 uint64_t PackedAddress(uint64_t address) {
 	if (address < kLowerSize) return address;
@@ -33,7 +33,7 @@ uint64_t PackedAddress(uint64_t address) {
 
 class GuestAddressSpace {
 public:
-	id<MTLBuffer> Bind(bool mesh_stage) {
+	std::shared_ptr<const GuestAddressSpaceBinding> Acquire() {
 		std::vector<LibKernel::Memory::GuestBackingMapping> mappings;
 		uint64_t generation = m_generation;
 		if (LibKernel::Memory::GetGuestBackingMappings(generation, mappings)) {
@@ -48,22 +48,11 @@ public:
 			}
 			if (!ok) {
 				std::fprintf(stderr, "[MetalBda] could not publish guest mapping generation %llu\n", static_cast<unsigned long long>(generation));
-				return nil;
+				return {};
 			}
 			m_generation = generation;
 		}
-		if (m_root == nil) return nil;
-		// The table stores raw GPU addresses, so binding the root alone cannot
-		// make the leaves or shared physical backing resident. Encoders retain
-		// this immutable version while newer mappings create a new version.
-		if (auto encoder = MetalContext::Instance().GetActiveRenderEncoder()) {
-			const auto stages = mesh_stage ? MTLRenderStageMesh : MTLRenderStageVertex | MTLRenderStageFragment;
-			[encoder useResources:m_resources.data() count:m_resources.size() usage:MTLResourceUsageRead stages:stages];
-		}
-		if (auto encoder = MetalContext::Instance().GetActiveComputeEncoder()) {
-			[encoder useResources:m_resources.data() count:m_resources.size() usage:MTLResourceUsageRead];
-		}
-		return m_root;
+		return m_binding;
 	}
 
 private:
@@ -72,7 +61,7 @@ private:
 		if (!LibKernel::Memory::GetGuestBackingAlias(&alias, &size)) return false;
 		using Leaf = std::array<uint64_t, kLeafEntries>;
 		std::map<uint32_t, Leaf> tables;
-		std::set<uint64_t> used_chunks;
+		std::map<uint64_t,id<MTLBuffer>> used_chunks;
 		for (const auto& mapping: mappings) {
 			// Guest physical mappings have 16 KiB granularity. Reject malformed
 			// ranges rather than publishing pointers outside the backing store.
@@ -89,19 +78,27 @@ private:
 				const auto physical = mapping.backing_offset + offset;
 				const auto chunk = physical / kChunkSize;
 				if (chunk != cur_chunk) {
-					auto& buffer = m_chunks[chunk];
-					if (!buffer) {
-						buffer = std::make_unique<MetalBuffer>();
-						const auto start = chunk * kChunkSize;
-						if (!buffer->WrapHostMemory(reinterpret_cast<void*>(alias + start),
-						                           std::min(kChunkSize, size - start), "GuestAddressBacking")) {
-							m_chunks.erase(chunk);
-							return false;
-						}
-					}
-					used_chunks.insert(chunk);
-					cur_chunk = chunk;
-					chunk_gpu = buffer->GetGpuAddress();
+                    id<MTLBuffer> buffer=nil;
+                    if(CanonicalGuestBackingEnabled()){
+                        // Exactly the same retained object and GPU base as
+                        // GetBufferForGuestRange. No second UMA alias.
+                        buffer=MetalBufferManager::Instance().AcquireCanonicalBackingChunk(alias,size,chunk);
+                    }else{
+                        auto& legacy=m_chunks[chunk];
+                        if(!legacy){
+                            legacy=std::make_unique<MetalBuffer>();
+                            const auto start=chunk*kChunkSize;
+                            if(!legacy->WrapHostMemory(reinterpret_cast<void*>(alias+start),
+                                                       std::min(kChunkSize,size-start),"GuestAddressBacking")){
+                                m_chunks.erase(chunk);return false;
+                            }
+                        }
+                        buffer=legacy->GetHandle();
+                    }
+                    if(!buffer || !buffer.gpuAddress)return false;
+                    used_chunks.emplace(chunk,buffer);
+                    cur_chunk=chunk;
+                    chunk_gpu=buffer.gpuAddress;
 				}
 				const auto root = packed / (kPageSize * kLeafEntries);
 				if (root != cur_root) {
@@ -123,10 +120,10 @@ private:
 			std::memcpy(static_cast<uint8_t*>(leaves.contents) + leaf_offset, leaf.data(), sizeof(Leaf));
 			leaf_offset += sizeof(Leaf);
 		}
-		m_root = root;
-		m_leaves = leaves;
-		m_resources = {root, leaves};
-		for (auto chunk: used_chunks) m_resources.push_back(m_chunks.at(chunk)->GetHandle());
+        auto next=std::make_shared<GuestAddressSpaceBinding>();
+        next->root=root;next->resources={root,leaves};
+        for(const auto& [chunk,buffer]:used_chunks)next->resources.push_back(buffer);
+        m_binding=std::move(next);
 		if (std::getenv("KYTY_LOG_BDA") != nullptr) {
 			std::fprintf(stderr, "[MetalBda] mappings=%zu leaves=%zu backing_chunks=%zu table_bytes=%lu\n",
 			             mappings.size(), tables.size(), used_chunks.size(), static_cast<unsigned long>(root.length + leaves.length));
@@ -135,17 +132,22 @@ private:
 	}
 
 	uint64_t m_generation = 0;
-	id<MTLBuffer> m_root = nil;
-	id<MTLBuffer> m_leaves = nil;
+	std::shared_ptr<const GuestAddressSpaceBinding> m_binding;
 	std::map<uint64_t, std::unique_ptr<MetalBuffer>> m_chunks;
-	std::vector<id<MTLResource>> m_resources;
 };
 }
 
+std::shared_ptr<const GuestAddressSpaceBinding> AcquireGuestAddressSpace() {
+    // Graphics/compute encoding is serialized by MetalRenderer::m_mutex.
+    static GuestAddressSpace space;
+    return space.Acquire();
+}
 id<MTLBuffer> BindGuestAddressSpaceBuffer(bool mesh_stage) {
-	// Graphics/compute encoding is serialized by MetalRenderer::m_mutex.
-	static GuestAddressSpace space;
-	return space.Bind(mesh_stage);
+    const auto binding=AcquireGuestAddressSpace();if(!binding)return nil;
+    auto& ctx=MetalContext::Instance();
+    if(auto enc=ctx.GetActiveRenderEncoder())binding->Declare(enc,mesh_stage?MTLRenderStageMesh:MTLRenderStageVertex|MTLRenderStageFragment);
+    if(auto enc=ctx.GetActiveComputeEncoder())binding->Declare(enc);
+    return binding->root;
 }
 
 uint64_t BindGuestAddressSpace() {

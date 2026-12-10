@@ -78,7 +78,7 @@ public:
         records.back().serial=++submitted;
         return submitted;
     }
-    void AttachLatest(const std::shared_ptr<CompletionTimeline>& timeline,uint64_t tick,Action action={}) {
+    void AttachLatest(const std::shared_ptr<CompletionTimeline>& timeline,uint64_t tick,Action action={},bool tail_safe=false,bool chain_safe=false) {
         std::unique_lock lock(mutex);
         if(failed) {timeline->Fail(tick);return;}
         if(records.empty()) {
@@ -91,7 +91,16 @@ public:
             records.back().done=true;
         }
         auto& record=records.back();
-        if(action)record.actions.push_back(std::move(action));
+        // A logical tick may carry scheduler callbacks not represented by
+        // this Action. No certificate means this record is a chain barrier.
+        record.chain_blocked|=!chain_safe;
+        if(action){
+            // Only explicitly admitted label publications may run on a
+            // real GPU tail notification. General host callbacks require
+            // actual command-buffer completion. Never overtake one.
+            record.tail_blocked|=!tail_safe;
+            record.actions.push_back(std::move(action));
+        }
         bool found=false;
         for(auto& waiter:record.waiters) if(waiter.timeline==timeline) {
             if(tick>waiter.tick)waiter.tick=tick;
@@ -100,6 +109,40 @@ public:
         }
         if(!found)record.waiters.push_back({timeline,tick,tick});
         DrainReady(lock);
+    }
+    // The caller arms only real CBs without host completion obligations.
+    // A private shared-event tail signals AFTER all their GPU commands.
+    // The event is NOT a completed host tick or permission to reuse resources.
+    bool ArmLabelTail(uint64_t serial,bool chain_publication=false) {
+        std::lock_guard lock(mutex);
+        if(failed || records.empty() || serial!=records.back().serial ||
+           serial<=completed || records.back().done || records.back().tail_blocked ||
+           records.back().actions.empty())return false;
+        records.back().tail_armed=true;
+        records.back().tail_chain=chain_publication;
+        ++tail_stats.armed;
+        return true;
+    }
+    void LabelTailReached(uint64_t serial) {
+        std::unique_lock lock(mutex);
+        if(failed || serial>submitted)return;
+        if(serial<=completed){++tail_stats.late;return;}
+        const size_t index=serial-completed-1+
+            (!records.empty() && records.front().serial==completed ? 1u : 0u);
+        if(index>=records.size() || records[index].serial!=serial ||
+           !records[index].tail_armed)return;
+        auto& r=records[index];
+        if(r.tail_ready)return;
+        r.tail_ready=true;
+        ++tail_stats.reached;
+        // Earlier physical records, including their host callbacks,
+        // MUST finish before this record's actions can be published.
+        DrainReady(lock);
+    }
+    struct LabelTailStats {uint64_t armed=0,reached=0,late=0,early_actions=0,ahead_actions=0;};
+    LabelTailStats TakeLabelTailStats(){
+        std::lock_guard lock(mutex);
+        auto result=tail_stats;tail_stats={};return result;
     }
     void Finish(uint64_t serial,bool success) {
         std::unique_lock lock(mutex);
@@ -127,25 +170,57 @@ public:
     uint64_t Completed() const {std::lock_guard lock(mutex);return completed;}
 private:
     struct Waiter {std::shared_ptr<CompletionTimeline> timeline;uint64_t tick,first_tick;};
-    struct Record {uint64_t serial=0;bool done=false;std::vector<Waiter> waiters;std::vector<Action> actions;};
+    struct Record {
+        uint64_t serial=0;
+        bool done=false,tail_armed=false,tail_ready=false,tail_blocked=false,tail_chain=false,chain_blocked=false;
+        std::vector<Waiter> waiters;
+        std::vector<Action> actions;
+        bool CanPublish() const noexcept {return done || (tail_armed && tail_ready && !tail_blocked);}
+        // Armed records have no outstanding renderer host-only callback
+        // obligations. Only explicit chain-mode records can participate.
+        bool CanChainPublish() const noexcept {
+            return tail_chain && tail_armed && tail_ready && !tail_blocked && !chain_blocked;
+        }
+    };
     void DrainReady(std::unique_lock<std::mutex>& lock) {
         // There is exactly one drainer. Do not hold the prefix mutex across
         // memory writes or queue wakeups. A concurrent attach to this same
         // ready record is picked up before releasing any of its waiters.
-        if(draining || records.empty() || !records.front().done)return;
+        if(draining || records.empty() || !records.front().CanPublish())return;
         draining=true;
-        while(!failed && !records.empty() && records.front().done) {
-            if(!records.front().actions.empty()) {
+        size_t at=0;
+        while(!failed && at<records.size()) {
+            auto& record=records[at];
+            // Beyond the actual completion frontier, admit only a
+            // contiguous chain of independently observed safe GPU tails.
+            // In particular, a done record with a host-only action may
+            // NOT overtake a predecessor's physical completion.
+            if(at ? !record.CanChainPublish() : !record.CanPublish())break;
+            if(!record.actions.empty()) {
                 std::vector<Action> actions;
-                actions.swap(records.front().actions);
+                actions.swap(record.actions);
+                if(!record.done)tail_stats.early_actions+=actions.size();
+                if(at)tail_stats.ahead_actions+=actions.size();
                 lock.unlock();
                 for(auto& action:actions)action();
                 lock.lock();
+                // Finish or AttachLatest may have run concurrently. Only
+                // this drainer removes records. Recheck the whole frontier
+                // before publishing again; never keep references unlocked.
+                at=0;
                 continue;
             }
-            for(auto& waiter:records.front().waiters)waiter.timeline->Complete(waiter.tick);
-            completed=records.front().serial;
-            records.pop_front();
+            // Only actual Finish retires resources or releases host ticks,
+            // in contiguous submission order. Earlier safe tail publications
+            // may already be visible; no other callbacks can bypass Finish.
+            if(!at && record.done) {
+                for(auto& waiter:record.waiters)waiter.timeline->Complete(waiter.tick);
+                completed=record.serial;
+                records.pop_front();
+                continue;
+            }
+            if(!record.CanChainPublish())break;
+            ++at;
         }
         draining=false;
         cv.notify_all();
@@ -155,6 +230,7 @@ private:
     std::deque<Record> records;
     uint64_t submitted=0,completed=0;
     bool failed=false,draining=false;
+    LabelTailStats tail_stats{};
 };
 
 inline bool PrefixCompletionEnabled() noexcept {

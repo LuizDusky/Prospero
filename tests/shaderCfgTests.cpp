@@ -2,12 +2,22 @@
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/subsystems.h"
+#include "common/singleton.h"
+#include "kernel/pthread.h"
+#include "loader/runtimeLinker.h"
+#include "loader/guest_cpu/guest_cpu.h"
+#include "libs/errno.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/metal/metalUserClip.h"
+#if defined(__APPLE__)
+#include "graphics/host_gpu/metal/metalNativeVariant.h"
+#include "graphics/host_gpu/metal/metalSingleSampleEarlyZ.h"
+#include "graphics/host_gpu/metal/metalShader.h"
+#endif
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
@@ -36,6 +46,9 @@
 #include "xxhash.h"
 
 #include <algorithm>
+#include <atomic>
+#include <thread>
+#include <barrier>
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -56,6 +69,7 @@
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 #include <cerrno>
 #include <sys/wait.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -4342,15 +4356,127 @@ void TestCompactDpp8() {
 
 // Independently assembled gfx1030 code: reflect the actual LDS access,
 // including copies, constant adds and wide writes/reads, not a guessed stride.
+void TestDynamicVertexSpillRead() {
+  using namespace ShaderRecompiler;
+  using namespace ShaderRecompiler::IR;
+  for(uint32_t wave:{32u,64u})for(bool opaque:{false,true})for(bool bounded:{false,true}) {
+    Program p;p.stage=ShaderType::Vertex;p.wave_size=wave;p.block_storage.push_back(std::make_unique<Block>());auto& b=*p.block_storage.back();p.blocks.push_back(&b);
+    const auto emit=[&](ValueOpcode op,std::initializer_list<Value> args){return Value(&b.AppendNewInst(op,args));};
+    auto input=emit(ValueOpcode::GetUserData,{Value(ScalarReg(8))});
+    auto base=opaque?emit(ValueOpcode::GetBuiltin,{Value(uint32_t(StageInputKind::VertexIndex)),Value(0u)}):Value(100u);
+    auto a=emit(ValueOpcode::WriteLane,{base,Value(200u),Value(0u)});
+    auto z=emit(ValueOpcode::WriteLane,{a,Value(300u),Value(wave-1)});
+    auto selector=bounded?emit(ValueOpcode::SelectU32,{emit(ValueOpcode::IEqual32,{input,Value(0u)}),Value(0u),Value(wave-1)}):input;
+    auto read=emit(ValueOpcode::ReadLane,{z,selector});
+    auto consumer=emit(ValueOpcode::IAdd32,{read,Value(1u)});
+    const auto stats=EliminateReadLane(p,wave);
+    const bool accepted=!opaque || bounded;
+    Check(stats.rewritten_reads==unsigned(accepted),"dynamic spill proof accepted opaque lane or rejected definite lane");
+    if(!accepted)continue;
+    // Evaluate the generated select expressions for every index, including
+    // wraparound. Values depend only on uniform scalar input, no wave lane.
+    const auto eval=[&](auto&& self,Value v,uint32_t i)->uint32_t{
+      v=v.Resolve();if(v.IsImmediate())return v.GetType()==Type::U1?uint32_t(v.U1()):v.U32();auto* n=v.TryInstruction();
+      switch(n->GetOpcode()){
+        case ValueOpcode::GetUserData:return i;
+        case ValueOpcode::IEqual32:return self(self,n->Arg(0),i)==self(self,n->Arg(1),i);
+        case ValueOpcode::BitwiseAnd32:return self(self,n->Arg(0),i)&self(self,n->Arg(1),i);
+        case ValueOpcode::SelectU32:return self(self,n->Arg(0),i)?self(self,n->Arg(1),i):self(self,n->Arg(2),i);
+        case ValueOpcode::IAdd32:return self(self,n->Arg(0),i)+self(self,n->Arg(1),i);
+        default:Check(false,"unexpected operation remained in scalar spill lowering");return 0;
+      }
+    };
+    for(uint32_t i=0;i<wave*2;++i){const auto lane=bounded?(i?wave-1:0):i&(wave-1);const auto expected=lane==0?200u:lane==wave-1?300u:100u;Check(eval(eval,consumer,i)==expected+1,"dynamic spill result differs from wave reference");}
+  }
+}
+
+void TestPatchSubgroupPrefix() {
+  using namespace ShaderRecompiler;
+  using namespace ShaderRecompiler::IR;
+  const auto fixture=[](unsigned variant){
+    Program p;p.stage=ShaderType::TessellationControl;p.wave_size=64;
+    for(uint32_t i=0;i<4;++i){p.block_storage.push_back(std::make_unique<Block>());p.blocks.push_back(p.block_storage.back().get());p.block_info.push_back({.id=i});}
+    auto& entry=*p.blocks[0];auto& lane=entry.AppendNewInst(ValueOpcode::LaneId);auto& cond=entry.AppendNewInst(ValueOpcode::ULessThan32,{Value(&lane),Value(variant==1?33u:4u)});
+    auto& t=p.block_info[0].terminator;t.kind=CFG::TerminatorKind::ConditionalBranch;t.true_block=1;t.false_block=3;t.merge_block=3;p.block_info[0].condition=Value(&cond);
+    auto& b=*p.blocks[1];
+    if(variant==2)b.AppendNewInst(ValueOpcode::GetTessellationAttribute,{Value(uint32_t(TessellationAttribute::ControlOutput)),Value(0u),Value(true)});
+    auto& vote=b.AppendNewInst(ValueOpcode::Ballot,{Value(&cond)});
+    auto& word=b.AppendNewInst(ValueOpcode::CompositeExtractU32x4,{Value(&vote),Value(0u)});
+    b.AppendNewInst(ValueOpcode::WriteLane,{Value(42u),variant==4?Value(&lane):Value(&word),Value(variant==3?32u:2u)});
+    p.block_info[1].terminator.kind=CFG::TerminatorKind::Branch;p.block_info[1].terminator.true_block=2;
+    p.blocks[2]->AppendNewInst(ValueOpcode::GetTessellationAttribute,{Value(uint32_t(TessellationAttribute::ControlOutput)),Value(0u),Value(true)});
+    p.block_info[2].terminator.kind=CFG::TerminatorKind::Branch;p.block_info[2].terminator.true_block=variant==5?1:3;
+    p.block_info[3].terminator.kind=CFG::TerminatorKind::Return;
+    if(variant==6){auto& unknown=entry.AppendNewInst(ValueOpcode::GetUserData,{Value(ScalarReg(0))});auto& test=entry.AppendNewInst(ValueOpcode::IEqual32,{Value(&unknown),Value(1u)});p.block_info[0].condition=Value(&test);}
+    return Msl::ValidatePatchSubgroupPrefix(p);
+  };
+  Check(fixture(0),"proved SIMD32 prefix rejected");
+  for(unsigned i=1;i<=6;++i)Check(!fixture(i),"unsafe SIMD32 prefix accepted");
+}
+
+void TestSubgroupConditionalBarrierReplay() {
+  using namespace ShaderRecompiler;
+  using namespace ShaderRecompiler::IR;
+  const auto fixture=[](unsigned variant){
+    Program p;p.stage=ShaderType::TessellationControl;p.wave_size=64;
+    for(uint32_t i=0;i<5;++i){p.block_storage.push_back(std::make_unique<Block>());p.blocks.push_back(p.block_storage.back().get());p.block_info.push_back({.id=i});}
+    auto& entry=*p.blocks[0];auto& lane=entry.AppendNewInst(ValueOpcode::LaneId);auto& cond=entry.AppendNewInst(ValueOpcode::ULessThan32,{Value(&lane),Value(variant==2?33u:3u)});
+    entry.AppendNewInst(ValueOpcode::Barrier,{});
+    auto& t=p.block_info[0].terminator;t.kind=CFG::TerminatorKind::ConditionalBranch;t.true_block=1;t.false_block=4;t.merge_block=4;p.block_info[0].condition=Value(&cond);
+    auto& b=*p.blocks[1];auto& vote=b.AppendNewInst(ValueOpcode::Ballot,{Value(&cond)});auto& word=b.AppendNewInst(ValueOpcode::CompositeExtractU32x4,{Value(&vote),Value(0u)});
+    auto& write=b.AppendNewInst(ValueOpcode::WriteLane,{Value(42u),Value(&word),Value(2u)});
+    b.AppendNewInst(ValueOpcode::SetTessellationAttribute,{Value(uint32_t(TessellationAttribute::ControlOutput)),Value(0u),Value(&write),Value(true)});
+    if(variant!=1)b.AppendNewInst(ValueOpcode::Barrier,{});
+    p.block_info[1].terminator.kind=CFG::TerminatorKind::Branch;p.block_info[1].terminator.true_block=2;
+    auto& r=*p.blocks[2];r.AppendNewInst(ValueOpcode::GetTessellationAttribute,{Value(uint32_t(TessellationAttribute::ControlOutput)),Value(0u),Value(true)});
+    if(variant==3)r.AppendNewInst(ValueOpcode::Ballot,{Value(&cond)});
+    if(variant==4)r.AppendNewInst(ValueOpcode::SetTessellationAttribute,{Value(uint32_t(TessellationAttribute::ControlOutput)),Value(0u),Value(1u),Value(true)});
+    p.block_info[2].terminator.kind=CFG::TerminatorKind::Branch;p.block_info[2].terminator.true_block=3;
+    p.block_info[3].terminator.kind=CFG::TerminatorKind::Branch;p.block_info[3].terminator.true_block=variant==5?1:4;
+    p.block_info[4].terminator.kind=CFG::TerminatorKind::Return;
+    return Msl::ValidateReplayDispatchBarriers(p);
+  };
+  Check(fixture(0),"proved lower-half subgroup replay with divergent guest barrier rejected");
+  for(unsigned i=1;i<=5;++i)Check(!fixture(i),"unsafe subgroup barrier replay accepted");
+}
+
+void TestPatchBarrierReconvergence() {
+  using namespace ShaderRecompiler;
+  using namespace ShaderRecompiler::IR;
+  const auto fixture=[](unsigned variant){
+    Program p;p.stage=ShaderType::TessellationControl;
+    for(uint32_t i=0;i<5;++i){p.block_storage.push_back(std::make_unique<Block>());p.blocks.push_back(p.block_storage.back().get());p.block_info.push_back({.id=i});}
+    const auto branch=[&](uint32_t from,uint32_t to){p.block_info[from].terminator.kind=CFG::TerminatorKind::Branch;p.block_info[from].terminator.true_block=to;};
+    auto& first=p.block_info[0].terminator;first.kind=CFG::TerminatorKind::ConditionalBranch;first.true_block=1;first.false_block=2;first.merge_block=3;
+    branch(1,3);branch(2,3);branch(3,4);
+    p.blocks[3]->AppendNewInst(ValueOpcode::Barrier,{});
+    if(variant==1)branch(2,4);
+    if(variant==2)p.blocks[1]->AppendNewInst(ValueOpcode::GetTessellationAttribute,{Value(uint32_t(TessellationAttribute::ControlOutput)),Value(0u),Value(true)});
+    if(variant==3)branch(1,1);
+    if(variant==4)branch(4,3);
+    return Msl::ValidateTessellationBarrierFlow(p);
+  };
+  Check(fixture(0),"reconverged patch barrier rejected");
+  for(unsigned i=1;i<5;++i)Check(!fixture(i),"unsafe patch barrier accepted");
+}
+
 void TestPredicatedTessellationPatchAddress() {
   using namespace ShaderRecompiler;
   using namespace ShaderRecompiler::IR;
+  for(unsigned variant=0;variant<6;++variant){
   Program program;program.stage=ShaderType::TessellationControl;
   program.block_storage.push_back(std::make_unique<Block>());
   auto* block=program.block_storage.back().get();program.blocks.push_back(block);
   const auto emit=[&](ValueOpcode op,std::initializer_list<Value> args){return Value(&block->AppendNewInst(op,args));};
   const auto invocation=emit(ValueOpcode::GetBuiltin,{Value(static_cast<uint32_t>(StageInputKind::InvocationId)),Value(0u)});
   const auto active=emit(ValueOpcode::ULessThan32,{invocation,Value(1u)});
+  const auto other=emit(ValueOpcode::ULessThan32,{invocation,Value(3u)});
+  auto guard=active;
+  if(variant==1)guard=emit(ValueOpcode::LogicalAnd,{active,other});
+  if(variant==2)guard=emit(ValueOpcode::LogicalAnd,{other,active});
+  if(variant==3)guard=emit(ValueOpcode::LogicalAnd,{other,emit(ValueOpcode::ConditionRef,{emit(ValueOpcode::LogicalAnd,{active,other})})});
+  if(variant==4)guard=emit(ValueOpcode::LogicalOr,{active,other});
+  if(variant==5)guard=other;
   const auto selected=emit(ValueOpcode::SelectU32,{active,Value(1u),invocation});
   const auto low24=emit(ValueOpcode::BitFieldUExtract,{selected,Value(0u),Value(24u)});
   const auto delta=emit(ValueOpcode::IMul32,{low24,Value(96u)});
@@ -4358,7 +4484,7 @@ void TestPredicatedTessellationPatchAddress() {
   const auto base=emit(ValueOpcode::TessellationBase,{Value(0u)});
   const auto handle=emit(ValueOpcode::GetBufferResource,{Value(0u),Value(0u),Value(0u),Value(0u)});
   program.memory_info.push_back({.kind=ResourceKind::Buffer,.offen=true});
-  auto& store=block->AppendNewInst(ValueOpcode::StoreBufferU32,{handle,Value(0u),address,base,Value(0x3f800000u),active});
+  auto& store=block->AppendNewInst(ValueOpcode::StoreBufferU32,{handle,Value(0u),address,base,Value(0x3f800000u),guard});
   store.SetFlags(MemoryFlags{.index=0});
   ShaderVertexInputInfo vertex{};vertex.tess={.input_control_points=1,.output_control_points=4,.ls_stride=8,.hs_stride=48,.domain=2,.partitioning=2,.output_topology=3};
   CompileOptions opts{};opts.stage=program.stage;opts.input_info.vertex=&vertex;
@@ -4366,10 +4492,14 @@ void TestPredicatedTessellationPatchAddress() {
   size_t count=0;
   for(const auto& inst:*block) if(inst.GetOpcode()==ValueOpcode::SetTessellationAttribute) {
     ++count;
-    Check(inst.Arg(0).U32()==static_cast<uint32_t>(TessellationAttribute::PatchOutput) && inst.Arg(1).IsImmediate() && inst.Arg(1).U32()==32672u && inst.Arg(3).Resolve()==active.Resolve(),
-      "predicated ring arithmetic lost per-patch output address or EXEC");
+    Check(inst.Arg(3).Resolve()==guard.Resolve(),"predicated ring store changed EXEC");
+    if(variant<4)Check(inst.Arg(0).U32()==static_cast<uint32_t>(TessellationAttribute::PatchOutput) && inst.Arg(1).IsImmediate() && inst.Arg(1).U32()==32672u,
+      "implied EXEC ring arithmetic lost per-patch output address");
+    else Check(inst.Arg(0).U32()==static_cast<uint32_t>(TessellationAttribute::ControlOutput) && !inst.Arg(1).IsImmediate(),"unsafe predicate substituted");
   }
   Check(count==1,"tessellation patch write disappeared");
+  }
+  std::puts("PASS: predicated ring addressing with conjuncts and non-implying controls");
 }
 
 void TestBranchedTessellationStride() {
@@ -4441,6 +4571,26 @@ void TestMaskedPatchOrdinalStride() {
   ShaderTessellationInputInfo tess{.input_control_points=4,.output_control_points=4};
   AnalyzeTessellationPrograms(local,control,tess);
   Check(tess.ls_stride==64 && tess.hs_stride==80,"masked patch ordinal changed tessellation stride");
+}
+
+// Isolated CP field masked in the packed HS ID; 256 bytes per output.
+// The words use the same integer operation semantics as the captured HS,
+// with no game-specific constants for the selected vertex count.
+void TestMaskedControlPointStride() {
+  using namespace ShaderRecompiler;
+  const uint32_t local[]={0x161406c0u,0xdb7c0000u,0x0000000au,0xbe802006u};
+  const uint32_t control[]={
+    0x365802ffu,0xffu, // v_and_b32 v44,0xff,v1 (patch ordinal)
+    0x360002ffu,0x1f00u, // v_and_b32 v0,0x1f00,v1 (CP field)
+    0xd7460000u,0x0401152cu, // v_lshl_add_u32 v0,v44,10,v0
+    0xe0785034u,0x02110d00u, // buffer_store_dwordx4 ... v0 ... s2
+    0xbf810000u
+  };
+  for(uint32_t n=1;n<=32;++n) {
+    ShaderTessellationInputInfo tess{.input_control_points=n,.output_control_points=n};
+    AnalyzeTessellationPrograms(local,control,tess,false);
+    Check(tess.ls_stride==64 && tess.hs_stride==256,"masked control field lost affine stride");
+  }
 }
 
 void TestWideTessellationStride() {
@@ -8057,7 +8207,7 @@ void TestNewShaderRecompilerCfgConsecutiveNativePhis() {
       EncodeSMovB32(3, 132),                          //       s3 = 4
       EncodeVop1(0x01, 0, 2),                         // v_mov_b32 v0, s2
       EncodeVop1(0x01, 1, 3),                         // v_mov_b32 v1, s3
-      EncodeExp0(0x0c, 0x3),  EncodeExp1(0, 0, 1, 0), // POS0.xy
+      EncodeExp0(0x0c, 0x3),  EncodeExp1(0, 1, 0, 0), // POS0.xy (both live)
       EncodeSopp(0x01),
   };
 
@@ -14225,6 +14375,9 @@ void TestPixelProgramCacheBindingIdentity() {
   depth_export.ps_depth_export_enable = true;
   Check(MakeStageStaticKey(no_depth_export) != MakeStageStaticKey(depth_export),
         "pixel shader identity omitted depth-export semantics");
+  auto sample=no_depth_export;sample.ps_sample_shading=true;
+  auto noop=no_depth_export;noop.ps_execute_on_noop=true;
+  Check(MakeStageStaticKey(no_depth_export)!=MakeStageStaticKey(sample) && MakeStageStaticKey(no_depth_export)!=MakeStageStaticKey(noop),"pixel shader identity omitted early-Z safety state");
 
   auto check_program_identity = [&](std::span<const uint32_t> shader) {
     HW::PixelShaderInfo regs{};
@@ -14499,6 +14652,43 @@ void TestSpirvEmissionOwnsRequirements() {
   CheckSpirvBinaryValidates(binary);
   Check((DisassembleSpirvBinary(binary).find("BuiltIn SubgroupLocalInvocationId") != std::string::npos),
         "emission reused requirements from an earlier IR version");
+}
+
+void TestDisabledExportSources() {
+  using namespace ShaderRecompiler;
+  using namespace ShaderRecompiler::IR;
+  // Validate every raw and compressed color mask on the actual decoder,
+  // SSA pipeline and final IR. Disabled register reads must disappear;
+  // a packed DWORD remains live if either of its two channels is enabled.
+  for(bool compressed:{false,true})for(uint32_t mask=0;mask<16;++mask) {
+    const uint32_t shader[]={
+      EncodeVop1(0x01,4,129),EncodeVop1(0x01,5,130),
+      EncodeVop1(0x01,6,131),EncodeVop1(0x01,7,132),
+      EncodeExp0(0,mask,true,compressed,true),EncodeExp1(4,5,6,7),EncodeSopp(0x01)};
+    auto opts=MakeCompileOptions(ShaderType::Pixel);
+    auto result=RecompileForTest(shader,opts);
+    CheckSpirvBinaryValidates(result.spirv);
+    unsigned exports=0;
+    for(const auto* b:result.program.blocks)for(const auto& inst:*b)if(inst.GetOpcode()==ValueOpcode::SetAttribute){
+      ++exports;const auto& e=result.program.export_info.at(inst.Flags<ExportFlags>().index);
+      Check(e.en==mask&&e.compr==compressed&&e.vm,"export flags changed");
+      const auto* data=inst.Arg(0).ResolveInstruction();
+      Check(data&&data->GetOpcode()==ValueOpcode::CompositeConstructU32x4,"expected export vector");
+      for(unsigned i=0;i<4;++i){const bool used=compressed?(i<2&&(mask&(3u<<(i*2)))):bool(mask&(1u<<i));auto v=data->Arg(i).Resolve();Check(v.IsImmediate()&&v.GetType()==Type::U32&&v.U32()==(used?i+1:0),"wrong live export source");}
+    }
+    Check(exports==1,"export or valid mask was removed");
+  }
+  // Actual game pattern: an auxiliary position export uses only z; x/y/w
+  // name a live scalar spill register that is not exported at all.
+  const uint32_t code[]={EncodeVop3Word0(0x361,107),EncodeVop3Word1(5+256,130,0), // v_writelane_b32 v107, v5, 2
+      EncodeVop1(0x01,8,129),EncodeExp0(0x0d,4,false),EncodeExp1(107,107,8,107),
+      EncodeExp0(0x0c,15),EncodeExp1(8,8,8,8),EncodeSopp(0x01)};
+  auto opts=MakeCompileOptions(ShaderType::Vertex);
+  auto result=RecompileForTest(code,opts);
+  auto msl=Msl::EmitProgram(result.program,opts.input_info);
+  Check(msl.success,"disabled auxiliary export retained unsupported wave instruction");
+  for(const auto* b:result.program.blocks)for(const auto& inst:*b)Check(inst.GetOpcode()!=ValueOpcode::WriteLane,"dead WriteLane survives masked export");
+  std::puts("PASS: 32 raw/packed export masks and disabled vertex spill operand");
 }
 
 void TestRepeatedExportsHaveOneInterface() {
@@ -14904,10 +15094,232 @@ static bool DumpComputeIrFromEnv() {
   return true;
 }
 
+#if defined(__APPLE__)
+static bool ReplayNativeVariant(const Libs::Graphics::Metal::NativeVariant& variant,std::string& source,bool scoped=false,bool volume_bounds=false,bool early_audit=false,bool predicated_read=false) {
+    using namespace Libs::Graphics;
+    using namespace ShaderRecompiler;
+    ShaderPixelInputInfo ps{};ShaderComputeInputInfo cs{};CompileOptions opts{};std::array<uint32_t,64> users{};
+    if(!variant.Restore(ps,cs,opts,users)){std::fprintf(stderr,"unsupported or invalid stage metadata\n");return false;}
+    auto translated=TranslateProgram(variant.code,opts);
+    if(variant.spec.buffers.size()!=translated.program.info.buffers.size() || variant.spec.images.size()!=translated.program.info.images.size()){
+        std::fprintf(stderr,"resource layout mismatch during variant replay\n");return false;
+    }
+    PrepareProgramForEmission(translated.program,opts,variant.spec,variant.push);
+    auto emitted=Msl::EmitProgram(translated.program,opts.input_info);
+    if(!emitted.success){for(const auto& why:emitted.unsupported)std::fprintf(stderr,"[Replay] %s\n",why.c_str());return false;}
+    if(!variant.MatchesSource(emitted.source) || Metal::NativeMslFunctionKey(variant.base,uint32_t(variant.stage),emitted.source)!=variant.native){
+        std::fprintf(stderr,"variant source/key mismatch, captured=%016llx actual=%016llx bytes=%zu/%u (check emitter flags/build)\n",(unsigned long long)variant.native,(unsigned long long)Metal::NativeMslFunctionKey(variant.base,uint32_t(variant.stage),emitted.source),emitted.source.size(),variant.source_bytes);return false;
+    }
+    if(early_audit){
+        if(variant.stage!=ShaderType::Pixel)return false;
+        // Source/key exact replay above used the original captured flags.
+        // Test only the effective singleton sample flag, with the runtime
+        // guest AA proof still required before a real draw can use it.
+        ps.ps_sample_shading=false;
+        std::map<std::string,unsigned> effects;unsigned dynamic_vm=0,depth_exports=0,insts=0;
+        for(const auto* block:translated.program.blocks)for(const auto& i:*block){
+            ++insts;
+            if(i.GetOpcode()==IR::ValueOpcode::SetAttribute){
+                const auto& e=translated.program.export_info.at(i.Flags<IR::ExportFlags>().index);
+                depth_exports+=e.kind==IR::ExportTargetKind::MrtZ;
+                if(e.vm){const auto p=i.Arg(1).Resolve();dynamic_vm+=!p.IsImmediate() || p.GetType()!=IR::Type::U1 || !p.U1();}
+            }else if(IR::HasSideEffects(i.GetOpcode()))++effects[std::to_string(uint32_t(i.GetOpcode()))];
+        }
+        std::printf("[EarlyZAudit] guest=%016llx IR=%u dynamic_vm=%u depth_exports=%u guest_early=%d kill=%d depth=%d mask=%d noop=%d",
+            (unsigned long long)variant.guest,insts,dynamic_vm,depth_exports,ps.ps_early_z,ps.ps_pixel_kill_enable,ps.ps_depth_export_enable,ps.ps_sample_mask_export_enable,ps.ps_execute_on_noop);
+        for(const auto& [op,count]:effects)std::printf(" side_effect_%s=%u",op.c_str(),count);
+        std::printf(" reference_opcode=%u reference_u32_opcode=%u\n",unsigned(IR::ValueOpcode::Reference),unsigned(IR::ValueOpcode::ReferenceU32));
+        setenv("KYTY_MSL_EARLY_Z_PURE_IR","1",1);
+        auto candidate=Msl::EmitProgram(translated.program,opts.input_info);
+        unsetenv("KYTY_MSL_EARLY_Z_PURE_IR");
+        if(!candidate.success || candidate.wave64_pair!=emitted.wave64_pair || candidate.device_lds_dwords!=emitted.device_lds_dwords)return false;
+        std::printf("[EarlyZCandidate] enabled=%d bytes=%zu/%zu native=%016llx\n",
+            candidate.source.find("[[early_fragment_tests]]")!=std::string::npos,candidate.source.size(),emitted.source.size(),
+            (unsigned long long)Metal::NativeMslFunctionKey(variant.base,uint32_t(variant.stage),candidate.source));
+        source=std::move(candidate.source);return true;
+    }
+    if(scoped || volume_bounds || predicated_read){
+        if(scoped){setenv("KYTY_MSL_STRUCTURED_LOCALS","1",1);setenv("KYTY_LOG_MSL_FLOW","1",1);}
+        if(volume_bounds)setenv("KYTY_MSL_VOLUME_STORE_BOUNDS","1",1);
+        if(predicated_read)setenv("KYTY_MSL_PREDICATED_IMAGE_READ","1",1);
+        auto candidate=Msl::EmitProgram(translated.program,opts.input_info);
+        if(scoped){unsetenv("KYTY_MSL_STRUCTURED_LOCALS");unsetenv("KYTY_LOG_MSL_FLOW");}
+        if(volume_bounds)unsetenv("KYTY_MSL_VOLUME_STORE_BOUNDS");
+        if(predicated_read)unsetenv("KYTY_MSL_PREDICATED_IMAGE_READ");
+        if(!candidate.success || candidate.wave64_pair!=emitted.wave64_pair || candidate.device_lds_dwords!=emitted.device_lds_dwords)return false;
+        std::printf("[Candidate] original=%zu optimized=%zu native=%016llx\n",emitted.source.size(),candidate.source.size(),(unsigned long long)Metal::NativeMslFunctionKey(variant.base,uint32_t(variant.stage),candidate.source));
+        source=std::move(candidate.source);
+    }else source=std::move(emitted.source);
+    return true;
+}
+static void TestSingleSampleEarlyZGate() {
+    using namespace Libs::Graphics;
+    HW::Context ctx{};
+    ShaderPixelInputInfo ps{};ps.ps_early_z=true;ps.ps_sample_shading=true;
+    HW::DepthControl dc{};dc.z_enable=true;ctx.SetDepthControl(dc);
+    HW::DepthRenderTarget depth{};depth.z_read_base_addr=0x10000;ctx.SetDepthRenderTarget(depth);
+    Check(Metal::GuestSingleSampleEarlyZ(ctx,ps),"singleton early-Z proof rejected");
+    auto reject=[&](const HW::Context& c){Check(!Metal::GuestSingleSampleEarlyZ(c,ps),"multisample or unknown raster admitted");};
+    for(unsigned field=0;field<2;++field){
+        auto c=ctx;auto aa=c.GetAaConfig();
+        if(field==0)aa.msaa_num_samples=1;else aa.msaa_exposed_samples=1;
+        c.SetAaConfig(aa);reject(c);
+    }
+    for(unsigned field=0;field<4;++field){
+        auto c=ctx;auto eq=c.GetEqaaControl();
+        switch(field){case 0:eq.max_anchor_samples=1;break;case 1:eq.ps_iter_samples=1;break;
+                      case 2:eq.mask_export_num_samples=1;break;case 3:eq.alpha_to_mask_num_samples=1;break;}
+        c.SetEqaaControl(eq);reject(c);
+    }
+    {auto c=ctx;auto d=depth;d.z_info.num_samples=1;c.SetDepthRenderTarget(d);reject(c);}
+    {auto c=ctx;auto d=depth;d.z_read_base_addr=0;c.SetDepthRenderTarget(d);reject(c);}
+    {auto c=ctx;auto d=dc;d.z_enable=false;c.SetDepthControl(d);reject(c);}
+    for(unsigned slot=0;slot<8;++slot)for(unsigned fragments=0;fragments<2;++fragments){
+        auto c=ctx;HW::ColorBase base{};base.addr=0x20000;c.SetColorBase(slot,base);
+        HW::ColorAttrib attr{};if(fragments)attr.num_fragments=1;else attr.num_samples=1;c.SetColorAttrib(slot,attr);reject(c);
+    }
+    for(unsigned i=0;i<5;++i){auto bad=ps;
+        switch(i){case 0:bad.ps_early_z=false;break;case 1:bad.ps_pixel_kill_enable=true;break;
+        case 2:bad.ps_depth_export_enable=true;break;case 3:bad.ps_sample_mask_export_enable=true;break;case 4:bad.ps_execute_on_noop=true;break;}
+        Check(!Metal::GuestSingleSampleEarlyZ(ctx,bad),"unsafe fragment flags admitted");
+    }
+    std::vector<uint32_t> raw,effective;BuildStageStaticKey(ps,raw);
+    ps.ps_sample_shading=false;BuildStageStaticKey(ps,effective);
+    Check(raw.size()==effective.size() && raw!=effective,"effective early-Z state not keyed");
+    std::puts("PASS: singleton early-Z proof; AA, EQAA, all eight color slots, depth, fragment flags, static key");
+}
+
+static void TestNativeVariantRoundtrip() {
+    using namespace Libs::Graphics;
+    using namespace ShaderRecompiler;
+    using Metal::NativeVariant;
+    const uint32_t pixel_code[]={0x7e0822f9u,0x00040609u,EncodeExp0(0x00,0x1),EncodeExp1(4,0,0,0),EncodeSopp(0x01)};
+    const uint32_t compute_code[]={EncodeSopp(0x01)};
+    for(auto stage:{ShaderType::Pixel,ShaderType::Compute}) {
+        ShaderPixelInputInfo ps{};ps.ps_system_input_base=9;ps.ps_pos_x=true;ps.ps_sample_shading=true;ps.ps_execute_on_noop=true;
+        ShaderComputeInputInfo cs=RegressionComputeInputInfo();cs.wave_size=32;cs.threads_num[0]=32;
+        auto opts=MakeCompileOptions(stage);opts.dump_ir=false;opts.early_dump=false;opts.shader_hash=0x13579bdfu;opts.wave_size=stage==ShaderType::Pixel?64:32;
+        std::vector<uint32_t> state;auto code=stage==ShaderType::Pixel?std::span<const uint32_t>(pixel_code):std::span<const uint32_t>(compute_code);
+        if(stage==ShaderType::Pixel){opts.input_info.pixel=&ps;BuildStageStaticKey(ps,state);}else{opts.input_info.compute=&cs;BuildStageStaticKey(cs,state);}
+        auto translated=TranslateProgram(code,opts);IR::ResourceSpecialization spec;
+        Check(translated.program.info.buffers.empty()&&translated.program.info.images.empty(),"variant fixture unexpectedly needs resources");
+        PrepareProgramForEmission(translated.program,opts,spec,3);auto msl=Msl::EmitProgram(translated.program,opts.input_info);
+        Check(msl.success,"variant fixture MSL emission failed");
+        const auto native=Metal::NativeMslFunctionKey(opts.shader_hash,uint32_t(stage),msl.source);
+        auto record=NativeVariant::Make(opts,code,state,spec,3,opts.shader_hash,native,msl.source);
+        auto words=record.Encode();NativeVariant decoded;
+        Check(NativeVariant::Decode(words,decoded) && decoded.Encode()==words,"variant metadata failed roundtrip");
+        std::string replay;Check(ReplayNativeVariant(decoded,replay)&&replay==msl.source,"offline stage replay changed exact source");
+        auto bad=words;bad[14]^=1;Check(!NativeVariant::Decode(bad,decoded),"corrupt variant accepted");
+        bad=words;bad.pop_back();Check(!NativeVariant::Decode(bad,decoded),"truncated variant accepted");
+        record.spec.buffers.push_back({.packed_stride=0x102004u,.descriptor_format=Prospero::BufferFormat::k32_32_32_32Float,.descriptor_swizzle=DstSel(7,6,5,4),.zero_stride_oob=true});
+        record.spec.images.push_back({.numeric_class=Prospero::TextureNumericClass::Float,.dimension=Decoder::ImageDimension::Unknown,.mip_count=7,.conversion_format=Prospero::BufferFormat::k32_32_32_32Float,.shader_swizzle=DstSel(7,6,5,4),.indirect_root=4,.indirect_mapping_offset=16,.indirect_search_iterations=2,.cube=true,.fmask=true});
+        Check(NativeVariant::Decode(record.Encode(),decoded) && decoded.spec==record.spec,"resource specialization serialization lost fields");
+    }
+    std::puts("PASS: versioned PS/CS variant record roundtrip, exact offline MSL and native identity, full resource fields, corrupt and truncated rejection");
+}
+#endif
+
 int main(int argc,char** argv) {
   using namespace Libs::Graphics;
 
   EnsureConfigInitialized();
+#if defined(__APPLE__)
+  if(argc==2 && std::strcmp(argv[1],"--native-variant-test")==0){TestNativeVariantRoundtrip();return 0;}
+  if(argc==2 && std::strcmp(argv[1],"--single-sample-earlyz-test")==0){TestSingleSampleEarlyZGate();return 0;}
+  if(argc==4 && (std::strcmp(argv[1],"--native-variant-replay")==0 || std::strcmp(argv[1],"--native-variant-scope")==0 || std::strcmp(argv[1],"--native-variant-compare-audit")==0 || std::strcmp(argv[1],"--native-variant-volume-bounds")==0 || std::strcmp(argv[1],"--native-variant-earlyz")==0 || std::strcmp(argv[1],"--native-variant-predicated-read")==0)){
+    using Metal::NativeVariant;
+    auto* f=std::fopen(argv[2],"rb");if(!f)return 1;
+    if(std::fseek(f,0,SEEK_END)!=0){std::fclose(f);return 1;}const auto bytes=std::ftell(f);
+    if(bytes<=0 || bytes%4 || uint64_t(bytes)>uint64_t(NativeVariant::MaxWords)*4){std::fclose(f);return 1;}
+    std::rewind(f);std::vector<uint32_t> words(bytes/4);const bool read=std::fread(words.data(),4,words.size(),f)==words.size();std::fclose(f);
+    NativeVariant v;if(!read || !NativeVariant::Decode(words,v))return 1;
+    if(std::strcmp(argv[1],"--native-variant-compare-audit")==0){
+        using namespace ShaderRecompiler::Decoder;
+        Program decoded{};DecodeProgram(v.code,decoded);
+        unsigned lg=0,nlg=0;
+        for(const auto& inst:decoded.instructions){
+            if(inst.opcode==Opcode::V_CMP_LG_F32||inst.opcode==Opcode::V_CMPX_LG_F32)++lg;
+            if(inst.opcode==Opcode::V_CMP_NLG_F32||inst.opcode==Opcode::V_CMPX_NLG_F32)++nlg;
+        }
+        std::printf("[CompareAudit] guest=%016llx native=%016llx instructions=%zu LG=%u NLG=%u\n",
+            (unsigned long long)v.guest,(unsigned long long)v.native,decoded.instructions.size(),lg,nlg);
+        if(std::strcmp(argv[3],"unused")!=0) {
+            const auto disasm=ProgramToString(decoded);
+            auto* file=std::fopen(argv[3],"wb");if(!file)return 1;
+            const bool ok=std::fwrite(disasm.data(),1,disasm.size(),file)==disasm.size();
+            const bool closed=std::fclose(file)==0;if(!ok||!closed)return 1;
+        }
+        return 0;
+    }
+    const bool scoped=std::strcmp(argv[1],"--native-variant-scope")==0;
+    const bool bounds=std::strcmp(argv[1],"--native-variant-volume-bounds")==0;
+    const bool early_audit=std::strcmp(argv[1],"--native-variant-earlyz")==0;
+    const bool predicated_read=std::strcmp(argv[1],"--native-variant-predicated-read")==0;
+    std::string msl;if(!ReplayNativeVariant(v,msl,scoped,bounds,early_audit,predicated_read))return 2;
+    auto* out=std::fopen(argv[3],"wb");if(!out)return 1;
+    const bool ok=std::fwrite(msl.data(),1,msl.size(),out)==msl.size();const bool closed=std::fclose(out)==0;if(!ok||!closed)return 1;
+    std::printf("PASS: %s captured stage=%u guest=%016llx original_native=%016llx bytes=%zu\n",early_audit?"early-Z candidate after exact replay":bounds?"volume-bounds candidate after exact replay":scoped?"scoped candidate after exact replay":predicated_read?"predicated image read candidate after exact replay":"exact",uint32_t(v.stage),(unsigned long long)v.guest,(unsigned long long)v.native,msl.size());return 0;
+  }
+#endif
+#if defined(__APPLE__) && defined(__aarch64__) && KYTY_GUEST_CPU_EMULATED
+  if(argc==2 && std::strcmp(argv[1],"--pthread-lifetime-only")==0) {
+    using namespace Libs::LibKernel;
+    Loader::GuestCpu::Init();Libs::LibKernel::Initialize();
+    (void)Common::Singleton<Loader::RuntimeLinker>::Instance();
+    // cmp dword ptr [rdi],0; je loop; xor eax,eax; ret. Real x86-64 guest
+    // entry, executed by the production pthread/FEX stack and cleanup paths.
+    constexpr uint8_t guest[]={0x83,0x3f,0x00,0x74,0xfb,0x31,0xc0,0xc3};
+    auto code=mmap(nullptr,16384,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
+    Check(code!=MAP_FAILED,"guest code mmap failed");std::memcpy(code,guest,sizeof(guest));
+    Check(mprotect(code,16384,PROT_READ)==0,"guest code protect failed");
+    constexpr size_t stack_size=1<<20;
+    auto stack=mmap(nullptr,stack_size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
+    Check(stack!=MAP_FAILED,"guest stack mmap failed");
+    PthreadAttr attr=nullptr;Check(PthreadAttrInit(&attr)==OK && PthreadAttrSetstack(&attr,stack,stack_size)==OK,"guest stack attr failed");
+    alignas(64) std::atomic<uint32_t> gate{0};
+    const auto create=[&](){Pthread p=nullptr;Check(PthreadCreate(&p,&attr,reinterpret_cast<pthread_entry_func_t>(code),&gate,"LifetimeTest")==OK && p,"guest pthread create failed");return p;};
+    auto p=create();PthreadQueuePendingSignal(p,30);Check(PthreadHasPendingSignal(p,30),"signal queue failed");
+    std::atomic<int> results[2]{};results[0]=results[1]=123456;
+    std::barrier start(3);std::thread a([&]{start.arrive_and_wait();results[0]=PthreadJoin(p,nullptr);});std::thread b([&]{start.arrive_and_wait();results[1]=PthreadJoin(p,nullptr);});start.arrive_and_wait();
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+    while(results[0]==123456 && results[1]==123456 && std::chrono::steady_clock::now()<deadline)std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool rejected=results[0]==KERNEL_ERROR_EOPNOTSUPP || results[1]==KERNEL_ERROR_EOPNOTSUPP;
+    gate.store(1,std::memory_order_release);a.join();b.join();
+    Check(rejected && ((results[0]==OK && results[1]==KERNEL_ERROR_EOPNOTSUPP)||(results[1]==OK && results[0]==KERNEL_ERROR_EOPNOTSUPP)),"concurrent guest joins not serialized");
+    Check(!PthreadHasPendingSignal(p,30) && PthreadJoin(p,nullptr)==KERNEL_ERROR_ESRCH,"retired thread retained state");
+    gate.store(0);auto successor=create();Check(successor!=p,"premature handle reuse");
+    Check(PthreadCancel(p)==KERNEL_ERROR_ESRCH && !PthreadKillHost(p,0),"stale handle reached native pthread");
+    gate.store(1,std::memory_order_release);Check(PthreadJoin(successor,nullptr)==OK,"successor was disturbed");
+    std::array<Pthread,3> retired{};for(auto& t:retired){t=create();Check(t!=p && PthreadJoin(t,nullptr)==OK,"early reuse before retirement batch");}
+    gate.store(0);auto recycled=create();Check(recycled==p && !PthreadHasPendingSignal(recycled,30),"retirement batch did not reset generation state");
+    gate.store(1,std::memory_order_release);Check(PthreadJoin(recycled,nullptr)==OK,"recycled thread join failed");
+    PthreadAttrDestroy(&attr);munmap(stack,stack_size);munmap(code,16384);
+    std::puts("PASS: real FEX guest pthread double join, retired-handle cancel, signal clearing and batched recycling");return 0;
+  }
+#endif
+  if(argc==4 && std::strcmp(argv[1],"--vertex-export-shape")==0) {
+    using namespace ShaderRecompiler;
+    std::vector<uint32_t> code;
+    auto* f=std::fopen(argv[2],"rb");Check(f!=nullptr,"vertex capture missing");
+    Check(std::fseek(f,0,SEEK_END)==0,"shader seek failed");const auto bytes=std::ftell(f);Check(bytes>0&&bytes<16*1024*1024&&bytes%4==0,"invalid vertex shader size");
+    std::rewind(f);code.resize(bytes/4);Check(std::fread(code.data(),4,code.size(),f)==code.size(),"shader read failed");std::fclose(f);
+    ShaderVertexInputInfo vs{};vs.pa_cl_vs_out_cntl=0;
+    auto opts=MakeCompileOptions(ShaderType::Vertex);opts.input_info.vertex=&vs;opts.dump_ir=false;opts.wave_size=64;
+    std::array<uint32_t,16> user{};user[12]=0x100000;opts.user_data=user;
+    auto translated=TranslateProgram(code,opts);
+    IR::ResourceSpecialization spec;
+    for(const auto& b:translated.program.info.buffers)spec.buffers.push_back({.packed_stride=b.packed_stride,.descriptor_format=Prospero::BufferFormat::k32_32_32_32Float});
+    for(const auto& im:translated.program.info.images)spec.images.push_back({.numeric_class=Prospero::TextureNumericClass::Float,.dimension=im.dimension});
+    PrepareProgramForEmission(translated.program,opts,spec);
+    unsigned writes=0;for(const auto* b:translated.program.blocks)for(const auto& inst:*b)writes+=inst.GetOpcode()==IR::ValueOpcode::WriteLane;
+    Check(writes==0,"captured masked spill still live");
+    const auto msl=Msl::EmitProgram(translated.program,opts.input_info);
+    for(const auto& why:msl.unsupported)std::fprintf(stderr,"[VertexExportShape unsupported] %s\n",why.c_str());
+    Check(msl.success,"captured vertex shape failed MSL emission");
+    auto* dst=std::fopen(argv[3],"wb");Check(dst!=nullptr,"MSL output missing");Check(std::fwrite(msl.source.data(),1,msl.source.size(),dst)==msl.source.size(),"MSL write failed");std::fclose(dst);
+    std::printf("PASS: modeled captured vertex export, no live WriteLane, native MSL %zu bytes\n",msl.source.size());return 0;
+  }
   if(argc==4 && (std::strcmp(argv[1],"--compute-scalar-shape")==0 ||
                  std::strcmp(argv[1],"--compute-image-shape")==0)) {
     const bool image_shape=std::strcmp(argv[1],"--compute-image-shape")==0;
@@ -15154,7 +15566,7 @@ int main(int argc,char** argv) {
       }
     }
     ShaderVertexInputInfo vertex{};vertex.logical_stage=stages[stage_index];vertex.tess=tess;
-    if(pull_model && stage_index==0) {
+    if((pull_model || (shape_only && in==4)) && stage_index==0) {
       // Captured live metadata from variants 3 and 4 has slots 32..34
       // with position/UV/edge offsets 12/28/0 in a 36-byte record.
       // Preserve the exact format/swizzle bits and semantic register mapping,
@@ -15169,7 +15581,7 @@ int main(int argc,char** argv) {
         vertex.resources_dst[j]={.register_start=int(regs[j]),.registers_num=int(components[j]),.attr_id=int(j),.fetch_index=0,.buffer_index=0};
       }
     }
-    if(shape_only && (in==16 || in==22) && stage_index==0) {
+    if(shape_only && in>4 && stage_index==0) {
       vertex.fetch_embedded=true;vertex.fetch_buffer_reg=0;vertex.fetch_attrib_reg=2;
       vertex.resources_num=2;vertex.buffers_num=1;
       const uint32_t records=static_cast<uint32_t>(in)*2u;
@@ -15180,6 +15592,42 @@ int main(int argc,char** argv) {
         std::copy_n(words,4,vertex.resources[j].fields);
         vertex.resources_dst[j]={.register_start=int(regs[j]),.registers_num=int(components[j]),.attr_id=int(j),.fetch_index=0,.buffer_index=0};
       }
+    }
+    // Batch translation uses the recorded local-stage attribute layout
+    // instead of guessing from the control-point count. Only descriptor
+    // metadata is consumed: substitute bounded fixture addresses and never
+    // dereference any recorded guest address.
+    if(shape_only && stage_index==0)if(const auto* path=std::getenv("KYTY_TESS_CAPTURE_METADATA")) {
+      auto* f=std::fopen(path,"r");Check(f!=nullptr,"capture metadata missing");
+      int embedded=-1,attrib=0,buffer=0,resources=0,groups=0;
+      std::array<bool,ShaderVertexInputInfo::RES_MAX> seen{};
+      std::array<uint64_t,ShaderVertexInputInfo::RES_MAX> bases; bases.fill(UINT64_MAX);
+      char line[512];unsigned parsed=0;
+      while(std::fgets(line,sizeof(line),f)) {
+        if(std::sscanf(line,"local embedded_fetch=%d attrib_reg=%d buffer_reg=%d resources=%d groups=%d",&embedded,&attrib,&buffer,&resources,&groups)==5) {
+          Check((embedded==0 || embedded==1) && attrib>=0 && attrib<32 && buffer>=0 && buffer<32 && resources>=0 && resources<=ShaderVertexInputInfo::RES_MAX && groups>=0 && groups<=ShaderVertexInputInfo::RES_MAX,"invalid capture layout");
+          continue;
+        }
+        int j=-1,semantic=-1,reg=-1,components=0,binding=-1;unsigned index=0;uint32_t words[4]{};
+        if(std::sscanf(line,"local attr %d semantic=%d reg=%d components=%d binding=%d index=%u V#=%x %x %x %x",&j,&semantic,&reg,&components,&binding,&index,&words[0],&words[1],&words[2],&words[3])!=10)continue;
+        Check(embedded>=0 && j>=0 && j<resources && !seen[j] && semantic>=0 && reg>=0 && components>0 && components<=4 && reg+components<=256 && binding>=0 && binding<groups,"invalid capture attribute");
+        std::copy_n(words,4,vertex.resources[j].fields);
+        vertex.resources_dst[j]={.register_start=reg,.registers_num=components,.attr_id=semantic,.fetch_index=index,.buffer_index=binding};
+        const auto& r=vertex.resources[j];const auto base=r.Base48();
+        if(bases[binding]==UINT64_MAX)vertex.buffers[binding]={.addr=0,.stride=r.Stride(),.num_records=r.NumRecords(),.fetch_index=index};
+        else Check(vertex.buffers[binding].stride==r.Stride() && vertex.buffers[binding].num_records==r.NumRecords() && vertex.buffers[binding].fetch_index==index,"inconsistent captured buffer group");
+        bases[binding]=std::min(bases[binding],base);seen[j]=true;++parsed;
+      }
+      std::fclose(f);Check(embedded>=0 && parsed==unsigned(resources),"incomplete capture layout");
+      vertex.fetch_embedded=embedded!=0;vertex.fetch_attrib_reg=attrib;vertex.fetch_buffer_reg=buffer;vertex.resources_num=resources;vertex.buffers_num=groups;
+      for(int g=0;g<groups;++g){Check(bases[g]!=UINT64_MAX,"empty capture group");vertex.buffers[g].addr=geometry+uint64_t(g)*0x10000u;}
+      for(int j=0;j<resources;++j) {
+        auto& r=vertex.resources[j];const auto g=vertex.resources_dst[j].buffer_index;const auto off=r.Base48()-bases[g];
+        Check(off==0 || off<vertex.buffers[g].stride,"captured attribute outside group");
+        const auto address=vertex.buffers[g].addr+off;Check(address<=UINT32_MAX,"fixture attribute address overflow");
+        r.fields[0]=uint32_t(address);r.fields[1]&=0xffff0000u;
+      }
+      std::printf("[TessCaptureModel] local resources=%d groups=%d (recorded layout, modeled backing)\n",resources,groups);
     }
     ShaderRecompiler::CompileOptions opts{};opts.stage=vertex.logical_stage;
     opts.user_data_base=stage_index==1?0:8;opts.user_data=std::span(user).first(user_count);opts.wave_size=static_cast<uint32_t>(wave);
@@ -15208,6 +15656,11 @@ int main(int argc,char** argv) {
       ShaderRecompiler::Msl::TessellationLayout layout;
       std::string error;
       Check(ShaderRecompiler::Msl::ReflectTessellationLayout(ir,opts.input_info,layout,error),error.c_str());
+      if(std::getenv("KYTY_TESS_DIAGNOSTIC_CFG"))for(size_t i=0;i<ir.block_info.size();++i) {
+        const auto& b=ir.block_info[i];const auto& t=b.terminator;
+        bool barrier=false,readback=false;for(const auto& inst:*ir.blocks[i]){barrier|=inst.GetOpcode()==ShaderRecompiler::IR::ValueOpcode::Barrier;readback|=inst.GetOpcode()==ShaderRecompiler::IR::ValueOpcode::GetTessellationAttribute && inst.Arg(0).U32()==uint32_t(ShaderRecompiler::IR::TessellationAttribute::ControlOutput);}
+        std::printf("[TessCFG] block=%u kind=%u true=%u false=%u merge=%u loop=%u barrier=%u control_read=%u\n",b.id,unsigned(t.kind),t.true_block,t.false_block,t.merge_block,unsigned(t.loop_header),unsigned(barrier),unsigned(readback));
+      }
       const auto emitted=ShaderRecompiler::Msl::EmitTessellationProgram(ir,opts.input_info,layout);
       auto* f=std::fopen(argv[13],"wb");Check(f!=nullptr,"cannot write diagnostic MSL");
       Check(std::fwrite(emitted.source.data(),1,emitted.source.size(),f)==emitted.source.size(),"MSL write failed");std::fclose(f);
@@ -15293,6 +15746,7 @@ int main(int argc,char** argv) {
   TestDeferredSpirvPhiPatching();
   TestCompilerStageInputOwnership();
   TestSpirvEmissionOwnsRequirements();
+  TestDisabledExportSources();
   TestRepeatedExportsHaveOneInterface();
   TestNewShaderRecompilerSpirvSizeBaselines();
   TestDemandDrivenSpirvDeclarations();
@@ -15319,9 +15773,14 @@ int main(int argc,char** argv) {
   TestScalarAshrI64Decoder();
   TestImageAtomicWidthDecoder();
   TestCompactDpp8();
+  TestDynamicVertexSpillRead();
+  TestPatchSubgroupPrefix();
+  TestSubgroupConditionalBarrierReplay();
+  TestPatchBarrierReconvergence();
   TestPredicatedTessellationPatchAddress();
   TestMaskedShiftZeroBits();
   TestMaskedPatchOrdinalStride();
+  TestMaskedControlPointStride();
   TestBranchedTessellationStride();
   TestWideTessellationStride();
   TestCapturedTruncF64();
@@ -15451,6 +15910,10 @@ int main(int argc,char** argv) {
   TestNewShaderRecompilerPixelPipelineEntry();
   TestComputeLdsAllocationIdentity();
   TestPixelProgramCacheBindingIdentity();
+#if defined(__APPLE__)
+  TestSingleSampleEarlyZGate();
+  TestNativeVariantRoundtrip();
+#endif
   TestGraphicsPushConstantPlacement();
   TestNewShaderRecompilerUnsupportedMemoryDecode();
 

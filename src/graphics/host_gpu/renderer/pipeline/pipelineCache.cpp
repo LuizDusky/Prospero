@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include <set>
+#include <unordered_set>
 #include "graphics/host_gpu/renderer/pipeline/flatSrtControl.h"
 #include "graphics/host_gpu/renderer/pipeline/compiledSrtExperiment.h"
 #include "graphics/host_gpu/renderer/productionProfile.h"
@@ -32,6 +33,8 @@
 #if defined(__APPLE__)
 #include "graphics/host_gpu/metal/metalRenderer.h"
 #include "graphics/host_gpu/metal/metalShader.h"
+#include "graphics/host_gpu/metal/metalNativeVariant.h"
+#include "graphics/host_gpu/metal/metalSingleSampleEarlyZ.h"
 #endif
 
 #include <filesystem>
@@ -54,6 +57,10 @@
 #include <xxhash.h>
 #include <cstdlib>
 #include <mutex>
+#include <optional>
+#if !defined(__APPLE__)
+namespace Libs::Graphics::Metal {class NativeMslCompileBatch;}
+#endif
 
 // KYTY_MSL_ONLY coverage: per-shader unsupported log (once per hash) and translated/unsupported counts.
 namespace {
@@ -894,7 +901,7 @@ struct PipelineCache::ProgramCache {
 	                               const ShaderRecompiler::CompileOptions&      options,
 	                               ShaderRecompiler::TranslateResult            translated,
 	                               ShaderRecompiler::IR::ResourceSpecialization specialization,
-	                               uint32_t push_data_start_dword) {
+	                               uint32_t push_data_start_dword, std::span<const uint32_t> original_code, std::span<const uint32_t> static_state, Metal::NativeMslCompileBatch* native_batch=nullptr) {
 #if defined(__APPLE__)
         if(Metal::UseNativeMetalBackend() && (options.stage==ShaderType::Local || options.stage==ShaderType::TessellationControl || options.stage==ShaderType::TessellationEvaluation)) {
             // Use real SRT/descriptor specialization from ProgramCache::Get.
@@ -911,13 +918,19 @@ struct PipelineCache::ProgramCache {
                 MslLogUnsupported(hash,options.stage,msl.unsupported);
                 EXIT("required tessellation shader could not be translated\n");
             }
-            const auto compiled=Metal::MetalShaderManager::Instance().CompileMslToFunction(msl.source,"main0",static_cast<uint32_t>(options.stage),hash);
-            if(!compiled.success) EXIT("required tessellation shader could not be compiled: %s\n",compiled.error_log.c_str());
-            MslCoverageCount(true,options.stage);
+            Metal::CaptureNativeVariant(options,original_code,static_state,specialization,push_data_start_dword,options.shader_hash,hash,msl.source);
+            if(native_batch)native_batch->Submit(std::move(msl.source),static_cast<uint32_t>(options.stage),hash);
+            else {
+                const auto compiled=Metal::MetalShaderManager::Instance().CompileMslToFunction(msl.source,"main0",static_cast<uint32_t>(options.stage),hash);
+                if(!compiled.success) EXIT("required tessellation shader could not be compiled: %s\n",compiled.error_log.c_str());
+                MslCoverageCount(true,options.stage);
+            }
             auto info=std::move(ir).TakeCompiledInfo();
             info.shader_hash=hash;info.native_msl=true;info.metal_tessellation=true;
             info.metal_tess_patch_base=layout.patch_base;info.metal_tess_patch_bytes=layout.patch_bytes;
             info.metal_tess_control_readback=layout.control_readback;
+            info.metal_tess_fused_factors=msl.fused_patch_factors;
+            info.metal_tess_phase_fusable=msl.patch_phase_fusable;
             std::fprintf(stderr,"[MetalTess] stage=%u guest=%016llx native=%016llx LS=%u HS=%u aux=%u@%u buffers=%zu\n",
                 (unsigned)options.stage,(unsigned long long)options.shader_hash,(unsigned long long)hash,
                 layout.local_stride,layout.control_stride,layout.patch_bytes,layout.patch_base,info.info.buffers.size());
@@ -1079,10 +1092,12 @@ struct PipelineCache::ProgramCache {
 					}
 				}
 				if (msl.success) {
-					auto compiled = Metal::MetalShaderManager::Instance().CompileMslToFunction(
-					    msl.source, "main0", static_cast<uint32_t>(options.stage), msl_hash);
-					if (compiled.success) {
-						MslCoverageCount(true, options.stage);
+                    Metal::CaptureNativeVariant(backend_options,original_code,static_state,specialization,push_data_start_dword,metal_hash,msl_hash,msl.source);
+                    Metal::MetalShaderCompileResult compiled;
+                    if(native_batch)native_batch->Submit(std::move(msl.source),static_cast<uint32_t>(options.stage),msl_hash);
+                    else compiled=Metal::MetalShaderManager::Instance().CompileMslToFunction(msl.source,"main0",static_cast<uint32_t>(options.stage),msl_hash);
+					if (native_batch || compiled.success) {
+						if(!native_batch)MslCoverageCount(true, options.stage);
 						const auto id = ++next_shader_id;
 						auto info = std::move(result.program).TakeCompiledInfo();
 						info.shader_hash = msl_hash;
@@ -1097,6 +1112,15 @@ struct PipelineCache::ProgramCache {
 					MslLogUnsupported(msl_hash, options.stage, {"MSL function compile failed: " + compiled.error_log});
 				} else {
 					MslLogUnsupported(msl_hash, options.stage, msl.unsupported);
+                    if(const char* dir=std::getenv("KYTY_MSL_FAILURE_CAPTURE_DIR")) {
+                        const auto path=std::filesystem::path(dir)/fmt::format("stage{}_guest_{:016x}_native_{:016x}.ir",unsigned(options.stage),options.shader_hash,msl_hash);
+                        std::error_code ec;std::filesystem::create_directories(path.parent_path(),ec);
+                        if(!ec && !std::filesystem::exists(path,ec))if(auto* f=std::fopen(path.c_str(),"wb")) {
+                            const auto text=ShaderRecompiler::IR::ProgramToString(result.program);
+                            std::fwrite(text.data(),1,text.size(),f);std::fclose(f);
+                            std::fprintf(stderr,"[MSLFailureCapture] guest=%016llx native=%016llx path=%s\n",(unsigned long long)options.shader_hash,(unsigned long long)msl_hash,path.c_str());
+                        }
+                    }
 				}
 				MslCoverageCount(false, options.stage);
 				const auto id = ++next_shader_id;
@@ -1173,7 +1197,7 @@ struct PipelineCache::ProgramCache {
 
 	template <typename InputInfo>
 	ShaderProgram Get(const ShaderParams& params, InputInfo& input_info,
-	                  uint32_t& push_data_cursor) {
+	                  uint32_t& push_data_cursor, Metal::NativeMslCompileBatch* native_batch=nullptr, ShaderProgramMissHook miss_hook={}) {
 		ProfileDetailScope profile("cpu_program_get", params.hash);
 		ShaderType stage;
 		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
@@ -1292,6 +1316,7 @@ struct PipelineCache::ProgramCache {
 		} else {
 			options.wave_size = input_info.wave_size;
 		}
+		miss_hook.Notify();
 		DumpShaderOriginal(stage_name, options.shader_hash, params.code);
 		auto translated = ShaderRecompiler::TranslateProgram(params.code, options);
 		if (entry == programs.end()) {
@@ -1306,7 +1331,7 @@ struct PipelineCache::ProgramCache {
             }
 		}
 		entry->second.permutations.push_back(CompilePermutation(
-		    stage_name, options, std::move(translated), entry->second.specialization, push_data_cursor));
+		    stage_name, options, std::move(translated), entry->second.specialization, push_data_cursor,params.code,lookup_key.static_state,native_batch));
 		const auto& permutation = entry->second.permutations.back();
 		input_info.stage = {.program = &permutation.program, .resources = &entry->second.resources};
 		permutation.program.bindings.AdvancePushData(push_data_cursor);
@@ -1627,7 +1652,7 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
     const HW::VertexShaderInfo& vertex_regs, const HW::PixelShaderInfo& pixel_regs,
     const HW::ShaderRegisters& sh, const HW::Context& context, const HW::UserConfig& user_config,
     std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping, bool pixel_active,
-    std::array<ShaderVertexInputInfo, 3>& vertex_info, ShaderPixelInputInfo& pixel_info) {
+    std::array<ShaderVertexInputInfo, 3>& vertex_info, ShaderPixelInputInfo& pixel_info, ShaderProgramMissHook miss_hook) {
 	ProfileDetailScope profile("cpu_graphics_programs");
 	const bool tess_active = user_config.GetPrimType() == Prospero::PrimitiveType::kPatch;
 	std::array<ShaderParams, 3> vertex_params;
@@ -1675,6 +1700,22 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 		{ ProfileDetailScope prepare("cpu_prepare_pixel_program", pixel_regs.ps_regs.data_addr);
 		  pixel_params = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info); }
 #if defined(__APPLE__)
+        // Preserve actual sample interpolation inputs. Only the effective
+        // per-sample execution flag used by the guarded native early-Z
+        // decision changes, and only after proving a singleton guest raster.
+        // The existing static key and variant capture serialize that flag.
+        static const bool single_sample_earlyz=[] {
+            const char* v=std::getenv("KYTY_METAL_EARLY_Z_SINGLE_SAMPLE");return v&&v[0]=='1';
+        }();
+        if(single_sample_earlyz && Metal::UseNativeMetalBackend() &&
+           pixel_params.code.size()>=1024 &&
+           Metal::GuestSingleSampleEarlyZ(context,pixel_info)){
+            pixel_info.ps_sample_shading=false;
+            static std::unordered_set<uint64_t> reported;
+            if(reported.size()<256 && reported.insert(pixel_params.hash).second)
+                std::fprintf(stderr,"[SingleSampleEarlyZ] guest=%016llx words=%zu singleton guest AA/EQAA/color/depth; retaining IR eligibility check\n",
+                    (unsigned long long)pixel_params.hash,pixel_params.code.size());
+        }
 		for (uint32_t i = 0; i < std::size(pixel_info.target_integer); i++) {
 			const auto channel_type = context.GetRenderTarget(i).info.channel_type;
 			pixel_info.target_integer[i] =
@@ -1744,8 +1785,14 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 	uint32_t          push_data_cursor =
 	    mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwordCount : 0;
 	GraphicsPrograms  result;
+    Metal::NativeMslCompileBatch* batch_ptr=nullptr;
+#if defined(__APPLE__)
+    std::optional<Metal::NativeMslCompileBatch> native_batch;
+    static const bool parallel_native=[] {const char* v=std::getenv("KYTY_METAL_STAGE_COMPILE_BATCH");const char* only=std::getenv("KYTY_MSL_ONLY");return v&&std::string_view(v)=="1"&&only&&std::string_view(only)=="1";}();
+    if(parallel_native && Metal::UseNativeMetalBackend() && !mesh_active){native_batch.emplace();batch_ptr=&*native_batch;}
+#endif
 	if (pixel_active) {
-		result.pixel = m_program_cache->Get(pixel_params, pixel_info, push_data_cursor);
+		result.pixel = m_program_cache->Get(pixel_params, pixel_info, push_data_cursor,batch_ptr,miss_hook);
 	}
 #if defined(__APPLE__)
     NativePixelParameterPlan native_linkage;
@@ -1763,9 +1810,19 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
     }
 #endif
 	for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
-		result.vertex[i] = m_program_cache->Get(vertex_params[i], vertex_info[i], push_data_cursor);
+		result.vertex[i] = m_program_cache->Get(vertex_params[i], vertex_info[i], push_data_cursor,batch_ptr,miss_hook);
 	}
 #if defined(__APPLE__)
+    // Native linkage was derived from finalized IR. Join all exact
+    // function jobs before any pipeline creation or argument encoder use.
+    if(native_batch)for(const auto& outcome:native_batch->Finish()){
+        if(!outcome.error.empty()){
+            MslLogUnsupported(outcome.hash,static_cast<ShaderType>(outcome.stage),{outcome.error});
+            MslCoverageCount(false,static_cast<ShaderType>(outcome.stage));
+            EXIT("native graphics stage batch compile failed: hash=%016llx stage=%u: %s\n",(unsigned long long)outcome.hash,outcome.stage,outcome.error.c_str());
+        }
+        MslCoverageCount(true,static_cast<ShaderType>(outcome.stage));
+    }
     const auto& final_vertex = vertex_info[tess_active ? 2u : 0u];
     if (final_vertex.metal_fixed_clip_mask != 0) {
         if (!final_vertex.stage || !final_vertex.stage.program->native_msl) {
@@ -1832,7 +1889,7 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,
                                                const HW::ShaderRegisters&   sh,
                                                ShaderComputeInputInfo&      input_info,
-                                               uint32_t direct_group_z_count,uint32_t group_z_index) {
+                                               uint32_t direct_group_z_count,uint32_t group_z_index,ShaderProgramMissHook miss_hook) {
 	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
 	const auto        params      = PrepareProgram(regs, sh, input_info);
 	// Metal's native emitter can back an oversized LDS with a private buffer.
@@ -1887,7 +1944,7 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 		}
 	}
 	uint32_t          push_data_cursor = 0;
-	auto program = m_program_cache->Get(params, input_info, push_data_cursor);
+	auto program = m_program_cache->Get(params, input_info, push_data_cursor,nullptr,miss_hook);
 	{
 		static std::mutex                   mutex;
 		static std::unordered_set<uint64_t> seen;

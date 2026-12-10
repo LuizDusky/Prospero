@@ -93,13 +93,23 @@ void Translator::V_INTERP_MOV_F32(const Decoder::Instruction& inst) {
 
 void Translator::EXP(const Decoder::Instruction& inst) {
 	uint32_t index = 0;
-	if (ExportTargetKindFromTarget(inst.exp.target, index) == IR::ExportTargetKind::Unknown) {
+	const auto kind=ExportTargetKindFromTarget(inst.exp.target, index);
+	if (kind == IR::ExportTargetKind::Unknown) {
 		EXIT("unsupported EXP target 0x%02x at pc 0x%08x", inst.exp.target, inst.pc);
 	}
 	std::array<IR::Value, 4> components {IR::Value(0u), IR::Value(0u), IR::Value(0u),
 	                                     IR::Value(0u)};
 	for (uint32_t source = 0; source < std::min(inst.src_count, 4u); source++) {
-		components[source] = ReadRawU32(PlainOperand(SourceAt(inst, source)));
+        // EXP.EN selects components, not just the final export stores.
+        // Disabled source registers may hold unrelated scalar spills (such
+        // as V_WRITELANE values). Do not retain those SSA dependencies.
+        // Compressed color exports use one DWORD for each pair of channels.
+        // Keep the legacy raw mapping for other compressed export kinds;
+        // their target-specific backend interpretation is not identical.
+        const uint32_t mask = inst.exp.compr && kind == IR::ExportTargetKind::Mrt
+            ? (3u << (source * 2u)) : (1u << source);
+        if ((!inst.exp.compr || kind == IR::ExportTargetKind::Mrt) && !(inst.exp.en & mask)) continue;
+        components[source] = ReadRawU32(PlainOperand(SourceAt(inst, source)));
 	}
 	const auto data = ir.Emit(IR::ValueOpcode::CompositeConstructU32x4,
 	                          {components[0], components[1], components[2], components[3]});

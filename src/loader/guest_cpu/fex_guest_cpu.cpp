@@ -18,6 +18,7 @@
 #include <FEXCore/Utils/LongJump.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -198,6 +199,53 @@ void LastCallLeave(const char* name, uint64_t ret, uint64_t a0, uint64_t a1) {
 			             fl != t.inflight.end() ? fl->second.c_str() : "-");
 		}
 	}
+}
+
+// Thread-local, bounded HLE census. No change to guest return values,
+// scheduling, ABI, or dispatch. Record id and actual caller for unresolved
+// thunks; stack_args[1] is the saved caller for our known sub-rsp/call thunk.
+static bool HleCensusEnabled(){
+    static const bool enabled=[] {const char* v=std::getenv("KYTY_HLE_CENSUS");return v&&v[0]=='1';}();
+    return enabled;
+}
+static void HleCensus(uint64_t index,const char* name,uint64_t a0,uint64_t caller,uint64_t thunk_caller){
+    struct Entry {uint64_t index=0,extra=0,caller=0,count=0;const char* name=nullptr;};
+    struct State {
+        std::array<Entry,256> slots{};
+        uint64_t count=0,evicted=0,tid=0;
+        std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
+    };
+    static thread_local State t;
+    const bool unresolved=name && !std::strcmp(name,"UnresolvedImportStub");
+    const auto extra=unresolved?a0:0;
+    if(unresolved && thunk_caller)caller=thunk_caller;
+    // Ordinary HLE counts are per function; keep exact unresolved caller
+    // separately so the origin of a tight loop can be located.
+    if(!unresolved)caller=0;
+    uint64_t h=index*0x9e3779b97f4a7c15ull ^ extra*0xbf58476d1ce4e5b9ull ^ caller;
+    h^=h>>32;h^=h>>17;
+    auto* slot=&t.slots[h&(t.slots.size()-1)];
+    if(slot->count && (slot->index!=index||slot->extra!=extra||slot->caller!=caller)){
+        t.evicted+=slot->count;*slot={};
+    }
+    if(!slot->count){slot->index=index;slot->extra=extra;slot->caller=caller;slot->name=name;}
+    ++slot->count;++t.count;
+    if((t.count&4095u)!=0)return;
+    const auto now=std::chrono::steady_clock::now();
+    const double seconds=std::chrono::duration<double>(now-t.start).count();
+    if(seconds<2)return;
+    if(!t.tid)pthread_threadid_np(nullptr,&t.tid);
+    std::array<Entry,256> sorted=t.slots;
+    std::sort(sorted.begin(),sorted.end(),[](const Entry& a,const Entry& b){return a.count>b.count;});
+    std::fprintf(stderr,"[HleCensus] tid=%llx seconds=%.6f total=%llu evicted=%llu\n",
+        (unsigned long long)t.tid,seconds,(unsigned long long)t.count,(unsigned long long)t.evicted);
+    for(size_t i=0;i<12 && sorted[i].count;++i){
+        const auto& e=sorted[i];
+        std::fprintf(stderr,"[HleCensusCall] tid=%llx index=%llu name=%s record=%llu caller=%llx count=%llu\n",
+            (unsigned long long)t.tid,(unsigned long long)e.index,e.name?e.name:"unknown",
+            (unsigned long long)e.extra,(unsigned long long)e.caller,(unsigned long long)e.count);
+    }
+    t.slots={};t.count=t.evicted=0;t.start=now;
 }
 
 int EnvInt(const char* name, int def) {
@@ -550,6 +598,7 @@ void DispatchHle(FEXCore::Core::CpuStateFrame* frame, uint64_t index) {
 
 
 	const auto n = g->hle_calls.fetch_add(1, std::memory_order_relaxed);
+    if(HleCensusEnabled())HleCensus(index,entry.name,f.x[0],guest_ret_rip,stack_args[1]);
 	// Restrict a diagnostic HLE trace to one guest module without spending its
 	// quota on unrelated rendering/thread calls (begin:end, end exclusive).
 	static const auto trace_caller = [] {

@@ -1,5 +1,6 @@
 // Focused native IR -> MSL -> Metal GPU tests. No graphics backend is initialized.
 #include "graphics/shader/recompiler/backend/msl/MslEmitter.h"
+#include "graphics/shader/recompiler/backend/msl/MslStructuredLocals.h"
 #include "graphics/host_gpu/metal/metalIndirect.h"
 #include "graphics/host_gpu/metal/metalQuadTessellation.h"
 #include "graphics/shader/recompiler/ir/passes/MetalDeviceCoherence.h"
@@ -65,7 +66,7 @@ static id<MTLDevice> device;
 static id<MTLFunction> Compile(Fixture& fixture, const ShaderPixelInputInfo* pixel_options = nullptr,
                                const ShaderComputeInputInfo* compute_options = nullptr,
                                const ShaderVertexInputInfo* vertex_options = nullptr,
-                               ShaderRecompiler::Msl::EmitResult* emitted = nullptr) {
+                               ShaderRecompiler::Msl::EmitResult* emitted = nullptr, bool safe_math=false) {
 	ShaderComputeInputInfo compute = compute_options != nullptr ? *compute_options : ShaderComputeInputInfo {};
 	compute.lds_size_dwords = fixture.lds_dwords;
 	compute.metal_threadgroup_limit_dwords = fixture.metal_lds_limit_dwords;
@@ -83,7 +84,7 @@ static id<MTLFunction> Compile(Fixture& fixture, const ShaderPixelInputInfo* pix
 	Check(result.success, "native MSL emission failed");
 	NSError* error = nil;
 	MTLCompileOptions* opts=nil;
-    if(result.source.find("inline uint4 kyty_bvh_intersect(")!=std::string::npos) {
+    if(safe_math || result.source.find("inline uint4 kyty_bvh_intersect(")!=std::string::npos) {
         opts=[MTLCompileOptions new];
         if(@available(macOS 15.0,*)) {
             opts.mathMode=MTLMathModeSafe;
@@ -237,6 +238,7 @@ static void ImageSampling() {
 		bool read_mip = false;
 		int compare = -1;
 		bool offset = false;
+        uint32_t predicated = 0; // 1 active, 2 inactive, 3 inactive invalid coordinates, 4 constant false
 	};
 	const Case cases[] = {
 	    {"2D explicit LOD", Dimension::Dim2D, 0, false, -1, 0},
@@ -245,7 +247,11 @@ static void ImageSampling() {
 	    {"3D signed texel offset at mip 2", Dimension::Dim3D, 0, false, -1, 0, false, false, -1, true},
 	    {"2D integer mip read", Dimension::Dim2D, 0, false, -1, 0, false, true},
 	    {"array integer mip read", Dimension::Dim2DArray, 1, false, -1, 1, false, true},
-	    {"2D gradients", Dimension::Dim2D, 0, true, -1, 0},
+	    {"predicated active array read", Dimension::Dim2DArray, 1, false, -1, 1, false, true, -1, false, 1},
+        {"predicated inactive array read", Dimension::Dim2DArray, 1, false, -1, 1, false, true, -1, false, 2},
+        {"predicated inactive invalid array coordinates", Dimension::Dim2DArray, 1, false, -1, 1, false, true, -1, false, 3},
+        {"predicated constant false array read", Dimension::Dim2DArray, 1, false, -1, 1, false, true, -1, false, 4},
+        {"2D gradients", Dimension::Dim2D, 0, true, -1, 0},
 	    {"array middle layer", Dimension::Dim2DArray, 1, false, -1, 1},
 	    {"array round down", Dimension::Dim2DArray, 0.49f, false, -1, 0},
 	    {"array round up", Dimension::Dim2DArray, 0.51f, false, -1, 1},
@@ -307,7 +313,7 @@ static void ImageSampling() {
 				for (uint32_t i = 0; i < spatial; ++i) coordinate(i == 1 ? 0.25f : 0.0f);
 			}
 			if (test.read_mip) {
-				for (uint32_t i = 0; i < spatial; ++i) address[cursor++] = Value(1u);
+				for (uint32_t i = 0; i < spatial; ++i) address[cursor++] = Value(test.predicated==3 ? 0xffffffffu : 1u);
 				if (arrayed) address[cursor++] = Value(test.expected_layer);
 				address[cursor++] = Value(2u);
 			} else {
@@ -330,8 +336,9 @@ static void ImageSampling() {
 			memory.image_dimension = test.dimension;
 			memory.image_address_components = cursor;
 			f.program.memory_info.push_back(memory);
-			const auto sampled = test.read_mip
-			    ? f.Emit(0, ValueOpcode::ImageRead, {texture_handle, coords, Value(true)}, image_memory)
+			const auto exec = test.predicated==4 ? Value(false) : test.predicated ? f.Emit(0, ValueOpcode::INotEqual32, {f.Emit(0, ValueOpcode::GetUserData, {Value(IR::ScalarReg(0))}),Value(0u)}) : Value(true);
+            const auto sampled = test.read_mip
+			    ? f.Emit(0, ValueOpcode::ImageRead, {texture_handle, coords, exec}, image_memory)
 			    : gather
 			    ? f.Emit(0, ValueOpcode::ImageGatherRaw, {texture_handle, sampler_handle, coords,
 			          Value(0u),Value(0u),Value(0u),Value(0u)}, image_memory)
@@ -340,7 +347,9 @@ static void ImageSampling() {
 				f.Store(0, output_handle, i * 4,
 				    f.Emit(0, ValueOpcode::CompositeExtractU32x4, {sampled, Value(i)}), output_memory);
 
-			id<MTLFunction> function = Compile(f);
+			if(test.predicated)setenv("KYTY_MSL_PREDICATED_IMAGE_READ","1",1);
+            id<MTLFunction> function = Compile(f);
+            if(test.predicated)unsetenv("KYTY_MSL_PREDICATED_IMAGE_READ");
 			NSError* error = nil;
 			id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:function error:&error];
 			Check(pipeline != nil, "image sampling pipeline failed");
@@ -379,7 +388,8 @@ static void ImageSampling() {
 			[arguments setTexture:texture atIndex:64];
 			[arguments setSamplerState:sampler atIndex:128];
 			uint32_t push[32] {}, sizes[Msl::StageMetadataWords] {16};
-			if (test.offset) push[0] = 0x003f013fu; // x = -1, y = +1, z = -1
+			if (test.predicated==1) push[0]=1;
+            if (test.offset) push[0] = 0x003f013fu; // x = -1, y = +1, z = -1
 			if (compare) sizes[Msl::SamplerCompareBase] = static_cast<uint32_t>(test.compare);
 			id<MTLCommandBuffer> command = [[device newCommandQueue] commandBuffer];
 			id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
@@ -403,13 +413,15 @@ static void ImageSampling() {
 					                        21 > depth, 21 != depth, 21 >= depth, true};
 					expected = matches[test.compare] ? 1.0f : 0.0f;
 				}
-				if (actual[i] != expected) {
+				if(test.predicated>=2)expected=0.0f;
+                if (actual[i] != expected) {
 					std::fprintf(stderr, "%s: component %u expected %g, got %g\n", test.name, i, expected, actual[i]);
 					throw std::runtime_error("image sampling result mismatch");
 				}
 			}
 		} catch (const std::exception& error) {
-			++failures;
+			if(test.predicated)unsetenv("KYTY_MSL_PREDICATED_IMAGE_READ");
+            ++failures;
 			std::fprintf(stderr, "%s: %s\n", test.name, error.what());
 		}
 	}
@@ -629,6 +641,7 @@ static void PatchControlReadback(uint32_t input_cp) {
     Check(layout.control_readback && layout.patch_bytes==16,"control readback reflection");
     const auto msl=EmitTessellationProgram(f.program,input,layout);
     Check(msl.success,"control readback emission");
+    Check(msl.fused_patch_factors==(std::getenv("KYTY_METAL_TESS_FUSE_FACTORS")!=nullptr),"fused readback path not exercised");
     NSError* err=nil;
     auto lib=[device newLibraryWithSource:[NSString stringWithUTF8String:msl.source.c_str()] options:nil error:&err];
     if(!lib)std::fprintf(stderr,"%s\n",err.localizedDescription.UTF8String);
@@ -646,6 +659,7 @@ static void PatchControlReadback(uint32_t input_cp) {
     constexpr uint32_t patches=3;
     auto local=make(patches*input_cp*24,0),control=make(patches*4*192+16,0xcdcdcdcdu);
     auto aux=make(patches*16+16,0xcdcdcdcdu),raw=make(patches*24+16,0x7fc00000u),fault=make(patches*4,0);
+    auto packed=make(patches*12+16,0xa7a7a7a7u);
     auto ab=make(arg.encodedLength,0),dummy=make(4,0);
     [arg setArgumentBuffer:ab offset:0];[arg setBuffer:dummy offset:0 atIndex:0];
     for(uint32_t p=0;p<patches;++p)for(uint32_t j=0;j<input_cp;++j)
@@ -659,6 +673,7 @@ static void PatchControlReadback(uint32_t input_cp) {
         [enc setBuffer:control offset:0 atIndex:4];[enc setBuffer:aux offset:0 atIndex:5];
         [enc setBuffer:raw offset:0 atIndex:6];[enc setBytes:&patches length:4 atIndex:7];
         [enc setBuffer:fault offset:0 atIndex:8];[enc setBytes:&phase length:4 atIndex:9];
+        if(msl.fused_patch_factors)[enc setBuffer:packed offset:0 atIndex:10];
         [enc setBytes:sizes.data() length:sizeof(sizes) atIndex:25];[enc useResource:dummy usage:MTLResourceUsageRead];
         [enc dispatchThreadgroups:MTLSizeMake(patches,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
         [enc endEncoding];[cb commit];[cb waitUntilCompleted];
@@ -666,6 +681,11 @@ static void PatchControlReadback(uint32_t input_cp) {
         const auto* cw=static_cast<const uint32_t*>(control.contents);
         const auto* aw=static_cast<const uint32_t*>(aux.contents);
         const auto* rw=static_cast<const uint32_t*>(raw.contents);
+        if(msl.fused_patch_factors) {
+            const auto* pw=static_cast<const uint16_t*>(packed.contents);
+            for(unsigned i=0;i<patches*6;++i)Check(pw[i]==(phase?0x4000u:0xa7a7u),"fused packed factor or phase zero wrong");
+            Check(pw[patches*6]==0xa7a7u,"fused factor tail touched");
+        }
         for(uint32_t p=0;p<patches;++p) {
             Check(static_cast<const uint32_t*>(fault.contents)[p]==0,"control readback bounds fault");
             for(uint32_t cp=0;cp<4;++cp) {
@@ -1322,7 +1342,7 @@ static void NativePixelLinkage() {
 static void NativeFixedUserClip() {
     namespace Msl = ShaderRecompiler::Msl;
     NSError* error=nil;
-    auto fs_lib=[device newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nfragment float4 clip_fs() { return float4(1,0,0,1); }" options:nil error:&error];
+    auto fs_lib=[device newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nfragment float4 clip_fs(float4 p [[position]]) { return float4(1,p.z,0,1); }" options:nil error:&error];
     Check(fs_lib!=nil,"fixed clip fragment compile failed");
     auto fragment=[fs_lib newFunctionWithName:@"clip_fs"];
     auto queue=[device newCommandQueue];
@@ -1337,13 +1357,14 @@ static void NativeFixedUserClip() {
     auto indirect=[device newBufferWithBytes:args length:sizeof(args) options:MTLResourceStorageModeShared];
     auto original=[device newBufferWithBytes:original_args length:sizeof(original_args) options:MTLResourceStorageModeShared];
     uint32_t cases=0;
-    for(bool tess : {false,true}) for(bool dispatcher : {false,true}) for(uint8_t mask : {0u,1u,0x20u,0x21u,0x3fu}) {
+    for(bool tess : {false,true}) for(bool dispatcher : {false,true}) for(bool remap : {false,true}) for(uint8_t mask : {0u,1u,0x20u,0x21u,0x3fu}) {
         Fixture v(tess?0:1);
         v.program.stage=tess?ShaderType::TessellationEvaluation:ShaderType::Vertex;
         v.program.dispatcher_fallback=dispatcher;
         v.program.info.outputs.push_back({.kind=IR::StageOutputKind::Position,.index=0});
         v.program.export_info.push_back({.kind=IR::ExportTargetKind::Position,.index=0,.en=15});
-        ShaderVertexInputInfo vi{};vi.metal_fixed_clip_mask=mask;
+        ShaderVertexInputInfo vi{};vi.metal_fixed_clip_mask=mask;vi.clip_space.remap_z=remap;
+        const float guest_z=remap?-0.2f:0.2f;
         if(tess) {
             const auto f32=[&](uint32_t bits) { return v.Emit(0,ValueOpcode::BitCastF32U32,{Value(bits)}); };
             const auto coord=[&](uint32_t component) {
@@ -1354,7 +1375,7 @@ static void NativeFixedUserClip() {
                 return v.Emit(0,ValueOpcode::BitCastU32F32,{shifted});
             };
             auto pos=v.Emit(0,ValueOpcode::CompositeConstructU32x4,
-                {coord(0),coord(1),Value(std::bit_cast<uint32_t>(0.2f)),Value(0x3f800000u)});
+                {coord(0),coord(1),Value(std::bit_cast<uint32_t>(guest_z)),Value(0x3f800000u)});
             v.Emit(0,ValueOpcode::SetAttribute,{pos,Value(true)},0);
             vi.logical_stage=ShaderType::TessellationEvaluation;
             vi.tess={4,4,16,16,2,2,3};
@@ -1393,7 +1414,9 @@ static void NativeFixedUserClip() {
         const uint16_t one_factors[6]={0x3c00,0x3c00,0x3c00,0x3c00,0x3c00,0x3c00};
         auto factors=[device newBufferWithBytes:one_factors length:sizeof(one_factors) options:MTLResourceStorageModeShared];
         for(uint32_t geometry=0;geometry<(tess?1u:4u);++geometry) {
-            auto vb=[device newBufferWithBytes:geometry?rectangle:triangle length:sizeof(triangle) options:MTLResourceStorageModeShared];
+            float verts[3][4];std::memcpy(verts,geometry?rectangle:triangle,sizeof(verts));
+            for(auto& vtx:verts)vtx[2]=guest_z*vtx[3];
+            auto vb=[device newBufferWithBytes:verts length:sizeof(verts) options:MTLResourceStorageModeShared];
             if(!tess)[ae setBuffer:vb offset:0 atIndex:0];
             // Both draws use the SAME function/pipeline and CB; setVertexBytes
             // must snapshot distinct coefficient blocks in submission order.
@@ -1405,7 +1428,7 @@ static void NativeFixedUserClip() {
                 for(auto& plane:eq)plane={0,0,0,1};
                 eq[0]={change?-1.f:1.f,0,0,change?0.25f:-0.25f};
                 eq[1]={-1,0,0,0.85f};eq[2]={0,-1,0,0.85f};
-                eq[3]={0,0,1,-0.1f};eq[4]={0,0,-1,0.3f};
+                eq[3]={0,0,1,0.1f-guest_z};eq[4]={0,0,-1,guest_z+0.1f};
                 eq[5]={0,change?-1.f:1.f,0,change?0.125f:-0.125f};
                 auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:32 height:32 mipmapped:NO];
                 td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageRenderTarget;
@@ -1453,14 +1476,15 @@ static void NativeFixedUserClip() {
                     bool visible=true,boundary=false;
                     for(uint32_t plane=0;plane<6;++plane)if(mask&(1u<<plane)) {
                         const auto& q=planes[change][plane];
-                        const float d=q[0]*nx+q[1]*ny+q[2]*0.2f+q[3];
+                        const float d=q[0]*nx+q[1]*ny+q[2]*guest_z+q[3];
                         boundary|=std::fabs(d)<0.035f;
                         visible&=d>=0;
                     }
                     if(boundary)continue;
                     ++checked;
                     const auto* pixel=pixels.data()+(y*32+x)*4;
-                    wrong+=visible ? pixel[0]!=255 || pixel[3]!=255 : pixel[0]!=0 || pixel[3]!=0;
+                    wrong+=visible ? pixel[0]!=255 || pixel[3]!=255 ||
+                        std::abs(int(pixel[1])-int(std::round((remap?0.4f:0.2f)*255.f)))>1 : pixel[0]!=0 || pixel[3]!=0;
                 }
                 if(wrong)std::fprintf(stderr,"Fixed clip tess=%u dispatcher=%u mask=%02x geometry=%u change=%u wrong=%u/%u\n",tess,dispatcher,mask,geometry,change,wrong,checked);
                 Check(checked>500 && wrong==0,"fixed clip pixel coverage or dynamic coefficient snapshot incorrect");
@@ -1468,7 +1492,7 @@ static void NativeFixedUserClip() {
             }
         }
     }
-    std::printf("PASS: fixed user clip VS/RECTLIST/TES, sparse and six-plane masks, unequal W, dynamic coefficients, structured/dispatcher: %u raster cases\n",cases);
+    std::printf("PASS: fixed user clip VS/RECTLIST/TES, native depth and [-W,W] remap, unequal W, sparse/six-plane masks, structured/dispatcher: %u raster cases\n",cases);
 }
 
 static void IndirectRectList() {
@@ -1653,6 +1677,64 @@ static void PixelImageQueryLod() {
     }
 }
 
+static void NativeEarlyZ() {
+    namespace Msl=ShaderRecompiler::Msl;
+    NSError* error=nil;
+    auto vlib=[device newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal; vertex float4 vs(uint i [[vertex_id]],constant float& z [[buffer(0)]]) { const float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)};return float4(p[i],z,1); }" options:nil error:&error];
+    Check(vlib!=nil,"early-Z vertex compile failed");
+    auto queue=[device newCommandQueue];
+    std::array<uint8_t,16*16*4> expected{};
+    for(unsigned mode:{0u,1u,2u}) {
+        const bool early=mode!=0;
+        if(early)setenv("KYTY_MSL_EARLY_Z","all",1);else unsetenv("KYTY_MSL_EARLY_Z");
+        if(mode==2)setenv("KYTY_MSL_EARLY_Z_PURE_IR","1",1);else unsetenv("KYTY_MSL_EARLY_Z_PURE_IR");
+        Fixture f(0);f.program.stage=ShaderType::Pixel;
+        f.program.info.outputs.push_back({.kind=IR::StageOutputKind::Mrt,.index=0});
+        f.program.export_info.push_back({.kind=IR::ExportTargetKind::Mrt,.index=0,.en=15,.vm=true});
+        auto color=f.Emit(0,ValueOpcode::CompositeConstructU32x4,{Value(0x3f800000u),Value(0u),Value(0u),Value(0x3f800000u)});
+        f.Emit(0,ValueOpcode::SetAttribute,{color,Value(true)},0);
+        if(mode==2){
+            // These translation-only anchors emit no Metal operation.
+            f.Emit(0,ValueOpcode::Reference,{Value(true)});
+            f.Emit(0,ValueOpcode::ReferenceU32,{Value(7u)});
+        }
+        ShaderPixelInputInfo ps{};ps.ps_early_z=true;Msl::EmitResult emitted;
+        if(mode==2){
+            ShaderStageInputInfo i{};i.pixel=&ps;
+            unsetenv("KYTY_MSL_EARLY_Z_PURE_IR");
+            auto original=Msl::EmitProgram(f.program,i);
+            Check(original.source.find("[[early_fragment_tests]]")==std::string::npos,"legacy reference gate not isolated");
+            setenv("KYTY_MSL_EARLY_Z_PURE_IR","1",1);
+        }
+        auto fn=Compile(f,&ps,nullptr,nullptr,&emitted);
+        Check((emitted.source.find("[[early_fragment_tests]]")!=std::string::npos)==early,"early-Z eligibility mismatch");
+        Check((emitted.source.find("discard_fragment()")!=std::string::npos)!=early,"VM discard proof mismatch");
+        if(early) {
+            auto check_reject=[&](ShaderPixelInputInfo state){ShaderStageInputInfo i{};i.pixel=&state;auto r=Msl::EmitProgram(f.program,i);Check(r.source.find("[[early_fragment_tests]]")==std::string::npos,"unsafe early-Z selected");};
+            auto bad=ps;bad.ps_pixel_kill_enable=true;check_reject(bad);bad=ps;bad.ps_depth_export_enable=true;check_reject(bad);bad=ps;bad.ps_sample_mask_export_enable=true;check_reject(bad);bad=ps;bad.ps_execute_on_noop=true;check_reject(bad);bad=ps;bad.ps_sample_shading=true;check_reject(bad);bad=ps;bad.ps_early_z=false;check_reject(bad);
+        }
+        auto pd=[MTLRenderPipelineDescriptor new];pd.vertexFunction=[vlib newFunctionWithName:@"vs"];pd.fragmentFunction=fn;pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;pd.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
+        auto pipeline=[device newRenderPipelineStateWithDescriptor:pd error:&error];if(!pipeline)std::fprintf(stderr,"%s\n",error.localizedDescription.UTF8String);Check(pipeline!=nil,"early-Z pipeline failed");
+        auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageRenderTarget;auto target=[device newTextureWithDescriptor:td];
+        auto dd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:16 height:16 mipmapped:NO];dd.storageMode=MTLStorageModePrivate;dd.usage=MTLTextureUsageRenderTarget;auto depth=[device newTextureWithDescriptor:dd];
+        auto ds=[MTLDepthStencilDescriptor new];ds.depthCompareFunction=MTLCompareFunctionLess;ds.depthWriteEnabled=YES;auto state=[device newDepthStencilStateWithDescriptor:ds];
+        auto pass=[MTLRenderPassDescriptor renderPassDescriptor];pass.colorAttachments[0].texture=target;pass.colorAttachments[0].loadAction=MTLLoadActionClear;pass.colorAttachments[0].storeAction=MTLStoreActionStore;pass.depthAttachment.texture=depth;pass.depthAttachment.clearDepth=1;pass.depthAttachment.loadAction=MTLLoadActionClear;pass.depthAttachment.storeAction=MTLStoreActionStore;
+        auto depth_read=[device newBufferWithLength:16*256 options:MTLResourceStorageModeShared];
+        auto ae=[fn newArgumentEncoderWithBufferIndex:0];auto ab=[device newBufferWithLength:std::max<NSUInteger>(ae.encodedLength,8) options:MTLResourceStorageModeShared];[ae setArgumentBuffer:ab offset:0];
+        uint32_t push[32]{};std::array<uint32_t,Msl::StageMetadataWords> sizes{};
+        auto cb=[queue commandBuffer];auto enc=[cb renderCommandEncoderWithDescriptor:pass];[enc setRenderPipelineState:pipeline];[enc setDepthStencilState:state];[enc setFragmentBuffer:ab offset:0 atIndex:0];[enc setFragmentBytes:push length:sizeof(push) atIndex:1];[enc setFragmentBytes:sizes.data() length:sizeof(sizes) atIndex:25];
+        for(float z:{0.25f,0.75f}){[enc setVertexBytes:&z length:4 atIndex:0];[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];}
+        [enc endEncoding];auto blit=[cb blitCommandEncoder];[blit copyFromTexture:depth sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(16,16,1) toBuffer:depth_read destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:16*256];[blit endEncoding];[cb commit];[cb waitUntilCompleted];Check(cb.status==MTLCommandBufferStatusCompleted,"early-Z draw failed");
+        for(unsigned y=0;y<16;++y)for(unsigned x=0;x<16;++x)Check(reinterpret_cast<const float*>(static_cast<const uint8_t*>(depth_read.contents)+y*256)[x]==0.25f,"early-Z depth mismatch");
+        std::array<uint8_t,16*16*4> actual{};[target getBytes:actual.data() bytesPerRow:64 fromRegion:MTLRegionMake2D(0,0,16,16) mipmapLevel:0];
+        if(!early)expected=actual;else Check(actual==expected,"early-Z color mismatch");
+        for(size_t i=0;i<actual.size();i+=4)Check(actual[i]==255 && actual[i+1]==0 && actual[i+2]==0 && actual[i+3]==255,"early-Z test output incorrect");
+    }
+    unsetenv("KYTY_MSL_EARLY_Z");
+    unsetenv("KYTY_MSL_EARLY_Z_PURE_IR");
+    std::puts("PASS: guest-authorized early fragment tests, exact 256 pixels with reference anchors, six unsafe states rejected");
+}
+
 static void PixelInterpolation() {
 	NSError* error = nil;
 	NSString* source = @"#include <metal_stdlib>\nusing namespace metal;\n"
@@ -1810,6 +1892,61 @@ static void TrigCycles() {
 		if (c.turns == 0.0f || std::abs(c.turns) >= 0x1p23f)
 			Check(std::signbit(actual[0]) == std::signbit(c.sine), "incorrect sign of zero in V_SIN_F32");
 	}
+}
+
+static void OrderedUnorderedFloatCompare() {
+    // Dynamic operands, exact production safe math. IEEE ordered predicates
+    // are false for either NaN; unordered predicates are true for either NaN.
+    const uint32_t bits[] = {0x00000000u,0x80000000u,0x3f800000u,0xbf800000u,
+                             0x7f800000u,0xff800000u,0x7fc12345u,0x7f800001u};
+    Fixture f(2);
+    const auto h=f.Buffer(0);const auto read=f.Memory(0),write=f.Memory(1);
+    const auto tid=f.Emit(0,ValueOpcode::GetBuiltin,{Value(uint32_t(IR::StageInputKind::LocalInvocationIndex)),Value(0u)});
+    const auto offset=f.Emit(0,ValueOpcode::IMul32,{tid,Value(8u)});
+    const auto input=[&](uint32_t word) {
+        auto addr=f.Emit(0,ValueOpcode::IAdd32,{offset,Value(word*4)});
+        auto v=f.Emit(0,ValueOpcode::LoadBufferU32,{h,Value(0u),addr,Value(0u),Value(true)},read);
+        return f.Emit(0,ValueOpcode::BitCastF32U32,{v});
+    };
+    const auto a=input(0),b=input(1);
+    const ValueOpcode ops[]={ValueOpcode::FPOrdNotEqual32,ValueOpcode::FPUnordEqual32,
+        ValueOpcode::FPOrdEqual32,ValueOpcode::FPUnordNotEqual32};
+    for(uint32_t i=0;i<4;++i) {
+        auto v=f.Emit(0,ops[i],{a,b});
+        auto addr=f.Emit(0,ValueOpcode::IAdd32,{f.Emit(0,ValueOpcode::IMul32,{tid,Value(16u)}),Value(i*4)});
+        f.Emit(0,ValueOpcode::StoreBufferU32,{h,Value(0u),addr,Value(0u),
+            f.Emit(0,ValueOpcode::SelectU32,{v,Value(1u),Value(0u)}),Value(true)},write);
+    }
+    // Two independent wave32 dispatches cover all 64 ordered pairs.
+    ShaderComputeInputInfo ci{};ci.wave_size=32;ci.threads_num[0]=32;ci.threads_num[1]=ci.threads_num[2]=1;
+    auto fn=Compile(f,nullptr,&ci,nullptr,nullptr,true);NSError* error=nil;
+    auto p=[device newComputePipelineStateWithFunction:fn error:&error];Check(p!=nil,"comparison pipeline failed");
+    auto in=[device newBufferWithLength:32*8 options:MTLResourceStorageModeShared];
+    auto out=[device newBufferWithLength:32*16 options:MTLResourceStorageModeShared];
+    auto args=[fn newArgumentEncoderWithBufferIndex:0];
+    auto ab=[device newBufferWithLength:args.encodedLength options:MTLResourceStorageModeShared];
+    [args setArgumentBuffer:ab offset:0];[args setBuffer:in offset:0 atIndex:0];[args setBuffer:out offset:0 atIndex:1];
+    auto q=[device newCommandQueue];uint32_t sizes[64]={32*8,32*16};IR::PushData push{};
+    uint32_t mismatches=0;
+    for(uint32_t pass=0;pass<2;++pass) {
+        auto* words=static_cast<uint32_t*>(in.contents);
+        for(uint32_t i=0;i<32;++i){uint32_t k=pass*32+i;words[2*i]=bits[k/8];words[2*i+1]=bits[k%8];}
+        std::memset(out.contents,0xcd,out.length);
+        auto cb=[q commandBuffer];auto enc=[cb computeCommandEncoder];
+        [enc setComputePipelineState:p];[enc setBuffer:ab offset:0 atIndex:0];[enc setBytes:&push length:sizeof(push) atIndex:1];
+        [enc setBytes:sizes length:sizeof(sizes) atIndex:25];[enc useResource:in usage:MTLResourceUsageRead];[enc useResource:out usage:MTLResourceUsageWrite];
+        [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];[enc endEncoding];[cb commit];[cb waitUntilCompleted];
+        Check(cb.status==MTLCommandBufferStatusCompleted,"comparison GPU dispatch failed");
+        auto* actual=static_cast<const uint32_t*>(out.contents);
+        for(uint32_t i=0;i<32;++i){
+            float a=std::bit_cast<float>(words[2*i]),b=std::bit_cast<float>(words[2*i+1]);
+            bool unordered=std::isnan(a)||std::isnan(b);
+            const uint32_t expected[]={uint32_t(!unordered&&a!=b),uint32_t(unordered||a==b),uint32_t(!unordered&&a==b),uint32_t(unordered||a!=b)};
+            for(uint32_t j=0;j<4;++j)if(actual[4*i+j]!=expected[j])++mismatches;
+        }
+    }
+    std::printf("Ordered/unordered float comparisons: %u mismatches of 256 GPU predicates\n",mismatches);
+    Check(mismatches==0,"RDNA ordered/unordered compare semantics mismatch");
 }
 
 static void FloatClasses() {
@@ -2299,12 +2436,44 @@ static void NativeDeviceCoherence() {
     std::printf("NativeDeviceCoherence PASS: %u producer/consumer records, aliases, raw vectors, scalar reads, atomics and bounds\n",total_records);
 }
 
-int main() {
+static void TestStructuredScopeProof() {
+    using namespace ShaderRecompiler::Msl;
+    std::vector<StructuredLocalDecl> declarations;
+    for(unsigned i=0;i<9;++i){auto n="v"+std::to_string(i);declarations.push_back({n,"\tuint "+n+" = (uint)0;\n"});}
+    std::string body="\n\t\tv0 = 1u;\n\t\tif (v0) {\n\t\tv1 = v0+1u;\n\t\tv2 = v1+1u;\n\t\tv3 = v3+1u;\n\t\tif (v0)\n\t\tv4 = 3u;\n\t\t} else {\n\t\tv5 = 4u;\n\t\t}\n\t\tv6 = v2+v5;\n\t\twhile (v7) {\n\t\tv7 = 0u;\n\t\tv8 = v6;\n\t\t}\n";
+    std::ostringstream globals;auto n=ScopeStructuredValues(body,declarations,globals);
+    Check(n==4,"structured scope proof admitted cross-branch, self-read, or unbraced assignment");
+    for(unsigned i:{0u,1u,6u,8u}){auto v="uint v"+std::to_string(i)+" = ";Check(body.find(v)!=body.npos,"legal scope not localized");Check(globals.str().find(v)==body.npos,"duplicate global declaration");}
+    for(unsigned i:{2u,3u,4u,5u,7u}){auto v="uint v"+std::to_string(i)+" = ";Check(globals.str().find(v)!=body.npos,"unsafe value lost global storage");}
+    std::string malformed="\n\t\tv0 = 1u;\n/* unfamiliar generated text */\n";std::ostringstream rejected;
+    Check(ScopeStructuredValues(malformed,declarations,rejected)==0,"unknown source grammar did not fail closed");
+    std::puts("PASS: structured local scope proof, cross-branch and loop-carried negatives, conditional/self-write rejection");
+}
+
+int main(int argc,char** argv) {
 	@autoreleasepool {
 		try {
 			device = MTLCreateSystemDefaultDevice(); Check(device != nil, "Metal device unavailable");
+            if(argc==2 && std::strcmp(argv[1],"--image-read")==0){ImageSampling();return 0;}
+            if(argc==2 && std::strcmp(argv[1],"--float-compare")==0){OrderedUnorderedFloatCompare();return 0;}
+            OrderedUnorderedFloatCompare();
+            TestStructuredScopeProof();
 			TrigCycles(); StageUserData(); FlattenedSrtReads(); ImageSampling(); StridedImageSelection(); StorageImageChannelMapping(); PixelInterpolation(); PixelImageQueryLod(); LocalAppendConsume(); FloatClasses(); PackFloat2x16Rtz(); PackFloat2x16RtzBoundaries(); TruncDouble(); Fp64RaceArithmetic(); SharedFloatCompareReplace(); SwizzledBufferAtomics(); RaceBufferLayouts(); Shifts64(); FormattedStores(); RawBufferBounds(); PatchNullResources(); PatchControlReadback(16); PatchControlReadback(22); DeclaredLds(); LargeLdsEmission(); DeviceBackedLds(); DeviceBackedLds(true); SubwordLoads(); GuestAddressLoads(); IndirectScalarBufferReads(); BvhIntersections(); DualSourceOutput(); VertexReadFirstLane();
+            NativeEarlyZ();
+            setenv("KYTY_METAL_TESS_FUSE_FACTORS","1",1);
+            PatchControlReadback(16);PatchControlReadback(22);
+            unsetenv("KYTY_METAL_TESS_FUSE_FACTORS");
+            std::puts("PASS: fused HS factors after ordered readback, phase-zero sentinel preserved");
+            setenv("KYTY_MSL_VECTOR_READS","all",1);
+            RawBufferBounds(); RaceBufferLayouts(); NativeDeviceCoherence();
+            unsetenv("KYTY_MSL_VECTOR_READS");
+            std::puts("PASS: packed read-only DWORD vectors, exact full/partial/OOB and unchanged swizzled/coherent paths");
 			NativeDeviceCoherence(); NativePixelLinkage(); NativeFixedUserClip(); IndirectRectList(); LoopPhiSwap(); DiamondPhi(true); DiamondPhi(false); NestedLoops();
+            setenv("KYTY_MSL_STRUCTURED_LOCALS","1",1);
+            LoopPhiSwap();DiamondPhi(true);DiamondPhi(false);NestedLoops();
+            NativeDeviceCoherence();RawBufferBounds();RaceBufferLayouts();PixelInterpolation();PixelImageQueryLod();NativePixelLinkage();
+            unsetenv("KYTY_MSL_STRUCTURED_LOCALS");
+            std::puts("PASS: scoped locals native GPU branches, nested loops, simultaneous phi copies, coherence/wave64, image and buffer semantics");
 			setenv("KYTY_MSL_DISPATCHER", "1", 1);
 			LoopPhiSwap(); DiamondPhi(true); DiamondPhi(false); NestedLoops();
             setenv("KYTY_MSL_DISPATCH_FALLTHROUGH", "1", 1);

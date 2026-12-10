@@ -1,7 +1,9 @@
 #pragma once
 
-// Checked host-side ABI for 1 -> 4 and 4 -> 4 quad patches.
+// Checked host-side ABI for supported quad and triangle patches.
 // No guest addresses are dereferenced by this helper.
+#include "../../shader/nativeTessellationShape.h"
+#include "../../shader/nativeTessellationFactorMsl.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -18,6 +20,26 @@
 
 namespace Libs::Graphics::Metal {
 
+#ifdef __OBJC__
+// Integer sampled images use exact typed loads. Never bind an integer
+// texture to a float declaration or silently reinterpret signed data.
+enum class PatchSampleNumeric {Float,Uint,Sint,Invalid};
+inline PatchSampleNumeric PatchTextureNumeric(MTLPixelFormat f) {
+    switch(f) {
+        case MTLPixelFormatR8Uint: case MTLPixelFormatRG8Uint: case MTLPixelFormatRGBA8Uint:
+        case MTLPixelFormatR16Uint: case MTLPixelFormatRG16Uint: case MTLPixelFormatRGBA16Uint:
+        case MTLPixelFormatR32Uint: case MTLPixelFormatRG32Uint: case MTLPixelFormatRGBA32Uint:
+        case MTLPixelFormatRGB10A2Uint: return PatchSampleNumeric::Uint;
+        case MTLPixelFormatR8Sint: case MTLPixelFormatRG8Sint: case MTLPixelFormatRGBA8Sint:
+        case MTLPixelFormatR16Sint: case MTLPixelFormatRG16Sint: case MTLPixelFormatRGBA16Sint:
+        case MTLPixelFormatR32Sint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRGBA32Sint: return PatchSampleNumeric::Sint;
+        case MTLPixelFormatInvalid: case MTLPixelFormatStencil8: case MTLPixelFormatX32_Stencil8:
+        case MTLPixelFormatDepth32Float_Stencil8: return PatchSampleNumeric::Invalid;
+        default:return PatchSampleNumeric::Float;
+    }
+}
+#endif
+
 struct QuadInvocation {
     uint32_t vertex;
     uint32_t instance;
@@ -26,7 +48,14 @@ struct QuadInvocation {
 static_assert(sizeof(QuadInvocation) == 8);
 
 inline constexpr uint32_t MaxQuadPatches = 65536;
+inline constexpr uint32_t MaxQuadInputControlPoints = NativeTessellationMaxControlPoints;
+// The index/vertex list can contain several input control points per patch.
+// Keep an independent hard bound before allocating or reading any list.
+inline constexpr uint32_t MaxQuadInvocations = MaxQuadPatches * MaxQuadInputControlPoints;
 inline constexpr uint64_t MaxQuadScratchBytes = 64ull << 20;
+inline constexpr bool SupportedPatchControlPoints(uint32_t input_cp,uint32_t output_cp) {
+    return NativeTessellationControlCounts(input_cp,output_cp);
+}
 
 // Match the logical V# bounds, not the largest statically referenced byte.
 // An empty descriptor is legal and does not authorize any memory access.
@@ -68,10 +97,10 @@ inline bool BuildQuadInvocations(uint32_t count, int64_t base_vertex, uint32_t i
                                  uint32_t index_bytes, std::span<const uint8_t> indices,
                                  std::vector<QuadInvocation>& out, std::string& error) {
     out.clear();
-    if(count > MaxQuadPatches || (index_bytes != 0 && index_bytes != 1 && index_bytes != 2 && index_bytes != 4) ||
+    if(count > MaxQuadInvocations || (index_bytes != 0 && index_bytes != 1 && index_bytes != 2 && index_bytes != 4) ||
        indices.size() != uint64_t(count) * index_bytes ||
        base_vertex < INT32_MIN || base_vertex > UINT32_MAX) {
-        error = "unsupported patch count, index buffer or base vertex";
+        error = "unsupported invocation count, index buffer or base vertex";
         return false;
     }
     std::vector<QuadInvocation> result;
@@ -95,29 +124,38 @@ struct QuadScratchSizes {
 };
 
 inline bool GetQuadScratchSizes(uint32_t count,uint32_t local_stride,uint32_t control_stride,
-                                uint32_t aux_stride,QuadScratchSizes& out,uint32_t input_cp=1) {
-    if(!count || count>MaxQuadPatches || (input_cp!=1 && input_cp!=4 && input_cp!=16 && input_cp!=22) || !local_stride || !control_stride ||
+                                uint32_t aux_stride,QuadScratchSizes& out,uint32_t input_cp=1,uint32_t output_cp=4,uint32_t domain=2) {
+    const uint32_t factor_count=NativeTessellationFactorCount(domain);
+    if(!factor_count || !count || count>MaxQuadPatches || !SupportedPatchControlPoints(input_cp,output_cp) || !local_stride || !control_stride ||
        ((local_stride|control_stride|aux_stride)&3u)) return false;
-    const uint64_t local=uint64_t(count)*input_cp*local_stride,control=uint64_t(count)*4*control_stride;
-    const uint64_t aux=uint64_t(count)*aux_stride,raw=uint64_t(count)*24,faults=uint64_t(count)*4;
-    if(local+control+aux+raw+faults>MaxQuadScratchBytes) return false;
-    out={size_t(local),size_t(control),size_t(aux?aux:4),size_t(raw),size_t(faults)};
+    const uint64_t local=uint64_t(count)*input_cp*local_stride,control=uint64_t(count)*output_cp*control_stride;
+    const uint64_t aux=std::max<uint64_t>(4,uint64_t(count)*aux_stride),raw=uint64_t(count)*factor_count*4,faults=uint64_t(count)*4;
+    const uint64_t invocation_bytes=uint64_t(count)*input_cp*sizeof(QuadInvocation);
+    const uint64_t factor_bytes=uint64_t(count)*factor_count*2; // Metal half factors
+    if(local+control+aux+raw+faults+invocation_bytes+factor_bytes>MaxQuadScratchBytes) return false;
+    out={size_t(local),size_t(control),size_t(aux),size_t(raw),size_t(faults)};
     return true;
 }
 
 // Draw count is the number of input vertices, not the number of patches.
 // Validate the complete list before allocating scratch or encoding GPU work.
-inline bool QuadPatchCount(uint32_t vertices,uint32_t input_cp,uint32_t& patches) {
-    if(!vertices || vertices>MaxQuadPatches || (input_cp!=1 && input_cp!=4 && input_cp!=16 && input_cp!=22) || vertices%input_cp) return false;
-    patches=vertices/input_cp;return true;
+inline bool QuadPatchCount(uint32_t vertices,uint32_t input_cp,uint32_t& patches,uint32_t output_cp=4) {
+    if(!vertices || vertices>MaxQuadInvocations || !SupportedPatchControlPoints(input_cp,output_cp) || vertices%input_cp) return false;
+    const uint32_t count=vertices/input_cp;
+    if(count>MaxQuadPatches)return false;
+    patches=count;return true;
 }
 
 #ifdef __OBJC__
-inline bool ConfigureQuadPipeline(MTLRenderPipelineDescriptor* desc,id<MTLFunction> fn,uint32_t topology=3,uint32_t partition=2) {
-    if(partition!=2 && partition!=3) return false;
-    if((topology!=2 && topology!=3) || !desc || !fn || fn.patchType!=MTLPatchTypeQuad || fn.patchControlPointCount!=4) return false;
-    desc.tessellationPartitionMode = partition == 3 ? MTLTessellationPartitionModeFractionalEven
-                                                   : MTLTessellationPartitionModeFractionalOdd;
+inline bool ConfigurePatchPipeline(MTLRenderPipelineDescriptor* desc,id<MTLFunction> fn,uint32_t topology=3,uint32_t partition=2) {
+    // AMD PART_INTEGER=0, PART_POW2=1; Metal's first two enum values
+    // are reversed. Never use a numeric cast for this guest register.
+    if(partition>3 || (topology!=2 && topology!=3) || !desc || !fn ||
+       (fn.patchType!=MTLPatchTypeQuad && fn.patchType!=MTLPatchTypeTriangle) ||
+       fn.patchControlPointCount<=0 || fn.patchControlPointCount>NativeTessellationMaxControlPoints) return false;
+    constexpr MTLTessellationPartitionMode partitions[]={MTLTessellationPartitionModeInteger,MTLTessellationPartitionModePow2,
+        MTLTessellationPartitionModeFractionalOdd,MTLTessellationPartitionModeFractionalEven};
+    desc.tessellationPartitionMode=partitions[partition];
     desc.tessellationFactorFormat=MTLTessellationFactorFormatHalf;
     desc.tessellationFactorStepFunction=MTLTessellationFactorStepFunctionPerPatch;
     desc.tessellationControlPointIndexType=MTLTessellationControlPointIndexTypeNone;
@@ -127,35 +165,34 @@ inline bool ConfigureQuadPipeline(MTLRenderPipelineDescriptor* desc,id<MTLFuncti
     return true;
 }
 
-// The control shader produces six float32 values. Keep conversion and fault
+inline bool ConfigureQuadPipeline(MTLRenderPipelineDescriptor* desc,id<MTLFunction> fn,uint32_t topology=3,uint32_t partition=2) {
+    return fn && fn.patchType==MTLPatchTypeQuad && ConfigurePatchPipeline(desc,fn,topology,partition);
+}
+
+// The control shader produces four (triangle) or six (quad) float32 values. Keep conversion and fault
 // containment on the renderer queue so the CPU can encode the following draw.
-inline id<MTLComputePipelineState> NewQuadFactorPipeline(id<MTLDevice> device, NSError** error) {
-    const char* source = R"msl(
-#include <metal_stdlib>
-using namespace metal;
+inline id<MTLComputePipelineState> NewPatchFactorPipeline(id<MTLDevice> device, NSError** error,uint32_t factor_count) {
+    if(factor_count!=4 && factor_count!=6)return nil;
+    static_assert(sizeof(MTLTriangleTessellationFactorsHalf)==8 && sizeof(MTLQuadTessellationFactorsHalf)==12);
+    // RDNA triangle ring order: outer0,outer1,outer2,inner0 (Mesa
+    // ac_nir_lower_tess_io_to_mem.c). Metal uses the same order. Do not
+    // reinterpret triangle data as a six-half quad record.
+    const std::string source="#include <metal_stdlib>\nusing namespace metal;\n"+NativePatchFactorPackMsl(factor_count)+R"msl(
 kernel void pack_quad_factors(device const uint* raw [[buffer(0)]],
                               device ushort* packed [[buffer(1)]],
-                              device uint* faults [[buffer(2)]],
+                              device atomic_uint* faults [[buffer(2)]],
                               uint patch_index [[thread_position_in_grid]]) {
-    const uint base = patch_index * 6u;
-    uint flags = faults[patch_index];
-    ushort result[6];
-    for (uint i = 0; i < 6; ++i) {
-        const uint bits = raw[base + i];
-        // Unsigned float encoding orders all positive finite values. Permit
-        // either signed zero and reject NaN, negatives, infinities and >64.
-        if (bits != 0x80000000u && bits > as_type<uint>(64.0f)) flags |= 0x80000000u;
-        result[i] = as_type<ushort>(half(as_type<float>(bits)));
-        if ((bits & 0x7fffffffu) && !(result[i] & 0x7fffu)) flags |= 0x80000000u;
-    }
-    faults[patch_index] = flags;
-    for (uint i = 0; i < 6; ++i) packed[base + i] = flags ? 0 : result[i];
+    kyty_pack_patch_factors(raw,packed,faults,patch_index);
 }
 )msl";
-    auto library = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:nil error:error];
+    auto library = [device newLibraryWithSource:[NSString stringWithUTF8String:source.c_str()] options:nil error:error];
     if (!library) return nil;
     auto function = [library newFunctionWithName:@"pack_quad_factors"];
     return [device newComputePipelineStateWithFunction:function error:error];
+}
+
+inline id<MTLComputePipelineState> NewQuadFactorPipeline(id<MTLDevice> device, NSError** error) {
+    return NewPatchFactorPipeline(device,error,6);
 }
 
 // Explicit visibility between serial dispatch phases sharing a compute
@@ -187,13 +224,15 @@ inline bool PackQuadFactors(std::span<const uint32_t> raw,
     // conversion cannot partially replace a prior valid patch.
     for(size_t i=0;i<raw.size();++i) {
         const float value=std::bit_cast<float>(raw[i]);
-        if(!std::isfinite(value) || value<0 || value>64) {error="invalid guest tessellation factor";return false;}
+        if((raw[i]&0x7fffffffu)>=0x7f800000u) {error="non-finite guest tessellation factor";return false;}
         if(require_equal && value!=std::bit_cast<float>(raw[(i/6)*6])) {error="unequal quad factors";return false;}
-        if(value>0 && static_cast<_Float16>(value)==0) {error="guest factor underflows Metal half";return false;}
     }
     for(size_t i=0;i<dst.size();++i) {
+        bool culled=false;
+        for(unsigned j=0;j<4;++j){const auto word=raw[i*6+j];culled|=(word>>31)!=0 || (word&0x7fffffffu)==0;}
         for(unsigned j=0;j<6;++j) {
-            const uint16_t bits=std::bit_cast<uint16_t>(static_cast<_Float16>(std::bit_cast<float>(raw[i*6+j])));
+            const auto word=raw[i*6+j];const auto level=(word>>31)?0x3f800000u:std::clamp(word,0x3f800000u,0x42800000u);
+            const uint16_t bits=culled?0:std::bit_cast<uint16_t>(static_cast<_Float16>(std::bit_cast<float>(level)));
             if(j<4) dst[i].edgeTessellationFactor[j]=bits;
             else dst[i].insideTessellationFactor[j-4]=bits;
         }

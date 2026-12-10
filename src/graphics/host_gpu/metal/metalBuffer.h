@@ -7,7 +7,9 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <unordered_map>
+#include <set>
 
 #ifdef __OBJC__
 #import <Metal/Metal.h>
@@ -16,6 +18,12 @@ typedef void* id;
 #endif
 
 namespace Libs::Graphics::Metal {
+
+// Physical page-table and direct descriptors use the SAME immutable
+// 64-MiB chunk objects when the exact requested range fits.
+inline constexpr uint64_t CanonicalBackingChunkBytes=64ull<<20;
+bool CanonicalGuestBackingEnabled();
+bool ContainedGuestBackingEnabled();
 
 struct MetalBufferAllocation {
 #ifdef __OBJC__
@@ -116,6 +124,19 @@ public:
 
 	// Get or wrap a guest memory region into a zero-copy shared Metal buffer
 	MetalBufferAllocation GetBufferForGuestRange(uint64_t vaddr, size_t size);
+    // Direct index input: require the entire rounded span to map to
+    // contiguous, stable physical backing. Never cache a guest VA.
+    // An admission miss returns invalid; caller retains its old path.
+    MetalBufferAllocation GetStableIndexBuffer(uint64_t vaddr,size_t size);
+#ifdef __OBJC__
+    // For a verified stable backing mapping, not an arbitrary guest VA.
+    // Used by the native BDA page table as well as direct V# bindings.
+    id<MTLBuffer> AcquireCanonicalBackingChunk(uint64_t base,uint64_t capacity,uint64_t chunk);
+#endif
+    struct GuestRange {uint64_t address=0;size_t size=0;};
+    // Prepare only exact stable backing wrappers for actual requested
+    // ranges. Workers never read live guest data or touch command state.
+    void PrepareStableRanges(std::span<const GuestRange> ranges);
 
 	// Transient allocations
 	MetalBufferAllocation AllocateDynamic(size_t size, size_t alignment = 256);
@@ -130,12 +151,26 @@ public:
 	void CacheStats(size_t* count, uint64_t* bytes);
 
 private:
+    MetalBufferAllocation GetBufferForGuestRangeInternal(uint64_t vaddr,size_t size,bool index_stable);
+    // Extra index-only insertions are bounded. Existing common cache
+    // entries are still reusable, and a miss never drops guest work.
+    uint64_t m_index_inserted=0,m_index_inserted_bytes=0;
+    // No growth/replacement of an in-use canonical wrapper. Old GPU
+    // commands and BDA versions can continue retaining the same object.
+    std::shared_ptr<MetalBuffer> CanonicalChunkLocked(uint64_t base,uint64_t capacity,uint64_t chunk);
+    std::unordered_map<uint64_t,std::shared_ptr<MetalBuffer>> m_canonical_chunks;
+    uint64_t m_canonical_base=0,m_canonical_capacity=0;
+    uint64_t m_canonical_hits=0,m_canonical_cross=0,m_canonical_fallback=0;
 	std::mutex                                      m_cache_mutex;
 	struct PageCacheEntry {
 		std::shared_ptr<MetalBuffer> buffer;
 		int64_t                      used_ms = 0; // steady-clock time of the last lookup
 	};
 	std::unordered_map<uint64_t, PageCacheEntry> m_page_cache;
+    // Exact stable wrapper starts only. A bounded containment lookup on
+    // miss can reuse an existing physical allocation without enlarging it.
+    std::set<uint64_t> m_page_starts;
+    uint64_t m_contained_hits=0,m_contained_misses=0;
 	int64_t                                      m_page_cache_swept_ms = 0;
 	std::unique_ptr<MetalDynamicRingBuffer>         m_dynamic_ring;
 	size_t                                          m_page_size = 16384;

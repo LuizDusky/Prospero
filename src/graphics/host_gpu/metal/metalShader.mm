@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/metal/metalEnv.h"
 #include "graphics/host_gpu/metal/metalCompileStatus.h"
 #include "graphics/host_gpu/metal/metalShader.h"
+#include "graphics/shader/nativeTessellationPhaseMsl.h"
 #include "graphics/host_gpu/metal/metalShaderAbi.h"
 #include "graphics/host_gpu/metal/metalShaderCache.h"
 #include "graphics/host_gpu/metal/metalContext.h"
@@ -25,6 +26,8 @@
 #include <crt_externs.h>
 #include <unistd.h>
 #include <filesystem>
+#include <exception>
+#include <chrono>
 #include <cerrno>
 
 #import <Metal/Metal.h>
@@ -515,6 +518,12 @@ MetalShaderManager& MetalShaderManager::Instance() {
 
 MetalShaderManager::MetalShaderManager() = default;
 MetalShaderManager::~MetalShaderManager() {
+    // Local fixture managers may be destroyed with an optional job pending.
+    // Production uses a process-lifetime singleton and context shutdown
+    // drains the compile pool before releasing the device.
+    bool pending=false;
+    {std::shared_lock lock(m_cache_mutex);pending=m_patch_phase_jobs!=0;}
+    if(pending)MetalCompilePool::Instance().WaitIdle();
 	ClearCache();
 }
 
@@ -527,6 +536,9 @@ bool MetalShaderManager::WaitOrBeginCompile(uint64_t hash) {
 			return false;
 		}
 	}
+    // A worker may have finished between the optimistic cache lookup and
+    // acquisition of the in-flight lock. Avoid recompiling that function.
+    {std::shared_lock cache_lock(m_cache_mutex);if(m_function_cache.count(hash))return false;}
 	m_inflight_hashes.insert(hash);
 	return true;
 }
@@ -542,6 +554,11 @@ void MetalShaderManager::EndCompile(uint64_t hash) {
 void MetalShaderManager::ClearCache() {
 	std::unique_lock lock(m_cache_mutex);
 	m_function_cache.clear();
+    m_prewarmed_input_digest.clear();
+    m_native_content_cache.clear();
+    m_patch_phase_cache.clear();
+    ++m_patch_phase_generation;
+    m_patch_phase_pending.clear();
 }
 
 // MSL disk cache key: schema version (bump when translator/sanitizer output changes) and
@@ -1027,6 +1044,219 @@ static id<MTLLibrary> LoadNativeLibrary(id<MTLDevice> device,const NativeLibrary
     return lib;
 }
 
+// Native specialization key -> exact, content-addressed final MSL. Only
+// normal MSL-only safe-math runs may record or load these references. Keep
+// the namespace independent of the legacy SPIRV-Cross disk cache.
+static bool NativePrewarmAllowed() {
+    const char* journal=KYTY_ENV("KYTY_METAL_PIPELINE_JOURNAL");
+    const char* only=KYTY_ENV("KYTY_MSL_ONLY");
+    const char* math=KYTY_ENV("KYTY_MSL_MATH");
+    return journal && std::string_view(journal)=="1" && only && std::string_view(only)=="1" &&
+        (!math || std::string_view(math)=="safe") && !KYTY_ENV("KYTY_MSL_OVERRIDE_FILE") &&
+        !KYTY_ENV("KYTY_MSL_SKIP_STAGE") && !KYTY_ENV("KYTY_MSL_SKIP_HASH") &&
+        !KYTY_ENV("KYTY_PS_PROBE") && !KYTY_ENV("KYTY_VS_PROBE") && !KYTY_ENV("KYTY_CS_PROBE") && !KYTY_ENV("KYTY_VS_DBG") &&
+        !KYTY_ENV("KYTY_MSL_PS_RED") && !KYTY_ENV("KYTY_MSL_CS_RED") && !KYTY_ENV("KYTY_MSL_NO_DISK_CACHE") &&
+        !KYTY_ENV("KYTY_MESH_CAPTURE_HASH") && !KYTY_ENV("KYTY_DEBUG_PS") && !KYTY_ENV("KYTY_DEBUG_QUAD");
+}
+static std::string NativeSourceDigest(std::string_view source) {
+    if(source.size()>UINT32_MAX)return {};
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];CC_SHA256(source.data(),static_cast<CC_LONG>(source.size()),digest);
+    char hex[65]{};for(unsigned i=0;i<sizeof(digest);++i)std::snprintf(hex+2*i,3,"%02x",digest[i]);return hex;
+}
+static NSString* NativeRefPath(uint64_t hash) {
+    const char* root=KYTY_ENV("KYTY_METAL_NATIVE_CACHE_DIR");
+    if(!root || !*root || !NativePrewarmAllowed() || !hash)return nil;
+    char os[128]{};size_t n=sizeof(os);
+    if(sysctlbyname("kern.osversion",os,&n,nullptr,0)!=0 || !os[0])return nil;
+    // Bump this version when post-key source rewrites or entry ABI change.
+    auto dir=[NSString stringWithFormat:@"%s/native-functions-v2/%s",root,os];
+    if(![[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil])return nil;
+    return [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%016llx.ref",(unsigned long long)hash]];
+}
+static void RecordNativeFunction(uint64_t hash,const NativeLibraryPaths& paths,std::string_view source,std::string_view original,id<MTLFunction> function) {
+    if(!paths.source || ![function.name isEqualToString:@"main0"] || !NativePrewarmAllowed())return;
+    auto ref=NativeRefPath(hash);if(!ref || !RecordNativeSource(paths,source))return;
+    auto osdir=[paths.source stringByDeletingLastPathComponent];
+    auto profile=[[osdir stringByDeletingLastPathComponent] lastPathComponent];
+    auto digest=[[paths.source lastPathComponent] stringByDeletingPathExtension];
+    const auto input_digest=NativeSourceDigest(original);if(input_digest.empty())return;
+    auto text=[NSString stringWithFormat:@"%@/%@/%s",profile,digest,input_digest.c_str()];
+    // A native hash must never silently become a different source reference.
+    auto old=[NSString stringWithContentsOfFile:ref encoding:NSUTF8StringEncoding error:nil];
+    if(old && ![old isEqualToString:text]) {
+        std::fprintf(stderr,"[NativeFunctionRef] conflicting identity %016llx; not recording\n",(unsigned long long)hash);return;
+    }
+    if(!old)[text writeToFile:ref atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+// Reuse a function only with the identical final source, device, language,
+// safe/precise profile and entry. The existing native path encodes OS,
+// profile and SHA256 of the complete compiler input. A disk byte comparison
+// below additionally confirms the saved source before an alias is used.
+static std::string NativeContentKey(id<MTLDevice> device,const NativeLibraryPaths& paths,const char* entry) {
+    const char* enabled=KYTY_ENV("KYTY_METAL_CONTENT_DEDUP");
+    if(!enabled || std::string_view(enabled)!="1" || !NativePrewarmAllowed() || !paths.source || !device || std::strcmp(entry,"main0"))return {};
+    return std::to_string(reinterpret_cast<uintptr_t>((__bridge void*)device))+":"+paths.source.fileSystemRepresentation;
+}
+static bool NativeContentExact(const NativeLibraryPaths& paths,std::string_view source) {
+    auto saved=[NSData dataWithContentsOfFile:paths.source];
+    return saved && saved.length==source.size() && std::memcmp(saved.bytes,source.data(),source.size())==0;
+}
+static void NoteNativeContentAlias(uint64_t hash) {
+    static std::atomic<uint64_t> hits{0};auto n=++hits;
+    if(n<=8 || n%100==0)std::fprintf(stderr,"[NativeContentAlias] hits=%llu hash=%016llx\n",(unsigned long long)n,(unsigned long long)hash);
+}
+
+id<MTLFunction> MetalShaderManager::LoadNativePrewarmFunction(uint64_t hash,bool library_only) {
+    if(!NativePrewarmAllowed() || !hash)return nil;
+    {
+        std::shared_lock lock(m_cache_mutex);auto it=m_function_cache.find(hash);
+        if(it!=m_function_cache.end())return it->second;
+    }
+    if(!WaitOrBeginCompile(hash)) {
+        std::shared_lock lock(m_cache_mutex);auto it=m_function_cache.find(hash);return it!=m_function_cache.end()?it->second:nil;
+    }
+    struct Guard{MetalShaderManager* mgr;uint64_t hash;~Guard(){mgr->EndCompile(hash);}} guard{this,hash};
+    auto ref=NativeRefPath(hash);if(!ref)return nil;
+    auto text=[NSString stringWithContentsOfFile:ref encoding:NSUTF8StringEncoding error:nil];
+    auto parts=[text componentsSeparatedByString:@"/"];if(parts.count!=3)return nil;
+    auto profile=parts[0],digest=parts[1],input_digest=parts[2];
+    if(![profile isEqualToString:@"native-metal3-safe-v1"] && ![profile isEqualToString:@"native-metal32-safe-v1"])return nil;
+    auto invalid=[[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"] invertedSet];
+    for(NSString* d in @[digest,input_digest])if(d.length!=64 || [d rangeOfCharacterFromSet:invalid].location!=NSNotFound)return nil;
+    auto os=[[ref stringByDeletingLastPathComponent] lastPathComponent];
+    auto path=[NSString stringWithFormat:@"%s/%@/%@/%@.metal",KYTY_ENV("KYTY_METAL_NATIVE_CACHE_DIR"),profile,os,digest];
+    auto source=[NSData dataWithContentsOfFile:path];if(!source || !source.length || source.length>16*1024*1024)return nil;
+    std::string msl(static_cast<const char*>(source.bytes),source.length);
+    auto opts=[MTLCompileOptions new];ApplyMslMathMode(opts);std::string error;
+    if(!ApplyMslLanguageVersion(opts,msl,&error))return nil;
+    auto paths=GetNativeLibraryPaths(msl,opts);if(!paths.source || ![paths.source isEqualToString:path])return nil;
+    auto device=MetalContext::Instance().GetDevice();if(!device)return nil;
+    const auto content=NativeContentKey(device,paths,"main0");
+    std::unique_ptr<PipelineCompileGate<std::string>::Lease> content_lease;
+    if(!content.empty()) {
+        content_lease=std::make_unique<PipelineCompileGate<std::string>::Lease>(m_native_content_gate,content);
+        id<MTLFunction> shared=nil;
+        {std::shared_lock lock(m_cache_mutex);auto it=m_native_content_cache.find(content);if(it!=m_native_content_cache.end())shared=it->second;}
+        if(shared && NativeContentExact(paths,msl)) {
+            if(msl.find("[[buffer(0)]]")!=std::string::npos)RecordArgBuffer0(hash);
+            NoteNativeContentAlias(hash);
+            std::unique_lock lock(m_cache_mutex);m_prewarmed_input_digest[hash]=input_digest.UTF8String;
+            return m_function_cache.try_emplace(hash,shared).first->second;
+        }
+    }
+    auto lib=LoadNativeLibrary(device,paths,msl);
+    if(library_only && !lib)return nil;
+    CompileActivity activity(CompileKind::Shader);
+    if(!lib) {NSError* err=nil;lib=[device newLibraryWithSource:[[NSString alloc] initWithData:source encoding:NSUTF8StringEncoding] options:opts error:&err];}
+    activity.Finish(lib!=nil);if(!lib)return nil;
+    auto fn=[lib newFunctionWithName:@"main0"];if(!fn)return nil;
+    if(msl.find("[[buffer(0)]]")!=std::string::npos)RecordArgBuffer0(hash);
+    std::unique_lock lock(m_cache_mutex);m_prewarmed_input_digest[hash]=input_digest.UTF8String;
+    if(!content.empty())m_native_content_cache.try_emplace(content,fn);
+    return m_function_cache.try_emplace(hash,fn).first->second;
+}
+
+// Read the exact final-source reference for a currently compiled stage.
+// No re-translation, guessed descriptor state, or arbitrary file path.
+static bool ReadPatchPhaseSource(uint64_t hash,uint64_t guest,uint32_t stage,std::string& out) {
+    auto ref=NativeRefPath(hash);if(!ref)return false;
+    auto text=[NSString stringWithContentsOfFile:ref encoding:NSUTF8StringEncoding error:nil];
+    auto parts=[text componentsSeparatedByString:@"/"];if(parts.count!=3)return false;
+    auto profile=parts[0],digest=parts[1];
+    if(![profile isEqualToString:@"native-metal3-safe-v1"] && ![profile isEqualToString:@"native-metal32-safe-v1"])return false;
+    auto invalid=[[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"] invertedSet];
+    for(NSString* d in @[digest,parts[2]])if(d.length!=64 || [d rangeOfCharacterFromSet:invalid].location!=NSNotFound)return false;
+    auto os=[[ref stringByDeletingLastPathComponent] lastPathComponent];
+    auto path=[NSString stringWithFormat:@"%s/%@/%@/%@.metal",KYTY_ENV("KYTY_METAL_NATIVE_CACHE_DIR"),profile,os,digest];
+    auto data=[NSData dataWithContentsOfFile:path];if(!data || !data.length || data.length>16*1024*1024)return false;
+    out.assign(static_cast<const char*>(data.bytes),data.length);
+    // No post-key rewrites in the eligible patch stages. Reject stale or
+    // incompatible source aliases even if their saved file hash is valid.
+    if(![parts[2] isEqualToString:digest] || NativeSourceDigest(out)!=digest.UTF8String || NativeMslFunctionKey(guest,stage,out)!=hash)return false;
+    auto opts=[MTLCompileOptions new];ApplyMslMathMode(opts);std::string error;
+    if(!ApplyMslLanguageVersion(opts,out,&error))return false;
+    auto paths=GetNativeLibraryPaths(out,opts);return paths.source && [paths.source isEqualToString:path];
+}
+static id<MTLComputePipelineState> BuildFusedPatchPipeline(
+    id<MTLDevice> dev,id<MTLFunction> old_ls,id<MTLFunction> old_hs,
+    uint64_t ls_hash,uint64_t hs_hash,uint64_t ls_guest,uint64_t hs_guest,
+    uint32_t cp,bool readback,bool optional,ShaderProgramMissHook miss_hook) {
+    id<MTLComputePipelineState> pipeline=nil;
+    @autoreleasepool {
+        std::string ls,hs,source;
+        if(ReadPatchPhaseSource(ls_hash,ls_guest,6,ls) && ReadPatchPhaseSource(hs_hash,hs_guest,7,hs) && FuseNativePatchPhases(ls,hs,cp,readback,source)) {
+            auto opts=[MTLCompileOptions new];ApplyMslMathMode(opts);std::string error;
+            if(dev && ApplyMslLanguageVersion(opts,source,&error)) {
+                const auto paths=GetNativeLibraryPaths(source,opts);
+                // Never start a new source compilation while the game is
+                // rendering. Record an exact offline candidate and retain
+                // the normal required stage path when its library is absent.
+                auto lib=LoadNativeLibrary(dev,paths,source);
+                if(!lib) {
+                    if(RecordNativeSource(paths,source))std::fprintf(stderr,"[PatchPhaseFusion] pending LS=%016llx HS=%016llx cp=%u readback=%u bytes=%zu\n",(unsigned long long)ls_hash,(unsigned long long)hs_hash,cp,unsigned(readback),source.size());
+                } else {
+                    auto fn=[lib newFunctionWithName:@"main0"];
+                    // The caller retained the exact stage function identities.
+                    if(fn && old_ls && old_hs) {
+                        auto l0=[old_ls newArgumentEncoderWithBufferIndex:0],h0=[old_hs newArgumentEncoderWithBufferIndex:0];
+                        auto l1=[fn newArgumentEncoderWithBufferIndex:11],h1=[fn newArgumentEncoderWithBufferIndex:0];
+                        if(l0 && h0 && l1 && h1 && l0.encodedLength==l1.encodedLength && h0.encodedLength==h1.encodedLength && l0.alignment==l1.alignment && h0.alignment==h1.alignment) {
+                            NSError* err=nil;ForegroundCompileScope foreground(!optional);
+                            miss_hook.Notify();
+                            CompileActivity activity(CompileKind::Pipeline);
+                            pipeline=[dev newComputePipelineStateWithFunction:fn error:&err];
+                            if(pipeline && pipeline.maxTotalThreadsPerThreadgroup<64)pipeline=nil;
+                            activity.Finish(pipeline!=nil);
+                            if(pipeline)std::fprintf(stderr,"[PatchPhaseFusion] ready LS=%016llx HS=%016llx cp=%u readback=%u\n",(unsigned long long)ls_hash,(unsigned long long)hs_hash,cp,unsigned(readback));
+                            else std::fprintf(stderr,"[PatchPhaseFusion] optional pipeline rejected: %s\n",err?err.localizedDescription.UTF8String:"threadgroup limit");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return pipeline;
+}
+
+id<MTLComputePipelineState> MetalShaderManager::LoadFusedPatchPipeline(uint64_t ls_hash,uint64_t hs_hash,uint64_t ls_guest,uint64_t hs_guest,uint32_t cp,bool readback,ShaderProgramMissHook miss_hook) {
+    const char* enabled=KYTY_ENV("KYTY_METAL_TESS_FUSE_LS_HS");
+    if(!enabled || std::string_view(enabled)!="1" || !NativePrewarmAllowed() || !ls_hash || !hs_hash)return nil;
+    const std::array<uint64_t,3> key{ls_hash,hs_hash,uint64_t(cp)|(uint64_t(readback)<<32)};
+    static const bool async=KYTY_ENV("KYTY_METAL_TESS_FUSION_AHEAD")!=nullptr;
+    {std::shared_lock lock(m_cache_mutex);auto it=m_patch_phase_cache.find(key);if(it!=m_patch_phase_cache.end())return it->second;
+        if(async && (m_patch_phase_pending.count(key)||m_patch_phase_jobs>=2))return nil;}
+    auto dev=MetalContext::Instance().GetDevice();
+    auto old_ls=GetFunction(ls_hash),old_hs=GetFunction(hs_hash);
+    if(!dev||!old_ls||!old_hs)return nil;
+    if(async) {
+        uint64_t generation;
+        {
+            std::unique_lock lock(m_cache_mutex);
+            if(auto it=m_patch_phase_cache.find(key);it!=m_patch_phase_cache.end())return it->second;
+            if(m_patch_phase_pending.count(key)||m_patch_phase_jobs>=2)return nil;
+            generation=m_patch_phase_generation;
+            m_patch_phase_pending.emplace(key,generation);++m_patch_phase_jobs;
+        }
+        // Optional work is bounded, uses only retained immutable functions
+        // and source identities, and never calls the renderer hook. Until
+        // the result is published the original required LS and HS execute.
+        MetalCompilePool::Instance().Enqueue([this,dev,old_ls,old_hs,ls_hash,hs_hash,ls_guest,hs_guest,cp,readback,key,generation]{
+            auto pipeline=BuildFusedPatchPipeline(dev,old_ls,old_hs,ls_hash,hs_hash,ls_guest,hs_guest,cp,readback,true,{});
+            std::unique_lock lock(m_cache_mutex);
+            --m_patch_phase_jobs;
+            if(generation!=m_patch_phase_generation)return;
+            m_patch_phase_pending.erase(key);
+            m_patch_phase_cache.try_emplace(key,pipeline);
+            std::fprintf(stderr,"[PatchFusionAhead] LS=%016llx HS=%016llx ready=%u pending=%zu\n",
+                (unsigned long long)ls_hash,(unsigned long long)hs_hash,unsigned(pipeline!=nil),m_patch_phase_jobs);
+        });
+        return nil;
+    }
+    auto pipeline=BuildFusedPatchPipeline(dev,old_ls,old_hs,ls_hash,hs_hash,ls_guest,hs_guest,cp,readback,false,miss_hook);
+    std::unique_lock lock(m_cache_mutex);return m_patch_phase_cache.try_emplace(key,pipeline).first->second;
+}
+
 // Optional first-use binary population. This does not compile both ways:
 // the offline tool's library is used directly on success, otherwise the
 // ordinary Metal API remains the fallback. For a fast cold run, omit BUILD
@@ -1115,16 +1345,24 @@ MetalShaderCompileResult MetalShaderManager::CompileMslToFunction(
 	}
 
 #ifdef __OBJC__
+    const auto validate_prewarms=[&] {
+        auto it=m_prewarmed_input_digest.find(shader_hash);
+        return it==m_prewarmed_input_digest.end() || it->second==NativeSourceDigest(msl_source_in);
+    };
 	auto cached = GetFunction(shader_hash);
 	if (cached != nil) {
+        std::shared_lock lock(m_cache_mutex);
+        if(!validate_prewarms()){result.error_log="prewarmed native input identity mismatch";return result;}
 		result.function = cached;
 		result.success  = true;
 		return result;
 	}
+    ForegroundCompileScope foreground;
 	if (!WaitOrBeginCompile(shader_hash)) {
 		std::shared_lock lock(m_cache_mutex);
 		auto it = m_function_cache.find(shader_hash);
 		if (it != m_function_cache.end() && it->second != nil) {
+            if(!validate_prewarms()){result.error_log="prewarmed native input identity mismatch";return result;}
 			result.function = it->second;
 			result.success  = true;
 			return result;
@@ -1175,6 +1413,20 @@ MetalShaderCompileResult MetalShaderManager::CompileMslToFunction(
 		NSString* source_str = [NSString stringWithUTF8String:result.msl_source.c_str()];
 		DumpMslSource(source_str, shader_hash);
         const auto paths=GetNativeLibraryPaths(result.msl_source,compile_options);
+        const auto content=NativeContentKey(device,paths,entry_point?entry_point:"main0");
+        std::unique_ptr<PipelineCompileGate<std::string>::Lease> content_lease;
+        if(!content.empty()) {
+            content_lease=std::make_unique<PipelineCompileGate<std::string>::Lease>(m_native_content_gate,content);
+            id<MTLFunction> shared=nil;
+            {std::shared_lock lock(m_cache_mutex);auto it=m_native_content_cache.find(content);if(it!=m_native_content_cache.end())shared=it->second;}
+            if(shared && NativeContentExact(paths,result.msl_source)) {
+                if(result.msl_source.find("[[buffer(0)]]")!=std::string::npos)RecordArgBuffer0(shader_hash);
+                RecordNativeFunction(shader_hash,paths,result.msl_source,msl_source_in,shared);
+                NoteNativeContentAlias(shader_hash);
+                std::unique_lock lock(m_cache_mutex);
+                result.function=m_function_cache.try_emplace(shader_hash,shared).first->second;result.success=true;return result;
+            }
+        }
 		CompileActivity compiling(CompileKind::Shader);
         id<MTLLibrary> library=LoadNativeLibrary(device,paths,result.msl_source);
         static std::atomic<uint64_t> hits{0},built{0},sources{0};
@@ -1232,11 +1484,14 @@ MetalShaderCompileResult MetalShaderManager::CompileMslToFunction(
 			}
 		}
 
+		RecordNativeFunction(shader_hash,paths,result.msl_source,msl_source_in,function);
+        const bool intern=!content.empty() && [function.name isEqualToString:@"main0"] && NativeContentExact(paths,result.msl_source);
 		result.library  = library;
 		result.function = function;
 		result.success  = true;
 		{
 			std::unique_lock lock(m_cache_mutex);
+            if(intern)m_native_content_cache.try_emplace(content,function);
 			auto [it, inserted] = m_function_cache.try_emplace(shader_hash, function);
 			result.function = it->second;
 		}
@@ -1251,6 +1506,32 @@ MetalShaderCompileResult MetalShaderManager::CompileMslToFunction(
 	result.error_log = "Compiled without Objective-C support";
 	return result;
 #endif
+}
+
+NativeMslCompileBatch::~NativeMslCompileBatch(){for(auto& p:pending)if(p.result.valid())p.result.wait();}
+void NativeMslCompileBatch::Submit(std::string source,uint32_t stage,uint64_t hash) {
+    // packaged_task owns the source and captures only value metadata.
+    // Its future carries failures (including broken promises) to the caller.
+    auto task=std::make_shared<std::packaged_task<std::string()>>([source=std::move(source),stage,hash]{
+        const auto result=MetalShaderManager::Instance().CompileMslToFunction(source,"main0",stage,hash);
+        return result.success?std::string{}:(result.error_log.empty()?std::string("native function unavailable"):result.error_log);
+    });
+    pending.push_back({hash,stage,task->get_future()});
+    MetalCompilePool::Instance().Enqueue([task]{(*task)();});
+}
+std::vector<NativeMslCompileBatch::Outcome> NativeMslCompileBatch::Finish() {
+    std::vector<Outcome> result;result.reserve(pending.size());
+    const auto start=std::chrono::steady_clock::now();
+    for(auto& p:pending){
+        std::string error;
+        try{error=p.result.get();}catch(const std::exception& e){error=e.what();}catch(...){error="native compile worker failed";}
+        result.push_back({p.hash,p.stage,std::move(error)});
+    }
+    if(result.size()>1){
+        static std::atomic<uint64_t> batches{0};const auto n=++batches;
+        if(n<=16 || n%100==0)std::fprintf(stderr,"[NativeMslBatch] jobs=%zu join_ms=%.3f batch=%llu\n",result.size(),std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(),(unsigned long long)n);
+    }
+    pending.clear();return result;
 }
 
 } // namespace Libs::Graphics::Metal

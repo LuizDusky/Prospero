@@ -546,6 +546,8 @@ struct CompiledShaderInfo {
     uint32_t metal_tess_patch_base=0;
     bool metal_tessellation=false;
     bool metal_tess_control_readback=false;
+    bool metal_tess_fused_factors=false;
+    bool metal_tess_phase_fusable=false;
 	ShaderInfo                    info;
 	BindingLayout                 bindings;
 };

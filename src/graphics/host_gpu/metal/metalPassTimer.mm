@@ -1,6 +1,8 @@
 #include "graphics/host_gpu/metal/metalPassTimer.h"
 
 #include "graphics/host_gpu/metal/metalContext.h"
+#include "graphics/presentation/traceWindow.h"
+#include <cstring>
 
 #include <mach/mach_time.h>
 
@@ -23,6 +25,8 @@ constexpr NSUInteger kSamplesPerBuffer = 4096; // two per pass
 struct PassSlot {
 	std::string label;
 	uint32_t    items = 0;
+    bool render=false;
+    bool mixed=false;
 };
 
 // Samples of one command buffer: a pooled counter sample buffer and the labels of its passes (slot i = samples 2i, 2i+1).
@@ -35,6 +39,8 @@ struct Stats {
 	uint64_t ticks = 0;
 	uint64_t passes = 0;
 	uint64_t items = 0;
+    uint64_t peak_ticks=0;
+    uint32_t peak_items=0;
 };
 
 std::mutex                                      g_mutex;
@@ -46,6 +52,8 @@ std::unordered_map<std::string, Stats>          g_stats;
 uint64_t                                        g_total_ticks = 0;
 std::chrono::steady_clock::time_point           g_last_report {};
 double                                          g_ns_per_tick = 0.0;
+// False when the current encoder could not allocate a counter slot.
+bool g_active_slot=false;
 
 id<MTLCounterSet> TimestampSet(id<MTLDevice> device) {
 	for (id<MTLCounterSet> set in device.counterSets) {
@@ -143,6 +151,23 @@ void ReportLocked() {
 		             g_ns_per_tick > 0.0 ? s.ticks * g_ns_per_tick / 1e6 : 0.0, static_cast<unsigned long long>(s.passes),
 		             static_cast<unsigned long long>(s.items), label.c_str());
 	}
+    // Report the worst individual completed passes, not just cumulative
+    // cost. Mixed draws must never be attributed to the first shader.
+    if(g_ns_per_tick>0.0) {
+        std::sort(rows.begin(),rows.end(),[](const auto& a,const auto& b){return a.second.peak_ticks>b.second.peak_ticks;});
+        for(size_t i=0;i<rows.size() && i<8;++i){
+            const auto& [label,stat]=rows[i];const double ms=stat.peak_ticks*g_ns_per_tick/1e6;
+            if(ms<1.0)break;
+            std::fprintf(stderr,"[GpuPassPeak] ms=%.3f items=%u %s\n",ms,stat.peak_items,label.c_str());
+        }
+    }
+    if(std::getenv("KYTY_GPU_PASS_TARGET")) {
+        for(const auto& [label,stat]:rows)if(label.starts_with("R target=") && stat.items && g_ns_per_tick>0.0) {
+            std::fprintf(stderr,"[GpuTargetPass] ms=%.3f peak_ms=%.3f passes=%llu items=%llu %s\n",
+                stat.ticks*g_ns_per_tick/1e6,stat.peak_ticks*g_ns_per_tick/1e6,
+                (unsigned long long)stat.passes,(unsigned long long)stat.items,label.c_str());
+        }
+    }
 	g_stats.clear();
 	g_total_ticks = 0;
 }
@@ -151,27 +176,47 @@ void ReportLocked() {
 
 bool PassTimerEnabled() {
 	static const bool s_on = std::getenv("KYTY_GPU_PASS_TIME") != nullptr;
-	return s_on;
+    static const uint64_t from=[] {const char* v=std::getenv("KYTY_GPU_PASS_TIME_FROM");return v?std::strtoull(v,nullptr,10):0ull;}();
+	static const uint64_t to=[] {const char* v=std::getenv("KYTY_GPU_PASS_TIME_TO");return v?std::strtoull(v,nullptr,10):UINT64_MAX;}();
+    const auto flip=TraceWindow::g_flip.load(std::memory_order_relaxed);
+    if(!s_on || flip<from || flip>to)return false;
+    static const char* path=std::getenv("KYTY_GPU_PASS_TIME_CONTROL");
+    if(!path)return true;
+    static thread_local uint64_t checked=UINT64_MAX;
+    static thread_local bool enabled=false;
+    if(checked!=flip){
+        checked=flip;enabled=false;
+        if(FILE* f=std::fopen(path,"r")){
+            unsigned n=0;char extra=0;
+            enabled=std::fscanf(f,"%u %c",&n,&extra)==1 && n==1;
+            std::fclose(f);
+        }
+    }
+    return enabled;
 }
 
 void PassTimerAttachRender(id<MTLCommandBuffer> cmd, MTLRenderPassDescriptor* desc) {
 	if (!PassTimerEnabled() || cmd == nil || desc == nil) return;
 	std::lock_guard lock(g_mutex);
+    g_active_slot=false;
 	CbSamples* s = OpenLocked(cmd);
 	if (s == nullptr) return;
 	const NSUInteger i = s->slots.size() * 2;
 	MTLRenderPassSampleBufferAttachmentDescriptor* a = desc.sampleBufferAttachments[0];
 	a.sampleBuffer = s->buffer;
-	a.startOfVertexSampleIndex = i;
-	a.endOfVertexSampleIndex = MTLCounterDontSample;
-	a.startOfFragmentSampleIndex = MTLCounterDontSample;
-	a.endOfFragmentSampleIndex = i + 1;
-	s->slots.push_back({"render", 0});
+    static const bool fragment_only=[] {const char* v=std::getenv("KYTY_GPU_PASS_FRAGMENT_ONLY");return v&&v[0]=='1';}();
+    a.startOfVertexSampleIndex = fragment_only?MTLCounterDontSample:i;
+    a.endOfVertexSampleIndex = MTLCounterDontSample;
+    a.startOfFragmentSampleIndex = fragment_only?i:MTLCounterDontSample;
+    a.endOfFragmentSampleIndex = i + 1;
+	s->slots.push_back({"render", 0, true, false});
+    g_active_slot=true;
 }
 
 MTLComputePassDescriptor* PassTimerComputeDescriptor(id<MTLCommandBuffer> cmd) {
 	if (!PassTimerEnabled() || cmd == nil) return nil;
 	std::lock_guard lock(g_mutex);
+    g_active_slot=false;
 	CbSamples* s = OpenLocked(cmd);
 	if (s == nullptr) return nil;
 	const NSUInteger i = s->slots.size() * 2;
@@ -179,7 +224,8 @@ MTLComputePassDescriptor* PassTimerComputeDescriptor(id<MTLCommandBuffer> cmd) {
 	d.sampleBufferAttachments[0].sampleBuffer = s->buffer;
 	d.sampleBufferAttachments[0].startOfEncoderSampleIndex = i;
 	d.sampleBufferAttachments[0].endOfEncoderSampleIndex = i + 1;
-	s->slots.push_back({"compute", 0});
+	s->slots.push_back({"compute", 0, false, false});
+    g_active_slot=true;
 	return d;
 }
 
@@ -194,27 +240,31 @@ void PassTimerNote(const char* label) {
 void PassTimerItem() {
 	if (!PassTimerEnabled()) return;
 	std::lock_guard lock(g_mutex);
-	if (!g_open || g_open->slots.empty()) return;
+	if (!g_active_slot || !g_open || g_open->slots.empty()) return;
 	auto& slot = g_open->slots.back();
-	if (slot.items++ == 0 && !g_current.empty()) slot.label = (slot.label == "render" ? "R " : "C ") + g_current;
+    const auto label=(slot.render?"R ":"C ")+(g_current.empty()?std::string("unidentified"):g_current);
+    if(slot.items++==0)slot.label=label;
+    else if(!slot.mixed && slot.label!=label){slot.mixed=true;slot.label=slot.render?"R mixed":"C mixed";}
 }
 
 void PassTimerOnCommit(id<MTLCommandBuffer> cmd) {
-	if (!PassTimerEnabled() || cmd == nil) return;
+    static const bool on=std::getenv("KYTY_GPU_PASS_TIME")!=nullptr;
+	if (!on || cmd == nil) return;
 	std::shared_ptr<CbSamples> samples;
 	{
 		std::lock_guard lock(g_mutex);
 		if (g_cmd != cmd || !g_open) return;
 		samples = std::shared_ptr<CbSamples>(g_open.release());
 		g_cmd = nil;
+        g_active_slot=false;
 	}
 	if (samples->slots.empty()) {
 		std::lock_guard lock(g_mutex);
 		g_pool.push_back(samples->buffer);
 		return;
 	}
-	[cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
-		NSData* data = [samples->buffer resolveCounterRange:NSMakeRange(0, samples->slots.size() * 2)];
+	[cmd addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+		NSData* data = completed.status==MTLCommandBufferStatusCompleted?[samples->buffer resolveCounterRange:NSMakeRange(0, samples->slots.size() * 2)]:nil;
 		std::lock_guard lock(g_mutex);
 		if (data != nil && data.length >= samples->slots.size() * 2 * sizeof(MTLCounterResultTimestamp)) {
 			const auto* ts = static_cast<const MTLCounterResultTimestamp*>(data.bytes);
@@ -225,6 +275,7 @@ void PassTimerOnCommit(id<MTLCommandBuffer> cmd) {
 				st.ticks += b - a;
 				st.passes += 1;
 				st.items += samples->slots[k].items;
+                if(b-a>st.peak_ticks){st.peak_ticks=b-a;st.peak_items=samples->slots[k].items;}
 				g_total_ticks += b - a;
 			}
 		}

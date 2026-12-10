@@ -47,8 +47,16 @@ private:
     std::shared_ptr<RootPreparePool::Job> m_root_prepare;
     // CP alone updates usage counters. The worker only publishes immutable data.
     bool m_prepare_used=false;
+    uint32_t m_prepare_poll=0;
     // Non-owning identity of a live graphics root; workers only own a copy.
     const uint32_t* m_prepare_live_base=nullptr;
+    struct ChildPrepare {
+        const uint32_t* live=nullptr;
+        uint32_t dwords=0;
+        std::shared_ptr<RootPreparePool::Job> job;
+    };
+    std::vector<ChildPrepare> m_child_prepares;
+    size_t m_child_prepare_words=0;
 
     TraceEntry m_submitted{};
     TraceEntry m_initial_fetch{};
@@ -62,6 +70,14 @@ private:
 		std::span<const uint32_t> commands;
 		uint32_t                  offset_dw = 0;
         size_t prepared_hint=0;
+        std::shared_ptr<RootPreparePool::Job> child_prepare;
+        uint32_t child_poll=0;
+        bool child_ready=false,lookahead_done=false;
+        uint32_t previous_header=0;
+        // For partial live continuation hints only. Whole-child jobs use
+        // base zero. A window never changes the actual indirect cursor.
+        uint32_t child_base=0,continuation_next_attempt=0;
+        bool continuation_window=false;
 	};
 
 	std::vector<BufferCursor> m_buffer_stack;
@@ -178,6 +194,7 @@ private:
 	                      void* dst_gpu_addr, T value, uint32_t interrupt_selector,
 	                      uint32_t interrupt_context_id);
 	void ProcessPm4(Pm4Execution& execution);
+    bool PrepareWaitContinuation(Pm4Execution& execution,uint32_t packet_dw,bool exact_wait=false);
 	void SuspendPm4();
 	CommandScheduler&   GetScheduler() const { return m_renderer.GetCommandScheduler(); }
 	CommandBuffer&      CurrentBuffer() { return GetScheduler().Current(); }

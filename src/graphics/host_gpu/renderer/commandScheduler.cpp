@@ -469,6 +469,26 @@ bool CommandScheduler::TryQueuePrefixEopLabel(uint64_t address,uint64_t value,ui
     if(wake)m_prefix_eop_wake=wake;
     return true;
 }
+bool CommandScheduler::PeekPrefixLabel(uint64_t address,uint32_t size,uint64_t& value) {
+    if((size!=4 && size!=8)||!address||address>UINT64_MAX-size)return false;
+    std::lock_guard lock(m_operation_mutex);
+    // Last overlapping publication must be a complete, exact label.
+    // A partial overlap, other width or unknown writer is not a hint.
+    for(auto it=m_prefix_eop_labels.rbegin();it!=m_prefix_eop_labels.rend();++it){
+        if(it->address>UINT64_MAX-it->size)return false;
+        if(address>=it->address+it->size||it->address>=address+size)continue;
+        if(it->address!=address||it->size!=size)return false;
+        value=it->value;return true;
+    }
+    return false;
+}
+bool CommandScheduler::CanGroupUnobservedComputeRound() {
+    if(!m_master.MetalTimeline() || !Metal::PrefixCompletionEnabled())return false;
+    std::lock_guard lock(m_operation_mutex);
+    return m_operation_state==OperationState::Open && !m_priority_active &&
+           m_pending_operations.empty() && m_priority_operations.empty() &&
+           m_prefix_eop_labels.empty();
+}
 bool CommandScheduler::MetalWaitNeedsSubmit() {
     if(!m_master.MetalTimeline() || !Metal::PrefixCompletionEnabled() ||
        Metal::MetalContext::Instance().HasOpenWork())return true;
@@ -622,21 +642,32 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
         if(auto timeline=m_master.MetalTimeline()) {
             const uint64_t tick=m_master.NextTick();
             Metal::QueueCompletionPrefix::Action publication;
+            bool chain_safe=false;
             {
                 std::lock_guard lock(m_operation_mutex);
+                // NextTick already assigned this tick. New deferred operations
+                // attach to a later tick. Pending/active callbacks have no
+                // proof of tail safety, even if the prefix contains labels.
+                chain_safe=m_operation_state==OperationState::Open &&
+                    m_pending_operations.empty() && m_priority_operations.empty() && !m_priority_active;
                 if(!m_prefix_eop_labels.empty()) {
                     std::vector<PrefixEopLabel> labels;
                     labels.swap(m_prefix_eop_labels);
                     auto wake=std::move(m_prefix_eop_wake);
                     publication=[labels=std::move(labels),wake=std::move(wake)] {
-                        for(const auto& label:labels)
+                        uint64_t mask=0;
+                        const bool targeted=GuestQueueWake::TargetedEnabled();
+                        for(const auto& label:labels){
                             LibKernel::Memory::WriteBacking(label.address,&label.value,label.size);
-                        // Coalesce all publications of this logical tick.
-                        if(wake)wake->PublishLabel();
+                            if(targeted)mask|=GuestQueueWake::LabelMask(label.address,label.size);
+                        }
+                        // Publish a single coalesced hint only AFTER all
+                        // actual prefix-owned backing writes complete.
+                        if(wake)wake->PublishMask(targeted?mask:UINT64_MAX);
                     };
                 }
             }
-            Metal::MetalRenderer::Instance().Flush(std::move(timeline),tick,std::move(publication));
+            Metal::MetalRenderer::Instance().Flush(std::move(timeline),tick,std::move(publication),chain_safe);
             m_submitted_touches=m_open_touches;
             g_submit_count.fetch_add(1,std::memory_order_relaxed);
             return tick;

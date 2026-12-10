@@ -94,18 +94,16 @@ bool MetalRenderPipelineKey::operator==(const MetalRenderPipelineKey& other) con
 }
 
 size_t MetalRenderPipelineKeyHash::operator()(const MetalRenderPipelineKey& k) const noexcept {
-	size_t h = k.vs_hash ^ (k.fs_hash << 1);
-	h ^= static_cast<size_t>(k.primitive_type) + 0x9e3779b9 + (h << 6) + (h >> 2);
-	h ^= static_cast<size_t>(k.tess_partitioning) + 0x9e3779b9 + (h << 6) + (h >> 2);
-	h ^= static_cast<size_t>(k.tess_topology) + 0x9e3779b9 + (h << 6) + (h >> 2);
-	h ^= static_cast<size_t>(k.mesh_threads) + 0x9e3779b9 + (h << 6) + (h >> 2);
-	h ^= static_cast<size_t>(k.depth_format) + 0x9e3779b9 + (h << 6) + (h >> 2);
-	h ^= static_cast<size_t>(k.stencil_format) + 0x9e3779b9 + (h << 6) + (h >> 2);
-	h ^= static_cast<size_t>(k.color_target_count) + 0x9e3779b9 + (h << 6) + (h >> 2);
-	for (uint32_t i = 0; i < k.color_target_count; ++i) {
-		h ^= static_cast<size_t>(k.color_targets[i].pixel_format) + 0x9e3779b9 + (h << 6) + (h >> 2);
-	}
-	return h;
+    // Hash every field participating in equality, including sample count
+    // and blend/write state. Unused attachments remain irrelevant.
+    size_t h=k.vs_hash;
+    const auto mix=[&](uint64_t v){h^=v+0x9e3779b97f4a7c15ull+(h<<6)+(h>>2);};
+    mix(k.fs_hash);mix(k.primitive_type);mix(k.tess_partitioning);mix(k.tess_topology);mix(k.mesh_threads);
+    mix(k.depth_format);mix(k.stencil_format);mix(k.sample_count);mix(k.color_target_count);
+    for(uint32_t i=0;i<k.color_target_count;++i){const auto& c=k.color_targets[i];
+        mix(c.pixel_format);mix(c.blending_enabled);mix(c.write_mask);mix(c.src_rgb);mix(c.dst_rgb);mix(c.rgb_op);mix(c.src_alpha);mix(c.dst_alpha);mix(c.alpha_op);
+    }
+    return h;
 }
 
 MTLCompareFunction TranslateCompareFunction(uint8_t func) {
@@ -233,6 +231,7 @@ void MetalPipelineManager::ClearCaches() {
 		m_depth_stencil_cache.clear();
 		m_render_pipeline_cache.clear();
 		m_compute_pipeline_cache.clear();
+        m_shared_render.clear();m_shared_compute.clear();m_sized_compute.clear();
 	}
 }
 
@@ -445,10 +444,36 @@ MetalRasterizerState MetalPipelineManager::TranslateRasterizerState(
 	return state;
 }
 
+id<MTLRenderPipelineState> MetalPipelineManager::FindRenderPipeline(const MetalRenderPipelineKey& key,bool speculative,bool& found) {
+    auto& journal=MetalBinaryCache::Instance();bool note=false;id<MTLRenderPipelineState> state=nil;
+    {std::shared_lock lock(m_render_pipeline_mutex);auto it=m_render_pipeline_cache.find(key);found=it!=m_render_pipeline_cache.end();
+        if(found){state=it->second.state;if(state && !speculative && journal.DemandTraceEnabled() && !it->second.demanded.load(std::memory_order_relaxed))note=!it->second.demanded.exchange(true,std::memory_order_relaxed);}}
+    // Avoid disk or forecast locks while a pipeline cache lock is held.
+    if(note)journal.NotePipelineDemand(key);return state;
+}
+id<MTLComputePipelineState> MetalPipelineManager::FindComputePipeline(uint64_t key,bool speculative,bool& found) {
+    auto& journal=MetalBinaryCache::Instance();bool note=false;id<MTLComputePipelineState> state=nil;
+    {std::shared_lock lock(m_compute_pipeline_mutex);auto it=m_compute_pipeline_cache.find(key);found=it!=m_compute_pipeline_cache.end();
+        if(found){state=it->second.state;if(state && !speculative && journal.DemandTraceEnabled() && !it->second.demanded.load(std::memory_order_relaxed))note=!it->second.demanded.exchange(true,std::memory_order_relaxed);}}
+    if(note)journal.NotePipelineDemand(key);return state;
+}
+
+static bool ShareNativePipelines() {
+    const char* enabled=KYTY_ENV("KYTY_METAL_CONTENT_DEDUP");
+    const char* only=KYTY_ENV("KYTY_MSL_ONLY");
+    return enabled && std::string_view(enabled)=="1" && only && std::string_view(only)=="1" &&
+        KYTY_ENV("KYTY_METAL_NO_BINARY_ARCHIVE") && !KYTY_ENV("KYTY_DEBUG_PS") && !KYTY_ENV("KYTY_DEBUG_QUAD");
+}
+static uint64_t FunctionToken(id<MTLFunction> fn) {return reinterpret_cast<uintptr_t>((__bridge void*)fn);}
+static void NoteSharedPipeline(bool render) {
+    static std::atomic<uint64_t> renders{0},computes{0};auto n=render?++renders:++computes;
+    if(n<=8 || n%100==0)std::fprintf(stderr,"[PipelineContentAlias] %s hits=%llu\n",render?"render":"compute",(unsigned long long)n);
+}
+
 id<MTLRenderPipelineState> MetalPipelineManager::GetOrCreateRenderPipeline(
     const MetalRenderPipelineKey& key,
     id<MTLFunction> vertex_function,
-    id<MTLFunction> fragment_function) {
+    id<MTLFunction> fragment_function, bool speculative, ShaderProgramMissHook miss_hook) {
 	static const bool s_debug_ps_enabled = [] {
 		const char* value = KYTY_ENV("KYTY_DEBUG_PS");
 		return value != nullptr && value[0] == '1';
@@ -470,19 +495,32 @@ id<MTLRenderPipelineState> MetalPipelineManager::GetOrCreateRenderPipeline(
 	if (debug_ps_active) {
 		cache_key.fs_hash ^= 0x9E3779B97F4A7C15ull;
 	}
-	{
-		std::shared_lock lock(m_render_pipeline_mutex);
-		auto it = m_render_pipeline_cache.find(cache_key);
-        if (it != m_render_pipeline_cache.end()) {
-            if(it->second==nil) {
-                static std::atomic<uint64_t> cached_failures{0};
-                const auto count=++cached_failures;
-                if(count%1000u==0)std::fprintf(stderr,"[MetalPipeline] repeated incompatible pipeline draws=%llu (not recompiled)\n",(unsigned long long)count);
-            }
-            return it->second;
+    bool found=false;
+    if(auto cached=FindRenderPipeline(cache_key,speculative,found);found){
+        if(!cached){static std::atomic<uint64_t> failures{0};const auto n=++failures;if(n%1000u==0)std::fprintf(stderr,"[MetalPipeline] repeated incompatible pipeline draws=%llu (not recompiled)\n",(unsigned long long)n);}
+        return cached;
+    }
+    ForegroundCompileScope foreground(!speculative);
+    // Renderer-owned hook, before gate/driver wait and before current draw bindings.
+    if(!speculative)miss_hook.Notify();
+    const auto lease=m_render_compile_gate.Acquire(cache_key);
+    if(auto cached=FindRenderPipeline(cache_key,speculative,found);found)return cached;
+    // Same function objects plus every original descriptor field, including
+    // tessellation, samples, attachment formats and blend/write state.
+    const bool share=ShareNativePipelines() && !debug_ps_active && vertex_function && (!key.fs_hash || fragment_function);
+    MetalRenderPipelineKey shared_key=key;
+    std::unique_ptr<PipelineCompileGate<MetalRenderPipelineKey,MetalRenderPipelineKeyHash>::Lease> shared_lease;
+    if(share) {
+        shared_key.vs_hash=FunctionToken(vertex_function);shared_key.fs_hash=FunctionToken(fragment_function);
+        shared_lease=std::make_unique<PipelineCompileGate<MetalRenderPipelineKey,MetalRenderPipelineKeyHash>::Lease>(m_shared_render_gate,shared_key);
+        id<MTLRenderPipelineState> state=nil;
+        {std::shared_lock lock(m_render_pipeline_mutex);auto it=m_shared_render.find(shared_key);if(it!=m_shared_render.end())state=it->second.state;}
+        if(state) {
+            MetalBinaryCache::Instance().AddRenderPipeline(nil,cache_key);
+            {std::unique_lock lock(m_render_pipeline_mutex);m_render_pipeline_cache.try_emplace(cache_key,state);}
+            NoteSharedPipeline(true);return FindRenderPipeline(cache_key,speculative,found);
         }
-	}
-
+    }
 	@autoreleasepool {
 		static const bool s_debug_quad = [] {
 			const char* value = KYTY_ENV("KYTY_DEBUG_QUAD");
@@ -611,8 +649,8 @@ id<MTLRenderPipelineState> MetalPipelineManager::GetOrCreateRenderPipeline(
 				break;
 		}
 
-		if (quad_patch && (mesh_desc != nil || !ConfigureQuadPipeline(desc, vertex_function,key.tess_topology,key.tess_partitioning))) {
-            std::fprintf(stderr,"[MetalTess] rejected non-quad or incompatible patch function\n");
+		if (quad_patch && (mesh_desc != nil || !ConfigurePatchPipeline(desc, vertex_function,key.tess_topology,key.tess_partitioning))) {
+            std::fprintf(stderr,"[MetalTess] rejected incompatible patch function\n");
             return nil;
         }
 
@@ -622,12 +660,17 @@ id<MTLRenderPipelineState> MetalPipelineManager::GetOrCreateRenderPipeline(
 		}
 
 		NSError* error = nil;
-		CompileActivity compiling(CompileKind::Pipeline);
+		const auto compile_begin=std::chrono::steady_clock::now();
+        CompileActivity compiling(CompileKind::Pipeline);
 		id<MTLRenderPipelineState> pipeline = mesh_desc != nil
 		    ? [device newRenderPipelineStateWithMeshDescriptor:mesh_desc options:MTLPipelineOptionNone
 		                                         reflection:nil error:&error]
 		    : [device newRenderPipelineStateWithDescriptor:desc error:&error];
 		compiling.Finish(pipeline != nil);
+        if(KYTY_ENV("KYTY_METAL_PSO_TRACE")) {
+            const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-compile_begin).count();
+            if(ms>=50)std::fprintf(stderr,"[PipelineBuild] %s render vs=%016llx ps=%016llx ms=%.3f success=%u\n",speculative?"ahead":"demand",(unsigned long long)cache_key.vs_hash,(unsigned long long)cache_key.fs_hash,ms,unsigned(pipeline!=nil));
+        }
 		if (!pipeline) {
 			static std::atomic<uint32_t> s_pipeline_failures {0};
 			const uint32_t count = s_pipeline_failures.fetch_add(1);
@@ -644,7 +687,7 @@ id<MTLRenderPipelineState> MetalPipelineManager::GetOrCreateRenderPipeline(
             // this full shader+attachment key. Never cache transient device,
             // compiler-memory or allocation failures. Dropped draws remain
             // visible in DrawStats; this is not a successful pipeline.
-            if(!debug_ps_active && !s_debug_quad && error &&
+            if(!speculative && !debug_ps_active && !s_debug_quad && error &&
                [error.localizedDescription containsString:@"mismatching vertex shader output type(s) or not written by vertex shader"]) {
                 std::unique_lock lock(m_render_pipeline_mutex);
                 m_render_pipeline_cache.try_emplace(cache_key,nil);
@@ -657,23 +700,38 @@ id<MTLRenderPipelineState> MetalPipelineManager::GetOrCreateRenderPipeline(
 		if (!debug_ps_active && !s_debug_quad) {
 			MetalBinaryCache::Instance().AddRenderPipeline(desc, cache_key);
 		}
-		std::unique_lock lock(m_render_pipeline_mutex);
-		auto [it, inserted] = m_render_pipeline_cache.try_emplace(cache_key, pipeline);
-		return it->second;
+        {std::unique_lock lock(m_render_pipeline_mutex);
+            if(share)m_shared_render.try_emplace(shared_key,SharedRender{pipeline,vertex_function,fragment_function});
+            m_render_pipeline_cache.try_emplace(cache_key,pipeline);}
+
+        return FindRenderPipeline(cache_key,speculative,found);
 	}
 }
 
 id<MTLComputePipelineState> MetalPipelineManager::GetOrCreateComputePipeline(
     uint64_t cs_hash,
-    id<MTLFunction> compute_function) {
-	{
-		std::shared_lock lock(m_compute_pipeline_mutex);
-		auto it = m_compute_pipeline_cache.find(cs_hash);
-		if (it != m_compute_pipeline_cache.end()) {
-			return it->second;
-		}
-	}
-
+    id<MTLFunction> compute_function, bool speculative, ShaderProgramMissHook miss_hook) {
+    bool found=false;
+    if(auto cached=FindComputePipeline(cs_hash,speculative,found);found)return cached;
+    ForegroundCompileScope foreground(!speculative);
+    // The owner may feed already encoded work before this exact-key gate
+    // or driver IPC blocks it. Never invoke from speculative workers.
+    if(!speculative)miss_hook.Notify();
+    const auto lease=m_compute_compile_gate.Acquire(cs_hash);
+    if(auto cached=FindComputePipeline(cs_hash,speculative,found);found)return cached;
+    const bool share=ShareNativePipelines() && compute_function;
+    const auto token=FunctionToken(compute_function);
+    std::unique_ptr<PipelineCompileGate<uint64_t>::Lease> shared_lease;
+    if(share) {
+        shared_lease=std::make_unique<PipelineCompileGate<uint64_t>::Lease>(m_shared_compute_gate,token);
+        id<MTLComputePipelineState> state=nil;
+        {std::shared_lock lock(m_compute_pipeline_mutex);auto it=m_shared_compute.find(token);if(it!=m_shared_compute.end())state=it->second.state;}
+        if(state) {
+            MetalBinaryCache::Instance().AddComputePipeline(nil,cs_hash);
+            {std::unique_lock lock(m_compute_pipeline_mutex);m_compute_pipeline_cache.try_emplace(cs_hash,state);}
+            NoteSharedPipeline(false);return FindComputePipeline(cs_hash,speculative,found);
+        }
+    }
 	@autoreleasepool {
 		id<MTLDevice> device = MetalContext::Instance().GetDevice();
 		if (!device || !compute_function) {
@@ -685,9 +743,14 @@ id<MTLComputePipelineState> MetalPipelineManager::GetOrCreateComputePipeline(
 		desc.computeFunction = compute_function;
 		desc.label = [NSString stringWithFormat:@"CS %016llx", (unsigned long long)cs_hash];
 		MetalBinaryCache::Instance().AttachToComputeDescriptor(desc);
-		CompileActivity compiling(CompileKind::Pipeline);
+		const auto compile_begin=std::chrono::steady_clock::now();
+        CompileActivity compiling(CompileKind::Pipeline);
 		id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&error];
 		compiling.Finish(pipeline != nil);
+        if(KYTY_ENV("KYTY_METAL_PSO_TRACE")) {
+            const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-compile_begin).count();
+            if(ms>=50)std::fprintf(stderr,"[PipelineBuild] %s compute cs=%016llx ms=%.3f success=%u\n",speculative?"ahead":"demand",(unsigned long long)cs_hash,ms,unsigned(pipeline!=nil));
+        }
 		if (!pipeline) {
 			std::fprintf(stderr, "[MetalPipeline] compute creation failed cs=0x%016llx threadgroup_limit=%lu: %s\n",
 			             static_cast<unsigned long long>(cs_hash),
@@ -699,66 +762,97 @@ id<MTLComputePipelineState> MetalPipelineManager::GetOrCreateComputePipeline(
 		}
 
 		MetalBinaryCache::Instance().AddComputePipeline(desc, cs_hash);
-		std::unique_lock lock(m_compute_pipeline_mutex);
-		auto [it, inserted] = m_compute_pipeline_cache.try_emplace(cs_hash, pipeline);
-		return it->second;
+        {std::unique_lock lock(m_compute_pipeline_mutex);
+            if(share)m_shared_compute.try_emplace(token,SharedCompute{pipeline,compute_function});
+            m_compute_pipeline_cache.try_emplace(cs_hash,pipeline);}
+
+        return FindComputePipeline(cs_hash,speculative,found);
 	}
+}
+
+id<MTLComputePipelineState> MetalPipelineManager::GetOrCreateSizedComputePipeline(
+    uint64_t cs_hash,id<MTLFunction> compute_function,uint32_t host_threads,ShaderProgramMissHook miss_hook) {
+    if(!compute_function || !host_threads || host_threads>1024)return nil;
+    const auto key=std::make_pair(FunctionToken(compute_function),host_threads);
+    {
+        std::shared_lock lock(m_compute_pipeline_mutex);
+        const auto it=m_sized_compute.find(key);
+        if(it!=m_sized_compute.end())return it->second.state;
+    }
+    ForegroundCompileScope foreground;
+    miss_hook.Notify();
+    // This path is demand-only; speculative workers keep their original
+    // generic descriptor. The retained function prevents token reuse.
+    std::unique_lock lock(m_compute_pipeline_mutex);
+    const auto it=m_sized_compute.find(key);
+    if(it!=m_sized_compute.end())return it->second.state;
+    @autoreleasepool {
+        id<MTLDevice> device=MetalContext::Instance().GetDevice();
+        if(!device)return nil;
+        MTLComputePipelineDescriptor* desc=[MTLComputePipelineDescriptor new];
+        desc.computeFunction=compute_function;
+        desc.maxTotalThreadsPerThreadgroup=host_threads;
+        desc.label=[NSString stringWithFormat:@"CS %016llx sized %u",(unsigned long long)cs_hash,host_threads];
+        NSError* error=nil;
+        const auto start=std::chrono::steady_clock::now();
+        CompileActivity compiling(CompileKind::Pipeline);
+        id<MTLComputePipelineState> state=[device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&error];
+        if(state && state.maxTotalThreadsPerThreadgroup<host_threads)state=nil;
+        compiling.Finish(state!=nil);
+        std::fprintf(stderr,"[SizedCompute] cs=%016llx threads=%u max=%lu ms=%.3f success=%u %s\n",
+            (unsigned long long)cs_hash,host_threads,(unsigned long)state.maxTotalThreadsPerThreadgroup,
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(),
+            state!=nil,error?error.localizedDescription.UTF8String:"");
+        m_sized_compute.emplace(key,SharedCompute{state,compute_function});
+        return state;
+    }
 }
 
 MetalPipelineManager::PatchPipelines MetalPipelineManager::GetOrCreatePatchPipelines(
     uint64_t ls_hash,id<MTLFunction> ls_function,
     uint64_t hs_hash,id<MTLFunction> hs_function,
-    const MetalRenderPipelineKey& key,id<MTLFunction> tes,id<MTLFunction> ps) {
+    const MetalRenderPipelineKey& key,id<MTLFunction> tes,id<MTLFunction> ps,ShaderProgramMissHook miss_hook) {
     static const bool parallel=[] {
         const char* v=KYTY_ENV("KYTY_METAL_PARALLEL_PATCH_PIPELINES");
         return v && v[0]=='1';
     }();
     PatchPipelines result;
+    bool ls_cached=false,hs_cached=false,render_cached=false;
+    result.ls=FindComputePipeline(ls_hash,false,ls_cached);
+    result.hs=FindComputePipeline(hs_hash,false,hs_cached);
+    result.render=FindRenderPipeline(key,false,render_cached);
+    const unsigned misses=unsigned(!ls_cached)+unsigned(!hs_cached)+unsigned(!render_cached);
+    if(!misses)return result;
+    // Only the owning renderer may close/submit its queue prefix. Do it
+    // once, before any required compilation or join. Workers receive no
+    // hook and never touch the renderer or current-draw resource lifetime.
+    ForegroundCompileScope foreground;
+    miss_hook.Notify();
     if(parallel && key.primitive_type==static_cast<uint32_t>(Prospero::PrimitiveType::kPatch) &&
-       !KYTY_ENV("KYTY_DEBUG_QUAD") && ls_hash!=hs_hash) {
-        {
-            std::shared_lock lock(m_compute_pipeline_mutex);
-            auto l=m_compute_pipeline_cache.find(ls_hash),h=m_compute_pipeline_cache.find(hs_hash);
-            if(l!=m_compute_pipeline_cache.end())result.ls=l->second;
-            if(h!=m_compute_pipeline_cache.end())result.hs=h->second;
-        }
-        bool render_cached=false;
-        {
-            std::shared_lock lock(m_render_pipeline_mutex);
-            auto it=m_render_pipeline_cache.find(key);
-            if(it!=m_render_pipeline_cache.end()){result.render=it->second;render_cached=true;}
-        }
-        const unsigned misses=unsigned(!result.ls)+unsigned(!result.hs)+unsigned(!render_cached);
-        if(!misses)return result;
-        if(misses>=2) {
-            const auto begin=std::chrono::steady_clock::now();
-            auto& pool=MetalCompilePool::Instance();
-            std::future<id<MTLComputePipelineState>> lf,hf;
-            const auto enqueue=[&](uint64_t hash,id<MTLFunction> fn) {
-                auto task=std::make_shared<std::packaged_task<id<MTLComputePipelineState>()>>(
-                    [this,hash,fn]{return GetOrCreateComputePipeline(hash,fn);});
-                auto future=task->get_future();
-                pool.Enqueue([task]{(*task)();});
-                return future;
-            };
-            if(!result.ls)lf=enqueue(ls_hash,ls_function);
-            if(!result.hs)hf=enqueue(hs_hash,hs_function);
-            if(!render_cached)result.render=GetOrCreateRenderPipeline(key,tes,ps);
-            if(lf.valid())result.ls=lf.get();
-            if(hf.valid())result.hs=hf.get();
-            std::fprintf(stderr,"[MetalPatchParallel] misses=%u wall_ms=%.3f success=%u\n",
-                misses,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count(),
-                unsigned(result.ls && result.hs && result.render));
-            return result;
-        }
-        if(!result.ls)result.ls=GetOrCreateComputePipeline(ls_hash,ls_function);
-        if(!result.hs)result.hs=GetOrCreateComputePipeline(hs_hash,hs_function);
+       !KYTY_ENV("KYTY_DEBUG_QUAD") && ls_hash!=hs_hash && misses>=2) {
+        const auto begin=std::chrono::steady_clock::now();
+        auto& pool=MetalCompilePool::Instance();
+        std::future<id<MTLComputePipelineState>> lf,hf;
+        const auto enqueue=[&](uint64_t hash,id<MTLFunction> fn) {
+            auto task=std::make_shared<std::packaged_task<id<MTLComputePipelineState>()>>(
+                [this,hash,fn]{return GetOrCreateComputePipeline(hash,fn);});
+            auto future=task->get_future();
+            pool.Enqueue([task]{(*task)();});
+            return future;
+        };
+        if(!ls_cached)lf=enqueue(ls_hash,ls_function);
+        if(!hs_cached)hf=enqueue(hs_hash,hs_function);
         if(!render_cached)result.render=GetOrCreateRenderPipeline(key,tes,ps);
+        if(lf.valid())result.ls=lf.get();
+        if(hf.valid())result.hs=hf.get();
+        std::fprintf(stderr,"[MetalPatchParallel] misses=%u wall_ms=%.3f success=%u\n",
+            misses,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count(),
+            unsigned(result.ls && result.hs && result.render));
         return result;
     }
-    result.ls=GetOrCreateComputePipeline(ls_hash,ls_function);
-    result.hs=GetOrCreateComputePipeline(hs_hash,hs_function);
-    result.render=GetOrCreateRenderPipeline(key,tes,ps);
+    if(!ls_cached)result.ls=GetOrCreateComputePipeline(ls_hash,ls_function);
+    if(!hs_cached)result.hs=GetOrCreateComputePipeline(hs_hash,hs_function);
+    if(!render_cached)result.render=GetOrCreateRenderPipeline(key,tes,ps);
     return result;
 }
 

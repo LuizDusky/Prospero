@@ -84,6 +84,35 @@ uint32_t ReflectTessellationStride(const Decoder::Program& program, bool local,
 		           ? value
 		           : Address {};
 	};
+    // The packed HS register is CP << 8 under the isolated-patch ABI.
+    // Evaluate a pure integer bit operation over the entire legal control
+    // point domain, retaining it only when every result fits a non-wrapping
+    // affine expression. This also recognizes masks of the CP bits, not
+    // just the zero patch-ordinal byte. Never invent a stride from a
+    // non-affine or unknown operand.
+    const auto sample=[&](Address a,uint32_t cp)->uint32_t {
+        return a.kind==Kind::PackedControlPoint?cp<<8u:a.coefficient*cp+a.constant;
+    };
+    const auto fits=[&](Address a) {
+        return a.kind==Kind::PackedControlPoint || (a.kind==Kind::Affine &&
+            uint64_t(a.coefficient)*(control_points-1u)+a.constant<=UINT32_MAX);
+    };
+    const auto prove_bits=[&](Address lhs,Address rhs,auto operation)->Address {
+        if(!fits(lhs) || !fits(rhs))return {};
+        const uint32_t first=operation(sample(lhs,0),sample(rhs,0));
+        // For a one-point patch evaluate the conceptual CP=1 as well when
+        // safe, to retain the actual storage stride rather than zero.
+        if(((lhs.kind==Kind::Affine && uint64_t(lhs.coefficient)+lhs.constant>UINT32_MAX) ||
+                                 (rhs.kind==Kind::Affine && uint64_t(rhs.coefficient)+rhs.constant>UINT32_MAX)))return {};
+        const uint32_t second=operation(sample(lhs,1),sample(rhs,1));
+        if(second<first)return {};
+        const uint32_t delta=second-first;
+        for(uint32_t cp=2;cp<control_points;++cp) {
+            const uint64_t expected=uint64_t(first)+uint64_t(delta)*cp;
+            if(expected>UINT32_MAX || operation(sample(lhs,cp),sample(rhs,cp))!=expected)return {};
+        }
+        return affine(delta,first);
+    };
 	uint32_t stride = 0;
     // Propagate affine address definitions through every reachable branch,
     // merging only identical expressions at joins. A loop can only lose
@@ -128,32 +157,28 @@ uint32_t ReflectTessellationStride(const Decoder::Program& program, bool local,
 		const auto third = read(inst.src2);
 		Address    value;
 		switch (inst.opcode) {
-			case Opcode::V_BFE_U32:
-				if (lhs.kind == Kind::PackedControlPoint && rhs.kind == Kind::Affine &&
-				    rhs.coefficient == 0u && third.kind == Kind::Affine &&
-				    third.coefficient == 0u) {
-					if (rhs.constant == 8u && third.constant == 5u) value = {Kind::Affine, 1u, 0u};
-					if (rhs.constant == 0u && third.constant == 8u) value = constant(0u);
-				}
-				break;
-            case Opcode::V_AND_B32: {
-                // Under the per-patch ABI the packed HS input is CP<<8:
-                // the low patch-ordinal byte and all unused bits are zero.
-                // Compilers use either BFE or AND to extract this byte.
-                const auto mask=[&](Address a,Address b)->Address {
-                    if(b.kind!=Kind::Affine || b.coefficient!=0u)return {};
-                    if(a.kind==Kind::PackedControlPoint && (b.constant&0x1f00u)==0u)return constant(0u);
-                    if(a.kind==Kind::Affine && a.coefficient==0u)return constant(a.constant&b.constant);
-                    if(b.constant==0u)return constant(0u);
-                    if(b.constant==UINT32_MAX)return a;
-                    return {};
-                };
-                value=mask(lhs,rhs);
-                if(value.kind==Kind::Unknown)value=mask(rhs,lhs);
+            case Opcode::V_BFE_U32:
+                if(rhs.kind==Kind::Affine && rhs.coefficient==0 && third.kind==Kind::Affine && third.coefficient==0) {
+                    const auto offset=rhs.constant&31u,width=third.constant&31u;
+                    value=prove_bits(lhs,constant(0),[&](uint32_t v,uint32_t){return width?(v>>offset)&((1u<<width)-1u):0u;});
+                }
                 break;
-            }
+            case Opcode::V_AND_B32:
+                if((lhs.kind==Kind::Affine && !lhs.coefficient && !lhs.constant) || (rhs.kind==Kind::Affine && !rhs.coefficient && !rhs.constant))value=constant(0);
+                else value=prove_bits(lhs,rhs,[](uint32_t a,uint32_t b){return a&b;});
+                break;
+            case Opcode::V_OR_B32: value=prove_bits(lhs,rhs,[](uint32_t a,uint32_t b){return a|b;});break;
+            case Opcode::V_XOR_B32: value=prove_bits(lhs,rhs,[](uint32_t a,uint32_t b){return a^b;});break;
+            case Opcode::V_LSHRREV_B32:
+                if(lhs.kind==Kind::Affine && !lhs.coefficient)value=prove_bits(rhs,lhs,[](uint32_t a,uint32_t b){return a>>(b&31u);});
+                break;
+            case Opcode::V_LSHR_B32:
+                if(rhs.kind==Kind::Affine && !rhs.coefficient)value=prove_bits(lhs,rhs,[](uint32_t a,uint32_t b){return a>>(b&31u);});
+                break;
             case Opcode::V_MOV_B32: value = lhs; break;
             case Opcode::V_ADD_NC_U32: value = add(lhs,rhs); break;
+            case Opcode::V_ADD3_U32: value=add(add(lhs,rhs),third);break;
+            case Opcode::V_MUL_LO_U32: value=multiply(lhs,rhs);break;
 			case Opcode::V_MUL_U32_U24: value = multiply(low24(lhs), low24(rhs)); break;
 			case Opcode::V_MAD_U32_U24: value = add(multiply(low24(lhs), low24(rhs)), third); break;
 			case Opcode::V_LSHL_ADD_U32:
@@ -228,6 +253,21 @@ const IR::Inst* TessellationBufferBase(const IR::Inst& inst) {
 	                                                                                 : nullptr;
 }
 
+// A store guarded by A && B can use the active value of a register
+// selected by A (or B). Follow only conjuncts and transparent condition
+// references; never infer facts from disjunctions or unknown data.
+bool ActivePredicateImplies(IR::Value guard,IR::Value required,unsigned depth=0) {
+    using namespace IR;
+    if(depth>=64)return false;
+    guard=guard.Resolve();required=required.Resolve();
+    if(guard==required)return true;
+    if(required.IsImmediate() && required.GetType()==Type::U1 && required.U1())return true;
+    const auto* g=guard.TryInstruction();if(!g)return false;
+    if(g->GetOpcode()==ValueOpcode::ConditionRef)return ActivePredicateImplies(g->Arg(0),required,depth+1);
+    if(g->GetOpcode()==ValueOpcode::LogicalAnd)return ActivePredicateImplies(g->Arg(0),required,depth+1)||ActivePredicateImplies(g->Arg(1),required,depth+1);
+    return false;
+}
+
 IR::Value ActiveAddress(IR::Block& block, IR::Block::iterator before, IR::Value value,
                         IR::Value predicate, std::unordered_map<IR::Inst*, IR::Value>& resolved) {
 	using namespace IR;
@@ -236,13 +276,13 @@ IR::Value ActiveAddress(IR::Block& block, IR::Block::iterator before, IR::Value 
 	if (source == nullptr) return value;
 	if (const auto found = resolved.find(source); found != resolved.end()) return found->second;
 	if (source->GetOpcode() == ValueOpcode::SelectU32) {
-		return source->Arg(0).Resolve() == predicate.Resolve()
+		return ActivePredicateImplies(predicate,source->Arg(0))
 		           ? ActiveAddress(block, before, source->Arg(1), predicate, resolved)
 		           : value;
 	}
     // Ring addresses may contain copies of data VGPRs whose inactive value
     // is unrelated to the address. Rebuild only pure integer expressions
-    // under the store's exact EXEC predicate; leave phis, memory and other
+    // under predicates implied by the store's EXEC; leave phis, memory and other
     // predicates alone. This also exposes the separate per-patch ring region.
     switch (source->GetOpcode()) {
         case ValueOpcode::IAdd32:

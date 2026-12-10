@@ -68,6 +68,8 @@ private:
 		bool                      blocked           = false;
 		// Requeued because WAIT_REG_MEM was not satisfied. Cleared when the slice is retried.
 		bool                      wait_blocked      = false;
+        uint64_t                  wait_address      = 0;
+        uint32_t                  wait_size         = 0;
 		uint64_t                  flip_request_id   = 0;
 	};
 
@@ -101,6 +103,13 @@ private:
     uint64_t m_pm4_seen=0,m_pm4_ready=0,m_pm4_late=0,m_pm4_invalid=0;
     uint64_t m_pm4_next_report_ns=0;
     void ReportPm4Prepare();
+#if defined(__APPLE__)
+    bool TryGroupComputeRound(const Submission& submission);
+    void FlushDeferredComputeRound();
+    uint32_t m_deferred_compute_queue=UINT32_MAX;
+    uint64_t m_deferred_compute_tick=0,m_deferred_compute_generation=0;
+    uint32_t m_deferred_compute_dispatches=0;
+#endif
 	uint64_t        m_submit_id = 0;
 	std::atomic_int m_done_num  = 0;
 	std::jthread    m_thread;

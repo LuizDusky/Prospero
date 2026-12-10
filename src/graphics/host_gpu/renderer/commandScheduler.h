@@ -219,6 +219,9 @@ public:
 	[[nodiscard]] bool HasPriorityOperationAtCurrentTick();
 #if defined(__APPLE__)
     [[nodiscard]] bool MetalWaitNeedsSubmit();
+    [[nodiscard]] bool CanGroupUnobservedComputeRound();
+    // Scheduling hint only. No claim that memory already contains value.
+    [[nodiscard]] bool PeekPrefixLabel(uint64_t address,uint32_t size,uint64_t& value);
     // Label-only publications cannot overtake any earlier priority callback.
     bool TryQueuePrefixEopLabel(uint64_t address,uint64_t value,uint32_t size,
                                 const std::shared_ptr<GuestQueueWake>& wake);

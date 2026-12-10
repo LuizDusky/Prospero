@@ -5,27 +5,37 @@
 #include <utility>
 #include <cstdint>
 #include <map>
+#include <list>
+#include <iterator>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <vector>
 
 namespace Libs::Graphics::Metal {
-// Only exact-size, CPU-visible private-to-this-draw scratch allocations.
+// CPU-visible private-to-this-draw scratch allocations. Exact-size by
+// default; explicitly bounded near-fit reuse for logical patch records only.
 // No guest backing, resource aliases, or reuse before both GPU consumers finish.
 class QuadScratchPool {
 public:
-    struct Stats {uint64_t hits=0,misses=0,bytes=0,count=0;};
-    explicit QuadScratchPool(uint64_t byte_limit=64ull<<20,uint64_t count_limit=4096)
-        : max_bytes(byte_limit),max_count(count_limit) {}
+    struct Stats {uint64_t hits=0,misses=0,bytes=0,count=0,evictions=0;};
+    explicit QuadScratchPool(uint64_t byte_limit=64ull<<20,uint64_t count_limit=4096,bool near_fit=false,bool replace_old=false)
+        : max_bytes(byte_limit),max_count(count_limit),allow_near_fit(near_fit),replace_oldest(replace_old) {}
     template<class Allocate>
     id<MTLBuffer> Acquire(NSUInteger bytes,Allocate&& allocate) {
         {
             std::lock_guard lock(mutex);
-            auto it=free.find(bytes);
-            if(it!=free.end()) {
-                id<MTLBuffer> result=it->second.back();it->second.pop_back();
+            auto it=free.lower_bound(bytes);
+            // Only buffers already allocated at their original logical size
+            // are eligible. No round-up allocation and no change to any
+            // shader-visible record count or stride. Avoid oversized reuse.
+            if(it!=free.end() && (it->first==bytes ||
+                (allow_near_fit && bytes>=256u && it->first-bytes<=bytes/8u))) {
+                const auto capacity=it->first;
+                auto entry=it->second.back();id<MTLBuffer> result=entry->buffer;
+                it->second.pop_back();recent.erase(entry);
                 if(it->second.empty())free.erase(it);
-                stats.bytes-=bytes;--stats.count;++stats.hits;return result;
+                stats.bytes-=capacity;--stats.count;++stats.hits;return result;
             }
             ++stats.misses;
         }
@@ -36,15 +46,30 @@ public:
         for(id<MTLBuffer> b:buffers) {
             if(!b)continue;
             const auto n=b.length;
+            if(n>max_bytes || max_count==0)continue;
+            if(replace_oldest) {
+                // A scene change must not permanently pin old size classes.
+                // The oldest COMPLETED free entry is always at the front of
+                // its size bucket. No leased buffer is in either container.
+                while(!recent.empty() && (n>max_bytes-stats.bytes || stats.count>=max_count)) {
+                    const auto size=recent.front().bytes;
+                    auto bucket=free.find(size);
+                    bucket->second.pop_front();if(bucket->second.empty())free.erase(bucket);
+                    recent.pop_front();stats.bytes-=size;--stats.count;++stats.evictions;
+                }
+            }
             if(n>max_bytes-stats.bytes || stats.count>=max_count)continue;
-            free[n].push_back(b);stats.bytes+=n;++stats.count;
+            recent.push_back({n,b});free[n].push_back(std::prev(recent.end()));stats.bytes+=n;++stats.count;
         }
     }
     Stats GetStats(){std::lock_guard lock(mutex);return stats;}
 private:
     std::mutex mutex;
-    std::map<NSUInteger,std::vector<id<MTLBuffer>>> free;
+    struct FreeEntry {NSUInteger bytes;id<MTLBuffer> buffer;};
+    std::list<FreeEntry> recent;
+    std::map<NSUInteger,std::deque<std::list<FreeEntry>::iterator>> free;
     const uint64_t max_bytes,max_count;
+    const bool allow_near_fit,replace_oldest;
     Stats stats;
 };
 // Single recording-thread cache: retain the exact function identity, never

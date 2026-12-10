@@ -8,9 +8,12 @@
 // one 64-bit slot per resource id (see BindMetalShaderResources).
 
 #include "graphics/shader/recompiler/backend/msl/MslEmitter.h"
+#include "graphics/shader/recompiler/backend/msl/MslStructuredLocals.h"
 
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/shader.h"
+#include "graphics/shader/nativeTessellationShape.h"
+#include "graphics/shader/nativeTessellationFactorMsl.h"
 #include <unordered_set>
 #include "graphics/shader/recompiler/frontend/decode/ImageOps.h"
 #include "graphics/shader/recompiler/ir/opcodes/ValueOpcodes.h"
@@ -142,15 +145,68 @@ struct Emitter {
     const TessellationLayout* tess_layout=nullptr;
     bool IsTessLocal() const { return tess_layout && program.stage==ShaderType::Local; }
     bool IsTessControl() const { return tess_layout && program.stage==ShaderType::TessellationControl; }
+    std::string TessLoopFaultStatement() const {
+        if(!IsTessLocal() && !IsTessControl())return {};
+        return "atomic_fetch_or_explicit(tess_fault+tess_patch, "+
+            U32Literal(IsTessLocal()?NativeTessellationLocalLoopFault:NativeTessellationControlLoopFault)+
+            ", memory_order_relaxed); ";
+    }
     bool IsTessEval() const { return tess_layout && program.stage==ShaderType::TessellationEvaluation; }
     bool PatchControlReadback() const {return IsTessControl() && tess_layout->control_readback;}
     uint32_t FixedClipMask() const {
         return (program.stage == ShaderType::Vertex || IsTessEval()) && input_info.vertex
             ? input_info.vertex->metal_fixed_clip_mask : 0u;
     }
+    bool RemapClipZ() const {
+        return (program.stage == ShaderType::Vertex || IsTessEval()) && input_info.vertex &&
+            input_info.vertex->clip_space.remap_z && !position_field.empty();
+    }
+    std::string FinishPosition(std::string value) const {
+        // Guest fixed clip planes operate on the original homogeneous position.
+        if (FixedClipMask()) value = "kyty_fixed_clip(" + value + ", sizes)";
+        if (RemapClipZ()) value = "kyty_remap_clip_z(" + value + ")";
+        return value;
+    }
     std::string ReturnSuffix() const {
         if (!HasOutInterface()) return "";
-        return IsTessEval() && FixedClipMask() != 0 ? " kyty_fixed_clip(out, sizes)" : " out";
+        // VS wrapper applies the transform only after RECTLIST reconstruction.
+        if (IsTessEval() || (program.stage==ShaderType::Vertex && HasInInterface()))
+            return " " + FinishPosition("out");
+        return " out";
+    }
+    bool early_z_=false;
+    bool CanUseEarlyFragmentTests() const {
+        const char* mode=std::getenv("KYTY_MSL_EARLY_Z");
+        if(!mode || (std::string_view(mode)!="all" && std::string_view(mode)!="large"))return false;
+        if(program.stage!=ShaderType::Pixel || !input_info.pixel)return false;
+        const auto& ps=*input_info.pixel;
+        if(!ps.ps_early_z || ps.ps_pixel_kill_enable || ps.ps_depth_export_enable ||
+           ps.ps_sample_mask_export_enable || ps.ps_sample_shading || ps.ps_execute_on_noop)return false;
+        for(const auto& output:program.info.outputs)
+            if(output.kind==IR::StageOutputKind::Depth || output.kind==IR::StageOutputKind::SampleMask)return false;
+        size_t count=0;
+        for(const auto* block:program.blocks)for(const auto& inst:*block) {
+            ++count;
+            if(inst.GetOpcode()==IR::ValueOpcode::SetAttribute) {
+                const auto& exp=program.export_info.at(inst.Flags<IR::ExportFlags>().index);
+                if(exp.kind==IR::ExportTargetKind::MrtZ)return false;
+                if(exp.vm) {
+                    auto pred=inst.Arg(1).Resolve();
+                    if(!pred.IsImmediate() || pred.GetType()!=IR::Type::U1 || !pred.U1())return false;
+                }
+            } else if(IR::HasSideEffects(inst.GetOpcode())) {
+                // Reference nodes keep values alive in the IR; EmitInst
+                // emits no Metal operation for either node. They are NOT
+                // externally observable fragment side effects. Keep all
+                // actual memory/atomic/barrier/output checks intact.
+                const auto op=inst.GetOpcode();
+                const char* pure=std::getenv("KYTY_MSL_EARLY_Z_PURE_IR");
+                if(!pure || pure[0]!='1' ||
+                   (op!=IR::ValueOpcode::Reference && op!=IR::ValueOpcode::ReferenceU32))
+                    return false;
+            }
+        }
+        return std::string_view(mode)=="all" || count>=1024;
     }
 	std::vector<std::string> unsupported;
 
@@ -164,6 +220,15 @@ struct Emitter {
 	// the results of half 1 named "<name>_h"; half_ is the half being emitted.
 	bool     pair_ = false;
     bool     device_coherence_ = false;
+    bool     vector_raw_reads_=false;
+    bool CanVectorRawRead(const Inst& inst) const {
+        const auto op=inst.GetOpcode();
+        if(op!=ValueOpcode::LoadBufferU32x2 && op!=ValueOpcode::LoadBufferU32x3 && op!=ValueOpcode::LoadBufferU32x4)return false;
+        const auto& mem=Mem(inst);
+        if(mem.kind!=IR::ResourceKind::Buffer || mem.formatted || mem.typed || mem.resource>=program.info.buffers.size())return false;
+        const auto& r=program.info.buffers[mem.resource];
+        return !r.written && !r.atomic && r.image_alias==IR::BufferResource::NoImageAlias && BufferAddressable(mem.resource);
+    }
 	bool     nan_trace_ = false; // KYTY_MSL_NAN_TRACE=<pixel shader hash>[,<hash>...]: remember the first float result that is NaN
 	uint32_t half_ = 0;
 
@@ -1029,7 +1094,7 @@ struct Emitter {
             case IR::StageInputKind::InvocationId:
                 EmitAssignment(inst, IsTessControl()?"liid":"0u"); return;
             case IR::StageInputKind::TessCoord:
-                if(!IsTessEval() || comp>1u) { Unsupported(inst,"unsupported tessellation coordinate"); return; }
+                if(!IsTessEval() || comp>(input_info.vertex->tess.domain==1?2u:1u)) { Unsupported(inst,"unsupported tessellation coordinate"); return; }
                 EmitAssignment(inst,std::string("as_type<uint>(tess_uv.")+ComponentName(comp)+")");return;
 			case IR::StageInputKind::PrimitiveId:
                 if(tess_layout) { EmitAssignment(inst,"tess_patch");return; }
@@ -1165,7 +1230,7 @@ struct Emitter {
 
 	// Match the SPIR-V backend: a VM export updates whether this pixel survives.
 	bool TracksPixelValidMask() const {
-		return program.stage == ShaderType::Pixel &&
+		return !early_z_ && program.stage == ShaderType::Pixel &&
 		       std::ranges::any_of(program.export_info, [](const auto& exp) { return exp.vm; });
 	}
 
@@ -1175,7 +1240,7 @@ struct Emitter {
 
 	void EmitSetAttribute(const Inst& inst) {
 		const auto& exp = program.export_info.at(inst.Flags<IR::ExportFlags>().index);
-		if (program.stage == ShaderType::Pixel && exp.vm) {
+		if (!early_z_ && program.stage == ShaderType::Pixel && exp.vm) {
 			body << "\t\tkyty_pixel_valid = " << Expr(inst.Arg(1)) << ";\n";
 		}
 		if (exp.kind == IR::ExportTargetKind::Null || exp.en == 0u) {
@@ -1445,6 +1510,14 @@ struct Emitter {
 
 	void EmitWave(const Inst& inst) {
         if(tess_layout) {
+            if(IsTessControl() && tess_layout->subgroup_control_prefix) {
+                if(inst.GetOpcode()==ValueOpcode::Ballot) {
+                    EmitAssignment(inst,"kyty_ballot("+Expr(inst.Arg(0))+")");return;
+                }
+                if(inst.GetOpcode()==ValueOpcode::WriteLane) {
+                    EmitAssignment(inst,"(liid == "+Expr(inst.Arg(2))+" ? "+Expr(inst.Arg(1))+" : "+Expr(inst.Arg(0))+")");return;
+                }
+            }
             // The local stage represents one independent input control point.
             // Only the validated register-index waterfall is scalarized: the
             // selected value is the current lane's own index and "any lanes
@@ -1755,7 +1828,18 @@ struct Emitter {
 				return;
 			}
 			case IR::ValueOpcode::ImageRead: {
-				const uint32_t spatial = dim.spatial;
+				// ImageRead carries the guest EXEC predicate. Match SPIR-V's
+                // zero-valued inactive read without accessing its coordinates.
+                const auto assign_load = [&](std::string value) {
+                    const char* enabled = std::getenv("KYTY_MSL_PREDICATED_IMAGE_READ");
+                    if (!tess_layout && enabled && std::strcmp(enabled, "1") == 0) {
+                        const auto exec = inst.Arg(2).Resolve();
+                        if (!exec.IsImmediate()) value = "(" + Expr(inst.Arg(2)) + " ? " + value + " : uint4(0u))";
+                        else if (!exec.U1()) value = "uint4(0u)";
+                    }
+                    assign_read(value);
+                };
+                const uint32_t spatial = dim.spatial;
 				const bool arrayed     = dim.components > dim.spatial;
 				const std::string coord = CoordU32(*address, mem, spatial);
 				const std::string array_arg =
@@ -1763,14 +1847,14 @@ struct Emitter {
 				if (dim.msaa) {
 					const std::string sample =
 					    AddressU32(*address, mem, static_cast<uint32_t>(dim.components));
-					assign_read(TexelBits(image, tex + ".read(" + coord + array_arg + ", " +
+					assign_load(TexelBits(image, tex + ".read(" + coord + array_arg + ", " +
 					                                          sample + ")", &mem));
 					return;
 				}
 				const std::string lod =
 				    mem.image_has_mip && mem.image_address_components > dim.components
 				        ? AddressU32(*address, mem, static_cast<uint32_t>(dim.components)) : "0u";
-				assign_read(TexelBits(image,
+				assign_load(TexelBits(image,
 				                               tex + ".read(" + coord + array_arg + ", " + lod + ")", &mem));
 				return;
 			}
@@ -1789,7 +1873,20 @@ struct Emitter {
 				        ? AddressU32(*address, mem, static_cast<uint32_t>(dim.components)) : "0u";
 				const uint32_t mask = mem.dmask != 0u ? mem.dmask : 1u;
 				const auto bits = Expr(inst.Arg(2));
-				body << "\t\tif (" << Expr(inst.Arg(3)) << ") {\n";
+                // The guest may dispatch a padded final row or slab.
+                // A Metal write outside the actual texture view is invalid.
+                // Only suppress invalid coordinates, never clamp to an
+                // in-range texel or alter the guest EXEC condition.
+                const char* volume_bounds=std::getenv("KYTY_MSL_VOLUME_STORE_BOUNDS");
+                const bool guard_volume=dim.spatial==3u && !arrayed &&
+                    volume_bounds && std::strcmp(volume_bounds,"1")==0;
+                body << "\t\tif (" << Expr(inst.Arg(3));
+                if(guard_volume) {
+                    body << " && (" << lod << ") < " << tex << ".get_num_mip_levels()"
+                         << " && all(" << coord << " < uint3(" << tex << ".get_width(" << lod << "), "
+                         << tex << ".get_height(" << lod << "), " << tex << ".get_depth(" << lod << ")))";
+                }
+                body << ") {\n";
 				if (mem.data_bits == 16u) {
 					body << "\t\t\tconst uint4 kyty_store = kyty_d16_unpack(" << bits << ", " << mask << "u, "
 					     << (ImageIsFloatClass(image) ? "true" : "false") << ");\n";
@@ -1931,7 +2028,7 @@ struct Emitter {
 					body << "\t\tif (++kyty_loop" << loop_id << " > " << MslLoopCap() << "u) { break; }\n";
 				} else {
 					body << "\t\tif (++kyty_loop" << loop_id << " > " << MslLoopCap() << "u) { "
-                        << ((IsTessLocal() || IsTessControl()) ? "atomic_fetch_or_explicit(tess_fault+tess_patch, 0x80000000u, memory_order_relaxed); " : "")
+                        << TessLoopFaultStatement()
                         << "return" << ReturnSuffix() << "; }\n";
 				}
 				if (!EmitStructuredRegion(index, UINT32_MAX, loops, seen, depth + 1, index)) return false;
@@ -2049,13 +2146,13 @@ struct Emitter {
             case IR::TessellationAttribute::ControlInput:
                 if(!write && IsTessControl()) { buffer="tess_local";bytes=tess_layout->local_stride*input_info.vertex->tess.input_control_points; }break;
             case IR::TessellationAttribute::ControlOutput:
-                if(IsTessControl() && (write || PatchControlReadback())) { buffer="tess_control";bytes=4u*tess_layout->control_stride; }break;
+                if(IsTessControl() && (write || PatchControlReadback())) { buffer="tess_control";bytes=input_info.vertex->tess.output_control_points*tess_layout->control_stride; }break;
             case IR::TessellationAttribute::EvaluationInput:
-                if(!write && IsTessEval()) { buffer="tess_control";bytes=4u*tess_layout->control_stride; }break;
+                if(!write && IsTessEval()) { buffer="tess_control";bytes=input_info.vertex->tess.output_control_points*tess_layout->control_stride; }break;
             case IR::TessellationAttribute::PatchOutput:
                 if(write && IsTessControl()) { buffer="tess_aux";bytes=tess_layout->patch_bytes;base=tess_layout->patch_base; }break;
             case IR::TessellationAttribute::Factor:
-                if(write && IsTessControl()) { buffer="tess_factors";bytes=24u; }break;
+                if(write && IsTessControl()) { buffer="tess_factors";bytes=input_info.vertex->tess.domain==1?16u:24u; }break;
         }
         if(!buffer || bytes==0u) { Unsupported(inst,"tessellation attribute kind/stage mismatch");return; }
         const auto resolved_address=inst.Arg(1).Resolve();
@@ -2105,7 +2202,10 @@ struct Emitter {
             return;
         }
         if(tess_layout && inst.GetOpcode()==IR::ValueOpcode::Barrier) {
-            if(IsTessControl()) body << "\t\tthreadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n";
+            if(IsTessControl()) {
+                if(tess_layout->replay_dispatch_barriers)body << "\t\t// Synchronization lowered to ordered control replay dispatches.\n";
+                else body << "\t\tthreadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n";
+            }
             else Unsupported(inst,"patch barrier outside control stage");
             return;
         }
@@ -2474,6 +2574,10 @@ struct Emitter {
 				const uint32_t count = inst.GetOpcode() == ValueOpcode::LoadBufferU32 ? 1u
 				    : inst.GetOpcode() == ValueOpcode::LoadBufferU32x2 ? 2u
 				    : inst.GetOpcode() == ValueOpcode::LoadBufferU32x3 ? 3u : 4u;
+                if(vector_raw_reads_ && CanVectorRawRead(inst)) {
+                    EmitAssignment(inst,"kyty_read_words"+std::to_string(count)+"("+*ptr+", "+d+", "+n+", "+Expr(inst.Arg(inst.NumArgs()-1))+")");
+                    return;
+                }
 				std::string result = count == 1 ? "" : "uint" + std::to_string(count) + "(";
 				for (uint32_t i = 0; i < count; ++i) {
 					if (i != 0) result += ", ";
@@ -2989,7 +3093,9 @@ void Emitter::EmitAlu(const Inst& inst) {
 			                        ") || " + Expr(inst.Arg(0)) + " != " + Expr(inst.Arg(1)) + ")");
 			return;
 		case IR::ValueOpcode::FPUnordEqual32:
-			EmitAssignment(inst, "(" + Expr(inst.Arg(0)) + " == " + Expr(inst.Arg(1)) + ")");
+            // Unordered equal includes either NaN (RDNA V_CMP_NLG).
+            EmitAssignment(inst, "(isnan(" + Expr(inst.Arg(0)) + ") || isnan(" + Expr(inst.Arg(1)) +
+                                    ") || " + Expr(inst.Arg(0)) + " == " + Expr(inst.Arg(1)) + ")");
 			return;
 		case IR::ValueOpcode::FPUnordLessThan32:
 			EmitAssignment(inst, "(isnan(" + Expr(inst.Arg(0)) + ") || isnan(" + Expr(inst.Arg(1)) +
@@ -3022,7 +3128,11 @@ void Emitter::EmitAlu(const Inst& inst) {
 			}
 			return;
 		case IR::ValueOpcode::FPOrdEqual32: EmitAssignment(inst, Binary(inst, "==")); return;
-		case IR::ValueOpcode::FPOrdNotEqual32: EmitAssignment(inst, Binary(inst, "!=")); return;
+		case IR::ValueOpcode::FPOrdNotEqual32:
+            // Unlike C/MSL !=, ordered not-equal excludes both NaN operands.
+            EmitAssignment(inst, "(!isnan(" + Expr(inst.Arg(0)) + ") && !isnan(" + Expr(inst.Arg(1)) +
+                                    ") && " + Expr(inst.Arg(0)) + " != " + Expr(inst.Arg(1)) + ")");
+            return;
 		case IR::ValueOpcode::FPOrdLessThan32: EmitAssignment(inst, Binary(inst, "<")); return;
 		case IR::ValueOpcode::FPOrdGreaterThan32: EmitAssignment(inst, Binary(inst, ">")); return;
 		case IR::ValueOpcode::FPOrdLessThanEqual32: EmitAssignment(inst, Binary(inst, "<=")); return;
@@ -3209,7 +3319,7 @@ void Emitter::EmitAlu(const Inst& inst) {
 // Generated dispatcher value scope reduction. A value may be local only if
 // ALL token uses are in one case and the first is a standalone unconditional
 // assignment that does not read its old value. Reject unfamiliar syntax.
-struct DispatcherDecl { std::string name, text; };
+using DispatcherDecl=StructuredLocalDecl;
 static size_t ScopeDispatcherValues(std::string& code,
     const std::vector<std::pair<size_t,size_t>>& ranges,
     const std::vector<DispatcherDecl>& declarations,std::ostringstream& globals) {
@@ -3272,6 +3382,17 @@ static size_t ScopeDispatcherValues(std::string& code,
 }
 
 std::string Emitter::Emit() {
+    early_z_=CanUseEarlyFragmentTests();
+    // Only large pixel programs with repeated read-only contiguous vectors
+    // are selected in normal performance runs. Keep all other native keys.
+    const char* vector_reads=std::getenv("KYTY_MSL_VECTOR_READS");
+    if(vector_reads && (std::string_view(vector_reads)=="all" || std::string_view(vector_reads)=="large")) {
+        size_t candidates=0;
+        for(const auto* block:program.blocks)for(const auto& inst:*block)if(CanVectorRawRead(inst))++candidates;
+        vector_raw_reads_=candidates!=0 && !IR::HasMetalDeviceWaits(program) &&
+            (std::string_view(vector_reads)=="all" || (program.stage==ShaderType::Pixel && candidates>=16));
+    }
+
 	pair_ = Wave64Pair(program.stage, program.wave_size, input_info, program.shader_hash);
     device_coherence_ = IR::HasMetalDeviceWaits(program) &&
         IR::MetalDeviceCoherenceUnsupportedReason(program) == nullptr;
@@ -3589,6 +3710,20 @@ inline bool kyty_f32_ordered_less(uint a, uint b) {
     return ak < bk;
 }
 )";
+    }
+    if(vector_raw_reads_) {
+        // Packed vectors have DWORD alignment, unlike uint3/4. Check the
+        // entire span before issuing a vector read. Preserve partial reads,
+        // EXEC=false and overflow/OOB behavior exactly on the slow path.
+        for(unsigned count=2;count<=4;++count) {
+            out<<"\ninline uint"<<count<<" kyty_read_words"<<count<<"(device const uint* p,uint d,uint n,bool active) {\n"
+               <<"    if(!active || d>=n) return uint"<<count<<"(0u);\n"
+               <<"    const uint remaining=n-d;\n"
+               <<"    if(remaining>="<<count<<"u) return uint"<<count<<"(*reinterpret_cast<device const packed_uint"<<count<<"*>(p+d));\n"
+               <<"    return uint"<<count<<"(p[d]";
+            for(unsigned i=1;i<count;++i)out<<", remaining>"<<i<<"u ? p[d+"<<i<<"u] : 0u";
+            out<<");\n}\n";
+        }
     }
 	if (HasDescriptor(IR::DescriptorBindingKind::BdaPagetable)) {
 		out << R"(
@@ -4005,6 +4140,11 @@ inline float kyty_med3f(float a, float b, float c) {
         }
         out << "\treturn value;\n}\n\n";
     }
+    if (RemapClipZ()) {
+        // Metal NDC z is [0,1]; guest GL-style clip coordinates are [-W,W].
+        out << "inline KytyStageOut kyty_remap_clip_z(KytyStageOut value) {\n"
+            << "\tvalue." << position_field << ".z = (value." << position_field << ".z + value." << position_field << ".w) * 0.5f;\n\treturn value;\n}\n\n";
+    }
 	if (has_in) {
 		out << "struct KytyStageIn {\n";
 		for (const auto& field: in_fields) {
@@ -4020,7 +4160,8 @@ inline float kyty_med3f(float a, float b, float c) {
 		out << "inline KytyStageOut kyty_vs_impl(constant KytyArgumentBuffer& ab, constant PushData& pc_data, "
 		       "constant uint* sizes, uint vid, uint iid) {\n";
 	} else {
-        if(IsTessEval()) out << "[[patch(quad, 4)]] ";
+        if(IsTessEval()) out << "[[patch(" << (input_info.vertex->tess.domain==1?"triangle":"quad") << ", " << input_info.vertex->tess.output_control_points << ")]] ";
+        if (early_z_) out << "[[early_fragment_tests]] ";
 		out << stage_qualifier << (has_out ? "KytyStageOut " : "void ") << "main0(";
 		if (has_in) {
 			out << "KytyStageIn in [[stage_in]], ";
@@ -4036,8 +4177,9 @@ inline float kyty_med3f(float a, float b, float c) {
         } else if(IsTessControl()) {
             out << ", device const uint* tess_local [[buffer(3)]], device uint* tess_control [[buffer(4)]], device uint* tess_aux [[buffer(5)]], device uint* tess_factors [[buffer(6)]], constant uint& tess_count [[buffer(7)]], device atomic_uint* tess_fault [[buffer(8)]], uint tess_patch [[threadgroup_position_in_grid]], uint liid [[thread_index_in_threadgroup]]";
             if(PatchControlReadback())out << ", constant uint& tess_phase [[buffer(9)]]";
+            if(tess_layout->subgroup_control_prefix)out << ", uint tess_simd_width [[threads_per_simdgroup]], uint tess_simd_lane [[thread_index_in_simdgroup]]";
         } else if(IsTessEval()) {
-            out << ", device const uint* tess_control [[buffer(4)]], constant uint& tess_count [[buffer(7)]], float2 tess_uv [[position_in_patch]], uint tess_patch [[patch_id]]";
+            out << ", device const uint* tess_control [[buffer(4)]], constant uint& tess_count [[buffer(7)]], " << (input_info.vertex->tess.domain==1?"float3":"float2") << " tess_uv [[position_in_patch]], uint tess_patch [[patch_id]]";
         } else if (program.stage == ShaderType::Vertex) {
 			out << ", uint vid [[vertex_id]], uint iid [[instance_id]]";
 		} else if (program.stage == ShaderType::Pixel) {
@@ -4066,7 +4208,15 @@ inline float kyty_med3f(float a, float b, float c) {
         out << "\tconst uint tess_patch=tess_vertex/" << cp << "u;\n"
             << "\tif (tess_patch >= tess_count) return;\n\tconst uint vid=tess_invocations[tess_vertex].x, iid=tess_invocations[tess_vertex].y;\n";
     }
-    if(IsTessControl()) out << "\tif (tess_patch >= tess_count) return;\n";
+    if(IsTessControl()) {
+        out << "\tif (tess_patch >= tess_count) return;\n";
+        if(tess_layout->subgroup_control_prefix) {
+            // Width is uniform across the group. A lane-order mismatch must
+            // not return individual lanes before the physical entry barrier.
+            out << "\tif (tess_simd_width != 32u) { atomic_fetch_or_explicit(tess_fault+tess_patch, " << U32Literal(NativeTessellationSubgroupFault) << ", memory_order_relaxed); return; }\n"
+                << "\tif (tess_simd_lane != (liid & 31u)) atomic_fetch_or_explicit(tess_fault+tess_patch, " << U32Literal(NativeTessellationSubgroupFault) << ", memory_order_relaxed);\n";
+        }
+    }
     if(IsTessEval()) out << "\tif (tess_patch >= tess_count) { out.position=float4(0,0,0,0); return" << ReturnSuffix() << "; }\n";
 	if (TracksPixelValidMask()) out << "\tbool kyty_pixel_valid = true;\n";
 	if (UsesLds() && !tess_layout) {
@@ -4092,9 +4242,15 @@ inline float kyty_med3f(float a, float b, float c) {
     const char* local_hash=std::getenv("KYTY_MSL_DISPATCH_LOCAL_HASH");
     const bool scope_locals=program.stage==ShaderType::Compute && local_option && std::string_view(local_option)=="1" &&
         (!local_hash || std::strtoull(local_hash,nullptr,16)==program.shader_hash);
+    const char* structured_option=std::getenv("KYTY_MSL_STRUCTURED_LOCALS");
+    const char* structured_hash=std::getenv("KYTY_MSL_STRUCTURED_LOCALS_HASH");
+    const bool structured_locals=!tess_layout && !nan_trace_ &&
+        (program.stage==ShaderType::Pixel || program.stage==ShaderType::Compute || program.stage==ShaderType::Vertex) &&
+        structured_option && std::string_view(structured_option)=="1" &&
+        (!structured_hash || std::strtoull(structured_hash,nullptr,16)==program.shader_hash);
     std::vector<DispatcherDecl> declarations;
     auto declare=[&](const char* type,std::string name) {
-        if(!scope_locals){out<<"\t"<<type<<" "<<name<<" = ("<<type<<")0;\n";return;}
+        if(!scope_locals && !structured_locals){out<<"\t"<<type<<" "<<name<<" = ("<<type<<")0;\n";return;}
         auto text=std::string("\t")+type+" "+name+" = ("+type+")0;\n";
         declarations.push_back({std::move(name),std::move(text)});
     };
@@ -4144,7 +4300,7 @@ inline float kyty_med3f(float a, float b, float c) {
 			body << "L" << index << ": {\n";
 			if (program.block_info[index].terminator.loop_header) {
 				// Bound runaway loops so one bad guest loop cannot wedge the whole device queue.
-				body << "\t\tif (++kyty_iterations > " << MslLoopCap() << "u) { return" << ReturnSuffix() << "; }\n";
+				body << "\t\tif (++kyty_iterations > " << MslLoopCap() << "u) { " << TessLoopFaultStatement() << "return" << ReturnSuffix() << "; }\n";
 			}
 		} else {
 			body << "\tcase " << index << ": {\n";
@@ -4202,8 +4358,12 @@ inline float kyty_med3f(float a, float b, float c) {
             static_cast<unsigned long long>(program.shader_hash),linear_edges,program.blocks.size());
     }
 
-    std::string dispatcher_body;
-    if(scope_locals && !structured && !use_goto) {
+    std::string dispatcher_body,structured_body;
+    if(structured && structured_locals) {
+        structured_body=body.str();
+        const size_t moved=ScopeStructuredValues(structured_body,declarations,out);
+        if(std::getenv("KYTY_LOG_MSL_FLOW"))std::fprintf(stderr,"[MslStructuredLocals] guest=%016llx local=%zu total=%zu\n",(unsigned long long)program.shader_hash,moved,declarations.size());
+    } else if(scope_locals && !structured && !use_goto) {
         dispatcher_body=body.str();
         const size_t moved=ScopeDispatcherValues(dispatcher_body,case_ranges,declarations,out);
         if(std::getenv("KYTY_LOG_MSL_FLOW"))std::fprintf(stderr,"[MslLocalDispatch] hash=%016llx local=%zu total=%zu\n",(unsigned long long)program.shader_hash,moved,declarations.size());
@@ -4213,7 +4373,7 @@ inline float kyty_med3f(float a, float b, float c) {
 	// the whole device (mirrors KYTY_LOOP_CAP in the SPIR-V backend).
 	if (structured) {
 		out << "\tuint kyty_iterations = 0u;\n";
-		out << body.str();
+		out << (structured_locals?structured_body:body.str());
 		out << "}\n";
 	} else if (use_goto) {
 		out << "\tuint kyty_iterations = 0u;\n";
@@ -4225,7 +4385,7 @@ inline float kyty_med3f(float a, float b, float c) {
 	out << "\tuint kyty_iterations = 0u;\n";
 	out << "\twhile (true) {\n";
 	out << "\t\tif (++kyty_iterations > " << MslDispatcherCap() << "u) { "
-        << ((IsTessLocal() || IsTessControl()) ? "atomic_fetch_or_explicit(tess_fault+tess_patch, 0x80000000u, memory_order_relaxed); " : "")
+        << TessLoopFaultStatement()
         << "return" << ReturnSuffix()
 	    << "; }\n";
 	out << "\t\tswitch (pc) {\n";
@@ -4262,7 +4422,7 @@ inline float kyty_med3f(float a, float b, float c) {
 				    << field.name << ");\n";
 			}
 		}
-		out << "\t\treturn " << (FixedClipMask() ? "kyty_fixed_clip(r, sizes)" : "r") << ";\n\t}\n";
+		out << "\t\treturn " << FinishPosition("r") << ";\n\t}\n";
 		// Indirect mode reads the GPU snapshot, including vertexStart. The fourth
 		// vertex must never access a fourth record in the three-record guest V#.
 		// The right-angle corner of the three guest vertices is not always vertex 0: it is the one sharing x with one neighbour and y
@@ -4288,8 +4448,7 @@ inline float kyty_med3f(float a, float b, float c) {
         for (uint32_t slot = 0; slot < 3; ++slot) {
             const char* value = slot == 0 ? "a" : slot == 1 ? "b" : "c";
             out << "\t\tif (slot == " << slot << "u) return ";
-            if (FixedClipMask()) out << "kyty_fixed_clip(" << value << ", sizes)";
-            else out << value;
+            out << FinishPosition(value);
             out << ";\n";
         }
 		out << "\t\tKytyStageOut r = b;\n";
@@ -4299,11 +4458,9 @@ inline float kyty_med3f(float a, float b, float c) {
 				    << field.name << ");\n";
 			}
 		}
-		out << "\t\treturn " << (FixedClipMask() ? "kyty_fixed_clip(r, sizes)" : "r") << ";\n\t}\n";
+		out << "\t\treturn " << FinishPosition("r") << ";\n\t}\n";
         out << "\treturn ";
-        if (FixedClipMask()) out << "kyty_fixed_clip(";
-        out << "kyty_vs_impl(ab, pc_data, sizes, vid, iid)";
-        if (FixedClipMask()) out << ", sizes)";
+        out << FinishPosition("kyty_vs_impl(ab, pc_data, sizes, vid, iid)");
         out << ";\n}\n";
 	}
 
@@ -4392,6 +4549,8 @@ bool ReflectTessellationLayout(const IR::Program& program,ShaderStageInputInfo i
     layout={};
     layout.local_stride=input_info.vertex->tess.ls_stride;
     layout.control_stride=input_info.vertex->tess.hs_stride;
+    const uint32_t factor_count=NativeTessellationFactorCount(input_info.vertex->tess.domain);
+    if(!factor_count){error="unsupported patch domain";return false;}
     uint32_t lo=UINT32_MAX,hi=0, factors=0;
     for(const auto* block:program.blocks) for(const auto& inst:*block) {
         if(program.stage==ShaderType::TessellationControl &&
@@ -4406,11 +4565,11 @@ bool ReflectTessellationLayout(const IR::Program& program,ShaderStageInputInfo i
             error="dynamic, unaligned or out-of-range patch/factor write";return false;
         }
         if(kind==IR::TessellationAttribute::Factor) {
-            if(addr.U32()>=24u) {error="unsupported factor slot";return false;}
+            if(addr.U32()>=factor_count*4u) {error="unsupported factor slot";return false;}
             factors|=1u<<(addr.U32()/4u);
         } else {lo=std::min(lo,addr.U32());hi=std::max(hi,addr.U32()+4u);}
     }
-    if(program.stage==ShaderType::TessellationControl && factors!=0x3fu) {error="quad requires six explicitly written factors";return false;}
+    if(program.stage==ShaderType::TessellationControl && factors!=((1u<<factor_count)-1u)) {error="patch requires every factor explicitly written";return false;}
     // Round to a 16-byte boundary to keep adjacent patch records separate
     // and preserve the padding of 128-bit guest ring slots.
     if(hi>lo){layout.patch_base=lo&~15u;layout.patch_bytes=((hi+15u)&~15u)-layout.patch_base;}
@@ -4421,13 +4580,13 @@ bool ReflectTessellationLayout(const IR::Program& program,ShaderStageInputInfo i
 // communication. A local invocation independently computes its own lane;
 // the loop selects all lanes with the same index then removes them from EXEC.
 // Each accepted ballot must be used exclusively as an any-active loop test.
-static bool ValidatePatchWaterfalls(const IR::Program& program,bool allow_local_loops=false) {
+static bool ValidatePatchWaterfalls(const IR::Program& program,bool allow_local_loops=false,bool subgroup_prefix=false) {
     using namespace IR;
     std::unordered_set<const Inst*> first_lanes,validated;
     std::unordered_set<const Block*> waterfall_headers;
     for(const auto* block:program.blocks) for(const auto& inst:*block) {
         if(inst.GetOpcode()==ValueOpcode::ReadFirstLane) first_lanes.insert(&inst);
-        if(inst.GetOpcode()!=ValueOpcode::Ballot)continue;
+        if(inst.GetOpcode()!=ValueOpcode::Ballot || subgroup_prefix)continue;
         const auto* remaining=inst.Arg(0).Resolve().TryInstruction();
         if(!remaining || remaining->GetOpcode()!=ValueOpcode::LogicalAnd) return false;
         const auto* negate=remaining->Arg(1).Resolve().TryInstruction();
@@ -4507,11 +4666,119 @@ static bool ValidatePatchWaterfalls(const IR::Program& program,bool allow_local_
     return validated==first_lanes;
 }
 
-// The replay prefix must be lane-local, deterministic and externally
+// Evaluate only integer expressions whose value is provably determined by
+// the native control invocation index. Unknown data and phi values remain
+// unknown; this deliberately over-approximates possible branch paths.
+static std::optional<uint32_t> PatchLaneConstant(IR::Value value,uint32_t lane,
+        std::unordered_map<const IR::Inst*,std::optional<uint32_t>>& memo,unsigned depth=0) {
+    using namespace IR;
+    if(depth>128)return std::nullopt;
+    value=value.Resolve();
+    if(value.IsImmediate()) {
+        if(value.GetType()==Type::U1)return uint32_t(value.U1());
+        if(value.GetType()==Type::U32)return value.U32();
+        return std::nullopt;
+    }
+    const auto* inst=value.TryInstruction();if(!inst)return std::nullopt;
+    if(auto it=memo.find(inst);it!=memo.end())return it->second;
+    memo.emplace(inst,std::nullopt);
+    const auto arg=[&](unsigned i){return PatchLaneConstant(inst->Arg(i),lane,memo,depth+1);};
+    const auto evaluate=[&]()->std::optional<uint32_t>{
+        const auto op=inst->GetOpcode();
+        if(op==ValueOpcode::LaneId)return lane;
+        if(op==ValueOpcode::GetBuiltin && inst->Arg(0).IsImmediate() && inst->Arg(0).U32()==uint32_t(StageInputKind::InvocationId))return lane;
+        if(op==ValueOpcode::Phi || !inst->NumArgs())return std::nullopt;
+        const auto a=arg(0);
+        if(op==ValueOpcode::Identity || op==ValueOpcode::ConditionRef)return a;
+        if(op==ValueOpcode::LogicalNot)return a?std::optional<uint32_t>(!*a):std::nullopt;
+        if(op==ValueOpcode::BitCount32)return a?std::optional<uint32_t>(std::popcount(*a)):std::nullopt;
+        if(op==ValueOpcode::BitwiseNot32)return a?std::optional<uint32_t>(~*a):std::nullopt;
+        if(op==ValueOpcode::SelectU32 || op==ValueOpcode::SelectU1){if(a)return arg(*a?1:2);const auto b=arg(1),c=arg(2);return b && c && b==c?b:std::nullopt;}
+        if(inst->NumArgs()<2)return std::nullopt;
+        const auto b=arg(1);
+        if(op==ValueOpcode::LogicalAnd && ((a && !*a)||(b && !*b)))return 0u;
+        if(op==ValueOpcode::LogicalOr && ((a && *a)||(b && *b)))return 1u;
+        if(!a || !b)return std::nullopt;
+        switch(op){
+            case ValueOpcode::IAdd32:return *a+*b;case ValueOpcode::ISub32:return *a-*b;case ValueOpcode::IMul32:return *a**b;
+            case ValueOpcode::ShiftLeftLogical32:return *a<<(*b&31u);case ValueOpcode::ShiftRightLogical32:return *a>>(*b&31u);
+            case ValueOpcode::BitwiseAnd32:return *a&*b;case ValueOpcode::BitwiseOr32:return *a|*b;case ValueOpcode::BitwiseXor32:return *a^*b;
+            case ValueOpcode::ULessThan32:return *a<*b;case ValueOpcode::ULessThanEqual32:return *a<=*b;
+            case ValueOpcode::UGreaterThan32:return *a>*b;case ValueOpcode::UGreaterThanEqual32:return *a>=*b;
+            case ValueOpcode::IEqual32:return *a==*b;case ValueOpcode::INotEqual32:return *a!=*b;
+            case ValueOpcode::LogicalAnd:return bool(*a)&&bool(*b);case ValueOpcode::LogicalOr:return bool(*a)||bool(*b);case ValueOpcode::LogicalXor:return bool(*a)!=bool(*b);
+            default:return std::nullopt;
+        }
+    };
+    const auto result=evaluate();memo[inst]=result;return result;
+}
+
+// Native ballot is exact only if the entire participating guest mask is in
+// lanes 0..31 of this isolated patch's wave64. Permit straight-line ballot
+// and scalar write-lane sites before the split replay's first control read.
+// A write-lane scalar must be immediate or a same-block ballot component;
+// arbitrary cross-half shuffles, collective loops and late collectives
+// still require a different lowering. Never pretend a ballot is one bit.
+bool ValidatePatchSubgroupPrefix(const IR::Program& program) {
+    using namespace IR;
+    const size_t n=program.blocks.size();
+    if(program.stage!=ShaderType::TessellationControl || program.wave_size!=64 || !n || program.block_info.size()!=n)return false;
+    std::unordered_map<uint32_t,size_t> ids;
+    for(size_t i=0;i<n;++i)if(!ids.emplace(program.block_info[i].id,i).second)return false;
+    std::vector<std::vector<size_t>> edges(n);std::vector<bool> collective(n),read(n);
+    bool found=false;
+    for(size_t i=0;i<n;++i){
+        const auto& term=program.block_info[i].terminator;
+        const auto push=[&](uint32_t id){auto it=ids.find(id);if(it==ids.end())return false;edges[i].push_back(it->second);return true;};
+        if(term.kind==CFG::TerminatorKind::Branch || term.kind==CFG::TerminatorKind::ConditionalBranch){if(!push(term.true_block) || (term.kind==CFG::TerminatorKind::ConditionalBranch && !push(term.false_block)))return false;}
+        else if(term.kind!=CFG::TerminatorKind::Return)return false;
+        std::unordered_set<const Inst*> ballots;
+        for(const auto& inst:*program.blocks[i]){
+            const auto op=inst.GetOpcode();
+            if(op==ValueOpcode::GetTessellationAttribute && inst.Arg(0).IsImmediate() && inst.Arg(0).U32()==uint32_t(TessellationAttribute::ControlOutput))read[i]=true;
+            if(op!=ValueOpcode::Ballot && op!=ValueOpcode::WriteLane)continue;
+            if(read[i] || term.loop_header)return false;
+            collective[i]=true;found=true;
+            if(op==ValueOpcode::Ballot){ballots.insert(&inst);continue;}
+            const auto lane=inst.Arg(2).Resolve(),source=inst.Arg(1).Resolve();
+            if(!lane.IsImmediate() || lane.GetType()!=Type::U32 || lane.U32()>=32)return false;
+            if(source.IsImmediate() && source.GetType()==Type::U32)continue;
+            const auto* extract=source.TryInstruction();
+            if(!extract || extract->GetOpcode()!=ValueOpcode::CompositeExtractU32x4 || !extract->Arg(1).IsImmediate() || extract->Arg(1).U32()>=4 || !ballots.contains(extract->Arg(0).Resolve().TryInstruction()))return false;
+        }
+    }
+    if(!found)return false;
+    for(size_t i=0;i<n;++i)if(collective[i] || read[i]){
+        std::vector<bool> seen(n);auto work=edges[i];
+        while(!work.empty()){
+            const auto j=work.back();work.pop_back();
+            if((collective[i] && j==i) || (read[i] && collective[j]))return false;
+            if(seen[j])continue;seen[j]=true;for(auto next:edges[j])work.push_back(next);
+        }
+    }
+    // Explore all possible paths independently for every upper-half lane.
+    // Unknown conditions take both edges, never an assumed active mask.
+    for(uint32_t lane=32;lane<64;++lane){
+        std::unordered_map<const Inst*,std::optional<uint32_t>> memo;
+        std::vector<bool> seen(n);std::vector<size_t> work{0};
+        while(!work.empty()){
+            const auto i=work.back();work.pop_back();if(seen[i])continue;seen[i]=true;
+            if(collective[i])return false;
+            if(edges[i].size()==2){
+                const auto cond=PatchLaneConstant(program.block_info[i].condition,lane,memo);
+                if(cond){work.push_back(edges[i][*cond?0:1]);continue;}
+            }
+            for(auto next:edges[i])work.push_back(next);
+        }
+    }
+    return true;
+}
+
+// The replay prefix must be deterministic and externally
 // read-only. Reject any path (including a loop back-edge) where a
 // ControlOutput read can precede a ControlOutput write. Such a shader
 // needs a different synchronization protocol, not a replay.
-static bool ValidatePatchControlReadback(const IR::Program& program) {
+static bool ValidatePatchControlReadback(const IR::Program& program,bool subgroup_prefix=false) {
     using namespace IR;
     std::unordered_map<uint32_t,size_t> ids;
     for(size_t i=0;i<program.block_info.size();++i)ids.emplace(program.block_info[i].id,i);
@@ -4535,8 +4802,8 @@ static bool ValidatePatchControlReadback(const IR::Program& program) {
         bool read=false;
         for(const auto& inst:*program.blocks[i]) {
             const auto op=inst.GetOpcode();
-            if(op==ValueOpcode::Ballot || op==ValueOpcode::ReadFirstLane ||
-               op==ValueOpcode::ReadLane || op==ValueOpcode::WriteLane ||
+            if((!subgroup_prefix && (op==ValueOpcode::Ballot || op==ValueOpcode::WriteLane)) || op==ValueOpcode::ReadFirstLane ||
+               op==ValueOpcode::ReadLane ||
                op==ValueOpcode::DppMoveU32 || op==ValueOpcode::DppUpdateU32 ||
                op==ValueOpcode::BpermuteU32 || op==ValueOpcode::Permlane16U32 ||
                op==ValueOpcode::SwizzleU32 || op==ValueOpcode::BvhIntersect)
@@ -4558,25 +4825,115 @@ static bool ValidatePatchControlReadback(const IR::Program& program) {
     return true;
 }
 
+// A reconverged barrier must be reached exactly once by every lane, with
+// no replay early exit or bounded loop exit on any path before it.
+bool ValidateTessellationBarrierFlow(const IR::Program& program) {
+    using namespace IR;
+    const size_t n=program.blocks.size();
+    if(!n || program.block_info.size()!=n)return false;
+    std::unordered_map<uint32_t,size_t> ids;
+    for(size_t i=0;i<n;++i)if(!ids.emplace(program.block_info[i].id,i).second)return false;
+    std::vector<std::vector<size_t>> edges(n);
+    std::vector<bool> has_barrier(n),has_read(n),read_before_barrier(n);
+    for(size_t i=0;i<n;++i) {
+        const auto& term=program.block_info[i].terminator;
+        const auto push=[&](uint32_t id){const auto it=ids.find(id);if(it==ids.end())return false;edges[i].push_back(it->second);return true;};
+        if(term.kind==CFG::TerminatorKind::Branch || term.kind==CFG::TerminatorKind::ConditionalBranch) {
+            if(!push(term.true_block) || (term.kind==CFG::TerminatorKind::ConditionalBranch && !push(term.false_block)))return false;
+        } else if(term.kind!=CFG::TerminatorKind::Return)return false;
+        for(const auto& inst:*program.blocks[i]) {
+            if(inst.GetOpcode()==ValueOpcode::GetTessellationAttribute && inst.Arg(0).IsImmediate() && inst.Arg(0).U32()==uint32_t(TessellationAttribute::ControlOutput))has_read[i]=true;
+            if(inst.GetOpcode()==ValueOpcode::Barrier){has_barrier[i]=true;if(has_read[i])read_before_barrier[i]=true;}
+        }
+    }
+    for(size_t barrier=0;barrier<n;++barrier)if(has_barrier[barrier]) {
+        if(read_before_barrier[barrier] || program.block_info[barrier].terminator.loop_header)return false;
+        std::vector<uint8_t> state(n);
+        const auto all_reach=[&](auto&& self,size_t i,uint32_t depth)->bool {
+            if(i==barrier)return true;
+            if(depth>256 || state[i]==1 || has_read[i] || edges[i].empty() || program.block_info[i].terminator.loop_header)return false;
+            if(state[i]==2)return true;
+            state[i]=1;
+            for(auto next:edges[i])if(!self(self,next,depth+1))return false;
+            state[i]=2;return true;
+        };
+        if(!all_reach(all_reach,0,0))return false;
+        // Disallow back edges to this barrier, not loops strictly after it.
+        std::vector<bool> seen(n);auto work=edges[barrier];
+        while(!work.empty()){const auto i=work.back();work.pop_back();if(i==barrier)return false;if(seen[i])continue;seen[i]=true;for(auto next:edges[i])work.push_back(next);}
+    }
+    return true;
+}
+
+// For the split readback ABI, the host executes the original prefix on all
+// lanes in phase 0 and the read-only replay in phase 1, separated by a full
+// buffer barrier (or a distinct ordered compute encoder). Cross-lane output
+// reads are permitted only after a guest barrier on every reachable path;
+// no control output store may follow a read (ValidatePatchControlReadback).
+// This replaces synchronization, not guest arithmetic or output writes.
+bool ValidateReplayDispatchBarriers(const IR::Program& program) {
+    using namespace IR;
+    // A proven lower-half subgroup prefix is replayable too: every
+    // collective precedes control reads/exits, executes on the same SIMD32
+    // lanes, and has no external writes or remaining LDS. The dispatch
+    // boundary, not a divergent threadgroup barrier, orders CP readback.
+    const bool subgroup_prefix=ValidatePatchSubgroupPrefix(program);
+    if(program.stage!=ShaderType::TessellationControl || !ValidatePatchControlReadback(program,subgroup_prefix) || program.blocks.empty() || program.blocks.size()!=program.block_info.size())return false;
+    const auto n=program.blocks.size();std::unordered_map<uint32_t,size_t> ids;
+    for(size_t i=0;i<n;++i)if(!ids.emplace(program.block_info[i].id,i).second)return false;
+    for(const auto* block:program.blocks)for(const auto& inst:*block) {
+        if(SharedAccessOf(inst.GetOpcode())!=SharedAccess::None)return false;
+        if(inst.GetOpcode()==ValueOpcode::GetTessellationAttribute) {
+            const auto kind=inst.Arg(0).U32();
+            if(kind!=uint32_t(TessellationAttribute::ControlInput) && kind!=uint32_t(TessellationAttribute::ControlOutput))return false;
+        }
+        if(inst.GetOpcode()==ValueOpcode::SetTessellationAttribute) {
+            const auto kind=inst.Arg(0).U32();
+            if(kind!=uint32_t(TessellationAttribute::ControlOutput) && kind!=uint32_t(TessellationAttribute::PatchOutput) && kind!=uint32_t(TessellationAttribute::Factor))return false;
+        }
+    }
+    // Two-state reachability: a guest barrier must follow the last control
+    // store on any path to a cross-lane read. Track both states at merges and
+    // loops; do not assume predicates are uniform or silently skip a path.
+    std::vector<uint8_t> seen(n);std::vector<std::pair<size_t,bool>> work{{0,false}};bool found_read=false;
+    while(!work.empty()) {
+        auto [i,ordered]=work.back();work.pop_back();const uint8_t mask=ordered?2:1;if(seen[i]&mask)continue;seen[i]|=mask;
+        for(const auto& inst:*program.blocks[i]) {
+            if(inst.GetOpcode()==ValueOpcode::Barrier)ordered=true;
+            if(inst.GetOpcode()==ValueOpcode::SetTessellationAttribute && inst.Arg(0).U32()==uint32_t(TessellationAttribute::ControlOutput))ordered=false;
+            if(inst.GetOpcode()==ValueOpcode::GetTessellationAttribute && inst.Arg(0).U32()==uint32_t(TessellationAttribute::ControlOutput)) {
+                if(!ordered)return false;found_read=true;
+            }
+        }
+        const auto& term=program.block_info[i].terminator;
+        const auto push=[&](uint32_t id){const auto it=ids.find(id);if(it==ids.end())return false;work.emplace_back(it->second,ordered);return true;};
+        if(term.kind==CFG::TerminatorKind::Branch || term.kind==CFG::TerminatorKind::ConditionalBranch) {
+            if(!push(term.true_block) || (term.kind==CFG::TerminatorKind::ConditionalBranch && !push(term.false_block)))return false;
+        } else if(term.kind!=CFG::TerminatorKind::Return)return false;
+    }
+    return found_read;
+}
+
 EmitResult EmitTessellationProgram(const IR::Program& program,ShaderStageInputInfo input_info,const TessellationLayout& layout) {
     const auto* vertex=input_info.vertex;
     if(!vertex || (program.stage!=ShaderType::Local && program.stage!=ShaderType::TessellationControl && program.stage!=ShaderType::TessellationEvaluation))
         return {.unsupported={"invalid tessellation stage"}};
     const auto& t=vertex->tess;
-    if((t.input_control_points!=1 && t.input_control_points!=4 && t.input_control_points!=16 && t.input_control_points!=22) || t.output_control_points!=4 || t.domain!=2 || (t.partitioning!=2 && t.partitioning!=3) || (t.output_topology!=2 && t.output_topology!=3) ||
+        if(!NativeTessellationShape(t.input_control_points,t.output_control_points,t.domain,t.partitioning,t.output_topology) ||
         t.ls_stride!=layout.local_stride || t.hs_stride!=layout.control_stride || layout.local_stride==0 || layout.control_stride==0 ||
         layout.local_stride>32768 || layout.control_stride>8192 || layout.patch_bytes>32768 ||
         ((layout.local_stride|layout.control_stride|layout.patch_base|layout.patch_bytes)&3u)!=0 ||
         uint64_t(layout.patch_base)+layout.patch_bytes>UINT32_MAX)
-        return {.unsupported={"unsupported patch ABI (requires 1/4/16/22->4 quad fractional-odd/even CW/CCW and aligned storage)"}};
+        return {.unsupported={"unsupported patch ABI (requires 1..32 input and output CP, triangle or quad, integer/pow2/fractional-odd/fractional-even CW/CCW and aligned storage)"}};
     if(program.stage==ShaderType::TessellationEvaluation && std::ranges::none_of(program.info.outputs,[](const auto& o){return o.kind==IR::StageOutputKind::Position && o.index==0;}))
         return {.unsupported={"patch evaluation has no position export"}};
     if (program.stage!=ShaderType::TessellationControl && std::ranges::any_of(program.info.buffers,[](const auto& b){return (b.packed_stride & (1u<<20u))!=0u;}))
         return {.unsupported={"patch local/evaluation ADD_TID buffer is not supported"}};
+    const bool subgroup_prefix=layout.control_readback && ValidatePatchSubgroupPrefix(program);
     if(layout.control_readback &&
-       (program.stage!=ShaderType::TessellationControl || !ValidatePatchControlReadback(program)))
+       (program.stage!=ShaderType::TessellationControl || !ValidatePatchControlReadback(program,subgroup_prefix)))
         return {.unsupported={"patch control readback is not a lane-local read-only replay after independent stores"}};
-    if((program.stage==ShaderType::Local || program.stage==ShaderType::TessellationControl) && !ValidatePatchWaterfalls(program,layout.control_readback))
+    if((program.stage==ShaderType::Local || program.stage==ShaderType::TessellationControl) && !ValidatePatchWaterfalls(program,layout.control_readback,subgroup_prefix))
         return {.unsupported={"patch wave operations are not a proven register-index waterfall"}};
     // True LDS should have been lowered to inter-stage attributes. Ignore
     // obsolete metadata only; do not accept remaining LDS/GDS instructions.
@@ -4590,17 +4947,45 @@ EmitResult EmitTessellationProgram(const IR::Program& program,ShaderStageInputIn
     if(program.stage==ShaderType::TessellationControl && (program.dispatcher_fallback ||
         std::ranges::any_of(program.block_info,[](const auto& b){return b.terminator.kind==CFG::TerminatorKind::IndirectBranch;})))
         return {.unsupported={"patch control requires structured direct branches"}};
-    bool linear_prefix=true;
+    bool linear_prefix=true, needs_reconvergence_proof=false;
     for(size_t i=0;i<program.blocks.size();++i) {
         for(const auto& inst:*program.blocks[i]) {
-            if(inst.GetOpcode()==IR::ValueOpcode::Barrier && !linear_prefix)
-                return {.unsupported={"patch barrier outside linear entry prefix"}};
+            if(inst.GetOpcode()==ValueOpcode::Barrier && !linear_prefix)needs_reconvergence_proof=true;
         }
         const auto& term=program.block_info.at(i).terminator;
         linear_prefix &= term.kind==CFG::TerminatorKind::Branch && !term.loop_header && i+1<program.blocks.size() && term.true_block==program.block_info[i+1].id;
     }
-    Emitter emitter(program,input_info);emitter.tess_layout=&layout;
-    EmitResult result;result.source=emitter.Emit();result.unsupported=std::move(emitter.unsupported);result.success=result.unsupported.empty();return result;
+    TessellationLayout emitted_layout=layout;
+    emitted_layout.subgroup_control_prefix=subgroup_prefix;
+    if((needs_reconvergence_proof && !layout.control_readback) ||
+       (layout.control_readback && !ValidateTessellationBarrierFlow(program))) {
+        if(!layout.control_readback || !ValidateReplayDispatchBarriers(program))
+            return {.unsupported={"patch barrier is not proven uniformly reached once or replaced by ordered replay"}};
+        emitted_layout.replay_dispatch_barriers=true;
+    }
+    Emitter emitter(program,input_info);emitter.tess_layout=&emitted_layout;
+    EmitResult result;result.source=emitter.Emit();result.unsupported=std::move(emitter.unsupported);result.success=result.unsupported.empty();
+    // A fused LS/HS threadgroup can move one patch ahead of other
+    // patches, so external guest writes/atomics and non-local effects
+    // must not participate. The accepted native patch ABI already bounds
+    // all tessellation attributes to their own patch or invocation and
+    // scalarizes validated LS waterfalls. HS barriers are group-local.
+    if(result.success && (program.stage==ShaderType::Local || program.stage==ShaderType::TessellationControl) && !program.has_address_writes) {
+        bool safe=true;
+        for(const auto* block:program.blocks)for(const auto& inst:*block) {
+            const auto op=inst.GetOpcode();
+            if(!IR::HasSideEffects(op))continue;
+            if(op==ValueOpcode::Reference || op==ValueOpcode::ReferenceU32 || op==ValueOpcode::SetTessellationAttribute)continue;
+            if(op==ValueOpcode::Barrier && program.stage==ShaderType::TessellationControl)continue;
+            safe=false;
+        }
+        result.patch_phase_fusable=safe;
+    }
+    if(result.success && program.stage==ShaderType::TessellationControl) {
+        const char* fused=std::getenv("KYTY_METAL_TESS_FUSE_FACTORS");
+        if(fused && std::string_view(fused)=="1")result.fused_patch_factors=FuseNativePatchFactors(result.source,NativeTessellationFactorCount(t.domain),layout.control_readback,subgroup_prefix);
+    }
+    return result;
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Msl

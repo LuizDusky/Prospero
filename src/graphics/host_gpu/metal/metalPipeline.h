@@ -4,10 +4,14 @@
 #include "common/common.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/metal/metalPipelineCompileGate.h"
+#include "graphics/host_gpu/renderer/pipeline/compileMissHook.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <map>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -162,7 +166,7 @@ public:
 	[[nodiscard]] id<MTLRenderPipelineState> GetOrCreateRenderPipeline(
 	    const MetalRenderPipelineKey& key,
 	    id<MTLFunction> vertex_function,
-	    id<MTLFunction> fragment_function);
+	    id<MTLFunction> fragment_function, bool speculative=false, ShaderProgramMissHook miss_hook={});
 
 	[[nodiscard]] id<MTLRenderPipelineState> GetOrCreateRenderPipeline(
 	    const MetalRenderPipelineKey& key,
@@ -176,12 +180,18 @@ public:
     [[nodiscard]] PatchPipelines GetOrCreatePatchPipelines(
         uint64_t ls_hash,id<MTLFunction> ls_function,
         uint64_t hs_hash,id<MTLFunction> hs_function,
-        const MetalRenderPipelineKey& key,id<MTLFunction> tes,id<MTLFunction> ps);
+        const MetalRenderPipelineKey& key,id<MTLFunction> tes,id<MTLFunction> ps, ShaderProgramMissHook miss_hook={});
 
 	// Compute pipeline creation
 	[[nodiscard]] id<MTLComputePipelineState> GetOrCreateComputePipeline(
 	    uint64_t cs_hash,
-	    id<MTLFunction> compute_function);
+	    id<MTLFunction> compute_function, bool speculative=false, ShaderProgramMissHook miss_hook={});
+
+    // The native shader's actual host threadgroup size is part of this
+    // separate cache key. Never publish its PSO as the generic journal PSO.
+    [[nodiscard]] id<MTLComputePipelineState> GetOrCreateSizedComputePipeline(
+        uint64_t cs_hash, id<MTLFunction> compute_function,
+        uint32_t host_threads, ShaderProgramMissHook miss_hook={});
 
 	[[nodiscard]] id<MTLComputePipelineState> GetOrCreateComputePipeline(
 	    uint64_t cs_hash,
@@ -220,14 +230,30 @@ private:
 	mutable std::shared_mutex m_depth_stencil_mutex;
 	mutable std::shared_mutex m_render_pipeline_mutex;
 	mutable std::shared_mutex m_compute_pipeline_mutex;
+    PipelineCompileGate<MetalRenderPipelineKey,MetalRenderPipelineKeyHash> m_render_compile_gate;
+    PipelineCompileGate<uint64_t> m_compute_compile_gate;
 
 #ifdef __OBJC__
 	std::unordered_map<MetalDepthStencilKey, id<MTLDepthStencilState>, MetalDepthStencilKeyHash>
 	    m_depth_stencil_cache;
-	std::unordered_map<MetalRenderPipelineKey, id<MTLRenderPipelineState>, MetalRenderPipelineKeyHash>
-	    m_render_pipeline_cache;
-	std::unordered_map<uint64_t, id<MTLComputePipelineState>>
-	    m_compute_pipeline_cache;
+    template<class State> struct PipelineEntry {
+        State state;
+        std::atomic<bool> demanded{false};
+        explicit PipelineEntry(State v):state(v){}
+    };
+    std::unordered_map<MetalRenderPipelineKey, PipelineEntry<id<MTLRenderPipelineState>>, MetalRenderPipelineKeyHash> m_render_pipeline_cache;
+    std::unordered_map<uint64_t, PipelineEntry<id<MTLComputePipelineState>>> m_compute_pipeline_cache;
+    // Separate namespace: pointer tokens are never guest shader keys or
+    // persistent journal identities. Strong references prevent address reuse.
+    struct SharedRender {id<MTLRenderPipelineState> state;id<MTLFunction> vs,fs;};
+    struct SharedCompute {id<MTLComputePipelineState> state;id<MTLFunction> cs;};
+    std::unordered_map<MetalRenderPipelineKey,SharedRender,MetalRenderPipelineKeyHash> m_shared_render;
+    std::unordered_map<uint64_t,SharedCompute> m_shared_compute;
+    std::map<std::pair<uint64_t,uint32_t>,SharedCompute> m_sized_compute;
+    PipelineCompileGate<MetalRenderPipelineKey,MetalRenderPipelineKeyHash> m_shared_render_gate;
+    PipelineCompileGate<uint64_t> m_shared_compute_gate;
+    id<MTLRenderPipelineState> FindRenderPipeline(const MetalRenderPipelineKey&,bool speculative,bool& found);
+    id<MTLComputePipelineState> FindComputePipeline(uint64_t,bool speculative,bool& found);
 #endif
 };
 

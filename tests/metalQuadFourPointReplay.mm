@@ -130,7 +130,7 @@ int main(int argc,char** argv){@autoreleasepool{
     constexpr uint32_t vertices=8,patches=2,guard=0xdeadbeefu;
     uint32_t patch_count=0;
     Check(QuadPatchCount(vertices,4,patch_count)&&patch_count==patches,"4CP patch count failed");
-    Check(!QuadPatchCount(7,4,patch_count)&&!QuadPatchCount(8,2,patch_count),"invalid patch count accepted");
+    Check(!QuadPatchCount(7,4,patch_count)&&!QuadPatchCount(8,0,patch_count),"invalid patch count accepted");
     Check(QuadPatchCount(44,22,patch_count)&&patch_count==2 && !QuadPatchCount(43,22,patch_count),"22CP patch count failed");
     QuadScratchSizes scratch22;
     Check(GetQuadScratchSizes(2,24,192,96,scratch22,22) && scratch22.local==1056 && scratch22.control==1536 && scratch22.aux==192 && scratch22.raw_factors==48 && scratch22.faults==8,"22CP scratch layout failed");
@@ -205,14 +205,15 @@ int main(int argc,char** argv){@autoreleasepool{
     const bool packed=PackQuadFactors({r,patches*6},{static_cast<MTLQuadTessellationFactorsHalf*>(factors.contents),patches},error);
     if(!packed)std::fprintf(stderr,"%s\n",error.c_str());Check(packed,"4CP actual factors rejected");
     const auto* packed_factors=static_cast<const MTLQuadTessellationFactorsHalf*>(factors.contents);
-    for(unsigned p=0;p<patches;++p)for(unsigned j=0;j<6;++j)Check((j<4?packed_factors[p].edgeTessellationFactor[j]:packed_factors[p].insideTessellationFactor[j-4])==std::bit_cast<uint16_t>(static_cast<_Float16>(std::bit_cast<float>(r[p*6+j]))),"4CP packed factor changed");
+    for(unsigned p=0;p<patches;++p){bool culled=false;for(unsigned j=0;j<4;++j)culled|=std::bit_cast<float>(r[p*6+j])<=0.f;
+        for(unsigned j=0;j<6;++j)Check((j<4?packed_factors[p].edgeTessellationFactor[j]:packed_factors[p].insideTessellationFactor[j-4])==(culled?0:std::bit_cast<uint16_t>(static_cast<_Float16>(std::clamp(std::bit_cast<float>(r[p*6+j]),1.f,64.f)))),"4CP packed factor normalization wrong");}
     // Distinct factors, including independent inside axes; reject malformed
     // storage without altering a previously packed destination.
     std::array<uint32_t,6> different{F(1),F(3),F(5),F(7),F(9),F(11)};
     MTLQuadTessellationFactorsHalf mapped{};
     Check(PackQuadFactors(different,{&mapped,1},error),"unequal factors rejected");
     for(unsigned j=0;j<6;++j)Check((j<4?mapped.edgeTessellationFactor[j]:mapped.insideTessellationFactor[j-4])==std::bit_cast<uint16_t>(static_cast<_Float16>(2*j+1)),"quad factor axis reordered");
-    auto saved=mapped;different[5]=F(65);
+    auto saved=mapped;different[5]=0x7fc00000u;
     Check(!PackQuadFactors(different,{&mapped,1},error)&&!std::memcmp(&mapped,&saved,sizeof(mapped)),"invalid factors changed destination");
     auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:32 mipmapped:NO];
     td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageRenderTarget;

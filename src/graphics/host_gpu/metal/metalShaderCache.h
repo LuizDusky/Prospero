@@ -3,6 +3,7 @@
 
 #include "common/common.h"
 #include "graphics/host_gpu/metal/metalPipeline.h"
+#include "graphics/host_gpu/metal/metalPipelineForecast.h"
 
 #include <atomic>
 #include <chrono>
@@ -15,6 +16,8 @@
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <variant>
+#include <memory>
 #include <vector>
 
 #ifdef __OBJC__
@@ -72,13 +75,13 @@ public:
 	KYTY_CLASS_NO_COPY(MetalBinaryCache);
 
 #ifdef __OBJC__
-	bool Initialize(id<MTLDevice> device, const std::string& cache_root = {});
+	bool Initialize(id<MTLDevice> device, const std::string& cache_root = {}, bool enable_archive = false);
 	void AttachToRenderDescriptor(MTLRenderPipelineDescriptor* desc) const;
 	void AttachToComputeDescriptor(MTLComputePipelineDescriptor* desc) const;
 	void AddRenderPipeline(MTLRenderPipelineDescriptor* desc, const MetalRenderPipelineKey& key);
 	void AddComputePipeline(MTLComputePipelineDescriptor* desc, uint64_t cs_hash);
 #else
-	bool Initialize(void* device, const std::string& cache_root = {});
+	bool Initialize(void* device, const std::string& cache_root = {}, bool enable_archive = false);
 #endif
 
 	void Shutdown();
@@ -91,6 +94,20 @@ public:
 
 	size_t PrewarmJournalSync();
 	void   PrewarmJournalAsync();
+    // Unlike the historical Async method, Ahead returns without a compiler
+    // join. Dedicated utility-QoS workers, bounded by worker count, consume
+    // exact cached PSOs in their recorded interleaved order.
+    struct AheadStats {size_t planned,attempted,ready,skipped,active;};
+    size_t PrewarmJournalAhead(size_t worker_count=2,size_t lookahead=0);
+    // First successful foreground use, not speculative construction.
+    [[nodiscard]] bool DemandTraceEnabled() const noexcept {return m_demand_enabled.load(std::memory_order_acquire);}
+    void NotePipelineDemand(uint64_t cs_hash);
+    void NotePipelineDemand(const MetalRenderPipelineKey& key);
+    [[nodiscard]] size_t DemandCount() const noexcept {return m_demand_count.load();}
+    [[nodiscard]] size_t PreviousDemandCount() const noexcept {return m_previous_demand_count.load();}
+    void WaitPrewarmAhead();
+    void StopPrewarmAhead();
+    [[nodiscard]] AheadStats GetAheadStats() const noexcept;
 
 	void RecordMslDiskHit() noexcept { m_stats.msl_disk_hits.fetch_add(1, std::memory_order_relaxed); }
 	void RecordMslDiskWrite() noexcept { m_stats.msl_disk_writes.fetch_add(1, std::memory_order_relaxed); }
@@ -132,6 +149,20 @@ private:
 	void* m_archive = nullptr;
 #endif
 
+    using JournalJob=std::variant<uint64_t,MetalRenderPipelineKey>;
+    std::vector<JournalJob> m_loaded_order;
+    std::atomic<bool> m_demand_enabled{false};
+    std::atomic<size_t> m_demand_count{0},m_previous_demand_count{0};
+    mutable std::mutex m_demand_mutex;
+    std::filesystem::path m_demand_path;
+    std::unordered_set<uint64_t> m_demand_seen;
+    std::shared_ptr<PipelineForecast> m_forecast;
+    void NoteDemandToken(uint64_t token);
+    std::vector<uint64_t> BeginDemandTrace();
+    void EndDemandTrace();
+    mutable std::mutex m_ahead_mutex;
+    std::vector<std::jthread> m_ahead_workers;
+    std::atomic<size_t> m_ahead_planned{0},m_ahead_attempted{0},m_ahead_ready{0},m_ahead_skipped{0},m_ahead_active{0};
 	std::vector<uint64_t>               m_loaded_compute_hashes;
 	std::vector<MetalRenderPipelineKey> m_loaded_render_keys;
 	std::unordered_set<uint64_t>        m_recorded_compute_hashes;
