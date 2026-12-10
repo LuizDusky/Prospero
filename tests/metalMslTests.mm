@@ -806,15 +806,12 @@ static void TrigCycles() {
 		Fixture f;
 		auto handle = f.Buffer(0);
 		auto mem = f.Memory(0);
-		auto reg = f.Emit(0, ValueOpcode::GetUserData, {Value(IR::ScalarReg(0))});
-		auto turns = f.Emit(0, ValueOpcode::BitCastF32U32, {reg});
-		IR::PushData push {};
-		push.dwords[0] = std::bit_cast<uint32_t>(c.turns);
+		auto turns = f.Emit(0, ValueOpcode::BitCastF32U32, {Value(std::bit_cast<uint32_t>(c.turns))});
 		auto sine = f.Emit(0, ValueOpcode::FPSin, {turns});
 		auto cosine = f.Emit(0, ValueOpcode::FPCos, {turns});
 		f.Store(0, handle, 0, f.Emit(0, ValueOpcode::BitCastU32F32, {sine}), mem);
 		f.Store(0, handle, 4, f.Emit(0, ValueOpcode::BitCastU32F32, {cosine}), mem);
-		const auto bytes = Run(f, 32, {}, push);
+		const auto bytes = Run(f, 32);
 		std::array<float, 2> actual;
 		std::memcpy(actual.data(), bytes.data(), sizeof(actual));
 		Check(std::abs(actual[0] - c.sine) < 1e-6f && std::abs(actual[1] - c.cosine) < 1e-6f,
