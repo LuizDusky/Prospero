@@ -49,7 +49,7 @@ static void PrintUsage() {
 	::printf("Options:\n");
 	::printf("  --game <dir|elf|archive>                 Game directory, executable, or archive to load.\n");
 #if defined(__APPLE__)
-	::printf("    .pkg and .fpkg require the external KYTY_FPKG_READER helper.\n");
+	::printf("    PS5 FIH packages stream directly; KYTY_FPKG_READER selects an external reader.\n");
 #endif
 	::printf("  --game-patch <json>                  ETAHen cheat file.\n");
 	::printf("  --screen-width <num>                 Window width. Default: 1920.\n");

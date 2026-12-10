@@ -8,13 +8,17 @@
 // one 64-bit slot per resource id (see BindMetalShaderResources).
 
 #include "graphics/shader/recompiler/backend/msl/MslEmitter.h"
+#include "graphics/shader/recompiler/backend/msl/MslStructuredLocals.h"
 
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/shader.h"
+#include "graphics/shader/nativeTessellationShape.h"
+#include "graphics/shader/nativeTessellationFactorMsl.h"
 #include <unordered_set>
 #include "graphics/shader/recompiler/frontend/decode/ImageOps.h"
 #include "graphics/shader/recompiler/ir/opcodes/ValueOpcodes.h"
 #include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
+#include "graphics/shader/recompiler/ir/passes/MetalDeviceCoherence.h"
 
 #include <algorithm>
 #include <bit>
@@ -138,6 +142,72 @@ struct IoField {
 struct Emitter {
 	const IR::Program& program;
 	ShaderStageInputInfo input_info;
+    const TessellationLayout* tess_layout=nullptr;
+    bool IsTessLocal() const { return tess_layout && program.stage==ShaderType::Local; }
+    bool IsTessControl() const { return tess_layout && program.stage==ShaderType::TessellationControl; }
+    std::string TessLoopFaultStatement() const {
+        if(!IsTessLocal() && !IsTessControl())return {};
+        return "atomic_fetch_or_explicit(tess_fault+tess_patch, "+
+            U32Literal(IsTessLocal()?NativeTessellationLocalLoopFault:NativeTessellationControlLoopFault)+
+            ", memory_order_relaxed); ";
+    }
+    bool IsTessEval() const { return tess_layout && program.stage==ShaderType::TessellationEvaluation; }
+    bool PatchControlReadback() const {return IsTessControl() && tess_layout->control_readback;}
+    uint32_t FixedClipMask() const {
+        return (program.stage == ShaderType::Vertex || IsTessEval()) && input_info.vertex
+            ? input_info.vertex->metal_fixed_clip_mask : 0u;
+    }
+    bool RemapClipZ() const {
+        return (program.stage == ShaderType::Vertex || IsTessEval()) && input_info.vertex &&
+            input_info.vertex->clip_space.remap_z && !position_field.empty();
+    }
+    std::string FinishPosition(std::string value) const {
+        // Guest fixed clip planes operate on the original homogeneous position.
+        if (FixedClipMask()) value = "kyty_fixed_clip(" + value + ", sizes)";
+        if (RemapClipZ()) value = "kyty_remap_clip_z(" + value + ")";
+        return value;
+    }
+    std::string ReturnSuffix() const {
+        if (!HasOutInterface()) return "";
+        // VS wrapper applies the transform only after RECTLIST reconstruction.
+        if (IsTessEval() || (program.stage==ShaderType::Vertex && HasInInterface()))
+            return " " + FinishPosition("out");
+        return " out";
+    }
+    bool early_z_=false;
+    bool CanUseEarlyFragmentTests() const {
+        const char* mode=std::getenv("KYTY_MSL_EARLY_Z");
+        if(!mode || (std::string_view(mode)!="all" && std::string_view(mode)!="large"))return false;
+        if(program.stage!=ShaderType::Pixel || !input_info.pixel)return false;
+        const auto& ps=*input_info.pixel;
+        if(!ps.ps_early_z || ps.ps_pixel_kill_enable || ps.ps_depth_export_enable ||
+           ps.ps_sample_mask_export_enable || ps.ps_sample_shading || ps.ps_execute_on_noop)return false;
+        for(const auto& output:program.info.outputs)
+            if(output.kind==IR::StageOutputKind::Depth || output.kind==IR::StageOutputKind::SampleMask)return false;
+        size_t count=0;
+        for(const auto* block:program.blocks)for(const auto& inst:*block) {
+            ++count;
+            if(inst.GetOpcode()==IR::ValueOpcode::SetAttribute) {
+                const auto& exp=program.export_info.at(inst.Flags<IR::ExportFlags>().index);
+                if(exp.kind==IR::ExportTargetKind::MrtZ)return false;
+                if(exp.vm) {
+                    auto pred=inst.Arg(1).Resolve();
+                    if(!pred.IsImmediate() || pred.GetType()!=IR::Type::U1 || !pred.U1())return false;
+                }
+            } else if(IR::HasSideEffects(inst.GetOpcode())) {
+                // Reference nodes keep values alive in the IR; EmitInst
+                // emits no Metal operation for either node. They are NOT
+                // externally observable fragment side effects. Keep all
+                // actual memory/atomic/barrier/output checks intact.
+                const auto op=inst.GetOpcode();
+                const char* pure=std::getenv("KYTY_MSL_EARLY_Z_PURE_IR");
+                if(!pure || pure[0]!='1' ||
+                   (op!=IR::ValueOpcode::Reference && op!=IR::ValueOpcode::ReferenceU32))
+                    return false;
+            }
+        }
+        return std::string_view(mode)=="all" || count>=1024;
+    }
 	std::vector<std::string> unsupported;
 
 	std::ostringstream body;
@@ -149,6 +219,16 @@ struct Emitter {
 	// Wave64 pair lowering (see Wave64Pair in MslEmitter.h): every instruction is emitted once per emulated half of the wave, with
 	// the results of half 1 named "<name>_h"; half_ is the half being emitted.
 	bool     pair_ = false;
+    bool     device_coherence_ = false;
+    bool     vector_raw_reads_=false;
+    bool CanVectorRawRead(const Inst& inst) const {
+        const auto op=inst.GetOpcode();
+        if(op!=ValueOpcode::LoadBufferU32x2 && op!=ValueOpcode::LoadBufferU32x3 && op!=ValueOpcode::LoadBufferU32x4)return false;
+        const auto& mem=Mem(inst);
+        if(mem.kind!=IR::ResourceKind::Buffer || mem.formatted || mem.typed || mem.resource>=program.info.buffers.size())return false;
+        const auto& r=program.info.buffers[mem.resource];
+        return !r.written && !r.atomic && r.image_alias==IR::BufferResource::NoImageAlias && BufferAddressable(mem.resource);
+    }
 	bool     nan_trace_ = false; // KYTY_MSL_NAN_TRACE=<pixel shader hash>[,<hash>...]: remember the first float result that is NaN
 	uint32_t half_ = 0;
 
@@ -158,6 +238,8 @@ struct Emitter {
 	std::vector<IoField> in_fields;
 	std::unordered_map<uint32_t, std::string> out_param_field;
 	std::unordered_map<uint32_t, std::string> in_param_field;
+    NativePixelParameterPlan pixel_plan{};
+    std::array<uint8_t,32> vertex_aliases{};
 	std::unordered_map<uint32_t, std::string> mrt_field;
 	// 1 = uint4 attachment, 2 = int4 attachment, 0 = float4.
 	std::unordered_map<uint32_t, uint32_t> mrt_integer;
@@ -185,10 +267,20 @@ struct Emitter {
 	}
 
 	void BuildInterface() {
-		const bool vertex = program.stage == ShaderType::Vertex;
+		const bool vertex = program.stage == ShaderType::Vertex || IsTessEval();
 		const bool pixel  = program.stage == ShaderType::Pixel;
 
-		if (vertex) {
+        if (vertex) {
+            if(input_info.vertex) {
+                vertex_aliases=input_info.vertex->metal_parameter_aliases;
+                // Only copy existing real exports. If the hardware did not
+                // supply an export and no default was requested, retain a
+                // genuine missing interface so the pipeline reports it.
+                for(uint32_t i=0;i<32;++i)if(vertex_aliases[i] &&
+                    !std::ranges::any_of(program.info.outputs,[&](const auto& o){
+                        return o.kind==IR::StageOutputKind::Parameter && o.index==uint32_t(vertex_aliases[i]-1u);
+                    }))vertex_aliases[i]=0;
+            }
 			for (const auto& output: program.info.outputs) {
 				switch (output.kind) {
 					case IR::StageOutputKind::Position:
@@ -197,7 +289,8 @@ struct Emitter {
 							out_fields.push_back({position_field, "float4", "[[position]]"});
 						}
 						break;
-					case IR::StageOutputKind::Parameter:
+                    case IR::StageOutputKind::Parameter:
+                        if(output.index<32u && vertex_aliases[output.index])break;
 						out_param_field[output.index] = LocationField(output.index);
 						out_fields.push_back(
 						    {LocationField(output.index), "float4",
@@ -221,6 +314,17 @@ struct Emitter {
 						break;
 				}
 			}
+            if (FixedClipMask() != 0) {
+                if ((FixedClipMask() & ~0x3fu) != 0)
+                    unsupported.push_back("fixed user clip plane enable mask");
+                if (clip_distance_count != 0 ||
+                    (input_info.vertex->pa_cl_vs_out_cntl & 0xffffu) != 0)
+                    unsupported.push_back("combined fixed and shader clip/cull distances");
+                if (position_field.empty()) unsupported.push_back("fixed user clip planes without position export");
+                clip_distance_count = std::popcount(FixedClipMask() & 0x3fu);
+            }
+            for(uint32_t i=0;i<32;++i)if(vertex_aliases[i])
+                out_fields.push_back({LocationField(i),"float4","[[user(locn"+std::to_string(i)+")]]"});
 			if (clip_distance_count != 0u) {
 				out_fields.push_back({"clip_dist", "float", "[[clip_distance]] [" + std::to_string(clip_distance_count) + "]"});
 				static std::atomic<uint32_t> s_clip_shaders {0};
@@ -233,19 +337,20 @@ struct Emitter {
 		if (pixel) {
 			// PS inputs go through the guest's SPI_PS_INPUT_CNTL OFFSET (same mapping the SPIR-V
 			// path uses): attr N reads the VS export at ShaderPixelParameterLocation(N).
-			std::vector<uint32_t> active_params;
-			for (const auto& input: program.info.inputs) {
-				if (input.kind == IR::StageInputKind::Parameter) {
-					active_params.push_back(input.location);
-				}
-			}
-			std::unordered_set<uint32_t> emitted_locations;
+            std::vector<uint32_t> active_params;
+            uint32_t force_flat=0;
+            for(const auto& input:program.info.inputs)if(input.kind==IR::StageInputKind::Parameter) {
+                active_params.push_back(input.location);
+                if(input.force_flat && input.location<32u)force_flat|=1u<<input.location;
+            }
+            if(input_info.pixel)pixel_plan=BuildNativePixelParameterPlan(*input_info.pixel,active_params,force_flat);
+            std::unordered_set<uint32_t> emitted_locations;
 			for (const auto& input: program.info.inputs) {
 				switch (input.kind) {
 					case IR::StageInputKind::Parameter: {
-						const uint32_t mapped = input_info.pixel != nullptr
-						    ? Libs::Graphics::ShaderPixelParameterLocation(*input_info.pixel, active_params, input.location)
-						    : input.location;
+                        if(input.location<32u && pixel_plan.defaults[input.location])break;
+                        const uint32_t mapped=input_info.pixel && input.location<32u && pixel_plan.locations[input.location]?
+                            pixel_plan.locations[input.location]-1u:input.location;
 						in_param_field[input.location] = LocationField(mapped);
 						if (emitted_locations.insert(mapped).second) {
 							const bool flat = input.force_flat || (input_info.pixel != nullptr &&
@@ -370,7 +475,7 @@ struct Emitter {
 	}
 
 	// The guest lane id (0..63 when pair-packed, else the host simdgroup lane) of the half being emitted.
-	[[nodiscard]] std::string LaneIdExpr() const { return pair_ && half_ == 1 ? "(lane + 32u)" : "lane"; }
+	[[nodiscard]] std::string LaneIdExpr() const { return IsTessControl() ? "liid" : pair_ && half_ == 1 ? "(lane + 32u)" : "lane"; }
 
 	std::string Expr(Value value) {
 		if (value.IsEmpty()) {
@@ -425,6 +530,25 @@ struct Emitter {
 		}
 		return "ab.buffers[" + std::to_string(resource) + "]";
 	}
+
+    std::string BufferAtomicType(bool signed_word = false) const {
+        return std::string(device_coherence_ ? "coherent(device) " : "") +
+               (signed_word ? "device atomic_int*" : "device atomic_uint*");
+    }
+    std::string BufferWordLoad(const std::string& ptr, const std::string& index) const {
+        const auto word = ptr + "[" + index + "]";
+        return device_coherence_
+            ? "atomic_load_explicit((" + BufferAtomicType() + ")&" + word + ", memory_order_relaxed)"
+            : word;
+    }
+    std::string BufferWordStore(const std::string& ptr, const std::string& index,
+                                const std::string& value) const {
+        const auto word = ptr + "[" + index + "]";
+        return device_coherence_
+            ? "atomic_store_explicit((" + BufferAtomicType() + ")&" + word + ", " + value +
+              ", memory_order_relaxed)"
+            : word + " = " + value;
+    }
 
 	// Descriptor formats whose raw dwords are stored/loaded unchanged (32-bit channels, any channel count).
 	static bool IsRaw32BitFormat(Prospero::BufferFormat f) {
@@ -594,6 +718,15 @@ struct Emitter {
 		return value;
 	}
 
+	// Metal applies a texel offset at the sampled mip, after LOD selection.
+	std::string SampleOffset(const Inst& address, const IR::MemoryInfo& mem,
+	                         const SampleLayout& layout, uint32_t spatial) {
+		if (layout.offset < 0) return {};
+		const auto packed = AddressU32(address, mem, static_cast<uint32_t>(layout.offset));
+		const char* channels = spatial == 1 ? ".x" : spatial == 2 ? ".xy" : "";
+		return ", kyty_texel_offset(" + packed + ")" + channels;
+	}
+
 	std::string AddressF32(const Inst& address, const IR::MemoryInfo& mem, uint32_t component) {
 		const auto layout = Decoder::ImageAddressComponentLayout(mem.image_sample_flags, component);
 		const std::string raw = AddressU32(address, mem, component);
@@ -734,6 +867,14 @@ struct Emitter {
 		if ((packed & (1u << 20u)) != 0u && program.stage != ShaderType::Vertex) {
 			index = "(" + index + " + (" + LaneIdExpr() + " & 63u))";
 		}
+        if (stride != 0 && (packed & (1u << 14u)) != 0) {
+            const uint32_t shift = ((packed >> 16u) & 3u) + 3u;
+            const uint32_t indices = 1u << shift;
+            const std::string offset = "(" + Expr(inst.Arg(2)) + " + " + U32Literal(mem.offset + extra) + ")";
+            return "(((((" + index + " >> " + U32Literal(shift) + ") * " + U32Literal(stride) +
+                ") + (" + offset + " & ~3u)) * " + U32Literal(indices) + ") + ((" + index +
+                " & " + U32Literal(indices-1) + ") << 2u) + (" + offset + " & 3u) + " + Expr(inst.Arg(3)) + ")";
+        }
 		std::string expr;
 		if (stride != 0) {
 			expr = "(" + index + " * " + U32Literal(stride) + ") + ";
@@ -893,6 +1034,13 @@ struct Emitter {
 		return declared != 0 ? declared : 8192u;
 	}
 
+	[[nodiscard]] bool UsesDeviceLds() const {
+		const auto* cs = input_info.compute;
+		return program.stage == ShaderType::Compute && cs != nullptr &&
+		       cs->metal_threadgroup_limit_dwords != 0 &&
+		       LdsDwords() > cs->metal_threadgroup_limit_dwords && UsesLds();
+	}
+
 	[[nodiscard]] bool UsesLds() const {
 		for (const auto& info: program.memory_info) {
 			if (info.kind == IR::ResourceKind::Lds || (info.kind == IR::ResourceKind::Gds && !GdsMem(info))) {
@@ -941,10 +1089,15 @@ struct Emitter {
 		const auto kind = static_cast<IR::StageInputKind>(*kind_value);
 		const auto comp = *comp_value;
 		switch (kind) {
-			case IR::StageInputKind::VertexIndex: EmitAssignment(inst, "vid"); return;
-			case IR::StageInputKind::InstanceIndex: EmitAssignment(inst, "iid"); return;
-			case IR::StageInputKind::InvocationId: EmitAssignment(inst, "0u"); return;
+			case IR::StageInputKind::VertexIndex: if(tess_layout && !IsTessLocal()){Unsupported(inst,"vertex index outside LS");return;} EmitAssignment(inst, "vid"); return;
+			case IR::StageInputKind::InstanceIndex: if(tess_layout && !IsTessLocal()){Unsupported(inst,"instance index outside LS");return;} EmitAssignment(inst, "iid"); return;
+            case IR::StageInputKind::InvocationId:
+                EmitAssignment(inst, IsTessControl()?"liid":"0u"); return;
+            case IR::StageInputKind::TessCoord:
+                if(!IsTessEval() || comp>(input_info.vertex->tess.domain==1?2u:1u)) { Unsupported(inst,"unsupported tessellation coordinate"); return; }
+                EmitAssignment(inst,std::string("as_type<uint>(tess_uv.")+ComponentName(comp)+")");return;
 			case IR::StageInputKind::PrimitiveId:
+                if(tess_layout) { EmitAssignment(inst,"tess_patch");return; }
 				if (!prim_id_field.empty()) {
 					EmitAssignment(inst, "in." + prim_id_field);
 				} else {
@@ -1023,7 +1176,7 @@ struct Emitter {
 		}
 		const auto attr = *attr_value;
 		const auto chan = *chan_value;
-		if (program.stage == ShaderType::Vertex && input_info.vertex != nullptr &&
+		if ((program.stage == ShaderType::Vertex || IsTessLocal()) && input_info.vertex != nullptr &&
 		    attr < 27u && attr < static_cast<uint32_t>(input_info.vertex->resources_num) &&
 		    program.info.buffers.size() <= 32u) {
 			const auto& vertex = *input_info.vertex;
@@ -1061,6 +1214,10 @@ struct Emitter {
 			EmitAssignment(inst, "0u");
 			return;
 		}
+        if(attr<32u && pixel_plan.defaults[attr]) {
+            EmitAssignment(inst,U32Literal(NativePixelDefaultBits(pixel_plan.defaults[attr]-1u,chan)));
+            return;
+        }
 		const auto it = in_param_field.find(attr);
 		if (it == in_param_field.end()) {
 			unsupported.push_back("pixel parameter input location " + std::to_string(attr));
@@ -1073,7 +1230,7 @@ struct Emitter {
 
 	// Match the SPIR-V backend: a VM export updates whether this pixel survives.
 	bool TracksPixelValidMask() const {
-		return program.stage == ShaderType::Pixel &&
+		return !early_z_ && program.stage == ShaderType::Pixel &&
 		       std::ranges::any_of(program.export_info, [](const auto& exp) { return exp.vm; });
 	}
 
@@ -1083,7 +1240,7 @@ struct Emitter {
 
 	void EmitSetAttribute(const Inst& inst) {
 		const auto& exp = program.export_info.at(inst.Flags<IR::ExportFlags>().index);
-		if (program.stage == ShaderType::Pixel && exp.vm) {
+		if (!early_z_ && program.stage == ShaderType::Pixel && exp.vm) {
 			body << "\t\tkyty_pixel_valid = " << Expr(inst.Arg(1)) << ";\n";
 		}
 		if (exp.kind == IR::ExportTargetKind::Null || exp.en == 0u) {
@@ -1110,7 +1267,10 @@ struct Emitter {
 				}
 				field = position_field;
 				break;
-			case IR::ExportTargetKind::Parameter: {
+            case IR::ExportTargetKind::Parameter: {
+                // This location was reserved as an alias of another export.
+                // The PS does not read its original value in this permutation.
+                if(exp.index<32u && vertex_aliases[exp.index])return;
 				const auto it = out_param_field.find(exp.index);
 				if (it != out_param_field.end()) {
 					field = it->second;
@@ -1205,6 +1365,9 @@ struct Emitter {
 			}
 			body << ";\n";
 		}
+        if(exp.kind==IR::ExportTargetKind::Parameter)
+            for(uint32_t i=0;i<32;++i)if(vertex_aliases[i]==exp.index+1u)
+                body << "\t\t\tout." << LocationField(i) << " = out." << field << ";\n";
 		if (alpha_remap && integer == 0) {
 			body << "\t\t\tout.color1 = float4(out." << field << ".w);\n";
 		}
@@ -1346,6 +1509,27 @@ struct Emitter {
 	}
 
 	void EmitWave(const Inst& inst) {
+        if(tess_layout) {
+            if(IsTessControl() && tess_layout->subgroup_control_prefix) {
+                if(inst.GetOpcode()==ValueOpcode::Ballot) {
+                    EmitAssignment(inst,"kyty_ballot("+Expr(inst.Arg(0))+")");return;
+                }
+                if(inst.GetOpcode()==ValueOpcode::WriteLane) {
+                    EmitAssignment(inst,"(liid == "+Expr(inst.Arg(2))+" ? "+Expr(inst.Arg(1))+" : "+Expr(inst.Arg(0))+")");return;
+                }
+            }
+            // The local stage represents one independent input control point.
+            // Only the validated register-index waterfall is scalarized: the
+            // selected value is the current lane's own index and "any lanes
+            // remain" becomes the current lane's predicate.
+            if((IsTessLocal() || IsTessControl()) && inst.GetOpcode()==ValueOpcode::ReadFirstLane) {
+                EmitAssignment(inst,Expr(inst.Arg(0)));return;
+            }
+            if((IsTessLocal() || IsTessControl()) && inst.GetOpcode()==ValueOpcode::Ballot) {
+                EmitAssignment(inst,"uint4(uint("+Expr(inst.Arg(0))+"),0u,0u,0u)");return;
+            }
+            Unsupported(inst,"cross-lane operation in experimental patch ABI");return;
+        }
 		// Vertex functions support ballot/shuffle, but not the lane-index
 		// parameter used by the other wave operations below.
 		if (program.stage == ShaderType::Vertex &&
@@ -1495,6 +1679,14 @@ struct Emitter {
 			fail(reason);
 			return;
 		}
+        // A null guest descriptor is not a missing live texture. The binder
+        // supplies a type-compatible inert argument; the result is zero,
+        // independent of the sampler's border mode and coordinate.
+        const auto assign_read=[&](std::string expr) {
+            if(tess_layout) expr="((sizes["+std::to_string(TessNullImageMaskBase+resource/32u)+"] & "+
+                U32Literal(1u<<(resource%32u))+") != 0u ? uint4(0u) : "+expr+")";
+            EmitAssignment(inst,expr);
+        };
 		const bool storage = image.resource_class == IR::ImageResourceClass::Storage;
 		const std::string tex = "ab.image_" + std::to_string(resource);
 		const auto dim = DimensionInfo(image.dimension);
@@ -1507,6 +1699,7 @@ struct Emitter {
 		switch (op) {
 			case IR::ValueOpcode::ImageSampleRaw: {
 				const auto layout = LayoutOf(mem);
+				const auto offset = SampleOffset(*address, mem, layout, dim.spatial);
 				if (image.cube) {
 					if (dim.components < 2u || dim.components > 3u || dim.spatial != 2u || (mem.image_sample_flags & Decoder::ImageSampleFlagDerivative) != 0u ||
 					    layout.dref >= 0) {
@@ -1531,14 +1724,14 @@ struct Emitter {
 					if (lod_flag_c || level_zero_c || program.stage != ShaderType::Pixel) {
 						const std::string lod = (lod_flag_c && layout.lod >= 0)
 						                            ? AddressF32(*address, mem, static_cast<uint32_t>(layout.lod)) : "0.0f";
-						call = tex + ".sample(" + sampler + ", " + c3 + ".xy, " + face + ", level(" + lod + "))";
+						call = tex + ".sample(" + sampler + ", " + c3 + ".xy, " + face + ", level(" + lod + ")" + offset + ")";
 					} else if (layout.bias >= 0) {
 						call = tex + ".sample(" + sampler + ", " + c3 + ".xy, " + face + ", bias(" +
-						       AddressF32(*address, mem, static_cast<uint32_t>(layout.bias)) + "))";
+						       AddressF32(*address, mem, static_cast<uint32_t>(layout.bias)) + ")" + offset + ")";
 					} else {
-						call = tex + ".sample(" + sampler + ", " + c3 + ".xy, " + face + ")";
+						call = tex + ".sample(" + sampler + ", " + c3 + ".xy, " + face + offset + ")";
 					}
-					EmitAssignment(inst, TexelBits(image, call, &mem));
+					assign_read(TexelBits(image, call, &mem));
 					return;
 				}
 				const auto sampler_slot = SamplerSlotOf(mem.sampler);
@@ -1574,26 +1767,26 @@ struct Emitter {
 					    CoordF32(*address, mem, static_cast<uint32_t>(layout.grad_y), spatial, false);
 					const std::string gradient = spatial == 3u ? "gradient3d" : "gradient2d";
 					call = tex + ".sample(" + sampler + ", " + coord + array_arg + ", " + gradient +
-					       "(" + dx + ", " + dy + "))";
+					       "(" + dx + ", " + dy + ")" + offset + ")";
 				} else if (explicit_lod) {
 					const std::string lod = (lod_flag && layout.lod >= 0)
 					                            ? AddressF32(*address, mem,
 					                                         static_cast<uint32_t>(layout.lod))
 					                            : "0.0f";
 					call = tex + ".sample(" + sampler + ", " + coord + array_arg + ", level(" +
-					       lod + "))";
+					       lod + ")" + offset + ")";
 				} else if (layout.bias >= 0) {
 					call = tex + ".sample(" + sampler + ", " + coord + array_arg + ", bias(" +
-					       AddressF32(*address, mem, static_cast<uint32_t>(layout.bias)) + "))";
+					       AddressF32(*address, mem, static_cast<uint32_t>(layout.bias)) + ")" + offset + ")";
 				} else {
-					call = tex + ".sample(" + sampler + ", " + coord + array_arg + ")";
+					call = tex + ".sample(" + sampler + ", " + coord + array_arg + offset + ")";
 				}
 				if (layout.dref >= 0) {
-					// Depth-compare sample: the depth is sampled as a float and compared with the reference (LESS_EQUAL,
-					// no percentage-closer filtering).
-					call = "kyty_sample_cmp(" + call + ", " + AddressF32(*address, mem, static_cast<uint32_t>(layout.dref)) + ")";
+					// Float texture views use the guest comparison function after sampling.
+					call = "kyty_depth_compare((" + call + ").xxxx, " + AddressF32(*address, mem, static_cast<uint32_t>(layout.dref)) +
+					       ", sizes[" + std::to_string(SamplerCompareBase + *sampler_slot) + "])";
 				}
-				EmitAssignment(inst, TexelBits(image, call, &mem));
+				assign_read(TexelBits(image, call, &mem));
 				return;
 			}
 			case IR::ValueOpcode::ImageGatherRaw: {
@@ -1627,14 +1820,26 @@ struct Emitter {
 				                   std::to_string(*sampler_slot) + "], " + coord + array_arg +
 				                   ", int2(0), component::" + component + ")";
 				if ((mem.image_sample_flags & Decoder::ImageSampleFlagCompare) != 0u && layout.dref >= 0) {
-					// Depth-compare gather: compare the reference with each gathered texel (LESS_EQUAL).
-					call = "kyty_gather_cmp(" + call + ", " + AddressF32(*address, mem, static_cast<uint32_t>(layout.dref)) + ")";
+					// Depth-compare gather: compare the reference with each gathered texel using the guest sampler.
+					call = "kyty_depth_compare(" + call + ", " + AddressF32(*address, mem, static_cast<uint32_t>(layout.dref)) +
+					       ", sizes[" + std::to_string(SamplerCompareBase + *sampler_slot) + "])";
 				}
-				EmitAssignment(inst, TexelBits(image, call, &mem));
+				assign_read(TexelBits(image, call, &mem));
 				return;
 			}
 			case IR::ValueOpcode::ImageRead: {
-				const uint32_t spatial = dim.spatial;
+				// ImageRead carries the guest EXEC predicate. Match SPIR-V's
+                // zero-valued inactive read without accessing its coordinates.
+                const auto assign_load = [&](std::string value) {
+                    const char* enabled = std::getenv("KYTY_MSL_PREDICATED_IMAGE_READ");
+                    if (!tess_layout && enabled && std::strcmp(enabled, "1") == 0) {
+                        const auto exec = inst.Arg(2).Resolve();
+                        if (!exec.IsImmediate()) value = "(" + Expr(inst.Arg(2)) + " ? " + value + " : uint4(0u))";
+                        else if (!exec.U1()) value = "uint4(0u)";
+                    }
+                    assign_read(value);
+                };
+                const uint32_t spatial = dim.spatial;
 				const bool arrayed     = dim.components > dim.spatial;
 				const std::string coord = CoordU32(*address, mem, spatial);
 				const std::string array_arg =
@@ -1642,14 +1847,14 @@ struct Emitter {
 				if (dim.msaa) {
 					const std::string sample =
 					    AddressU32(*address, mem, static_cast<uint32_t>(dim.components));
-					EmitAssignment(inst, TexelBits(image, tex + ".read(" + coord + array_arg + ", " +
+					assign_load(TexelBits(image, tex + ".read(" + coord + array_arg + ", " +
 					                                          sample + ")", &mem));
 					return;
 				}
 				const std::string lod =
-				    image.mip_mode == IR::ImageMipMode::Dynamic
+				    mem.image_has_mip && mem.image_address_components > dim.components
 				        ? AddressU32(*address, mem, static_cast<uint32_t>(dim.components)) : "0u";
-				EmitAssignment(inst, TexelBits(image,
+				assign_load(TexelBits(image,
 				                               tex + ".read(" + coord + array_arg + ", " + lod + ")", &mem));
 				return;
 			}
@@ -1668,7 +1873,20 @@ struct Emitter {
 				        ? AddressU32(*address, mem, static_cast<uint32_t>(dim.components)) : "0u";
 				const uint32_t mask = mem.dmask != 0u ? mem.dmask : 1u;
 				const auto bits = Expr(inst.Arg(2));
-				body << "\t\tif (" << Expr(inst.Arg(3)) << ") {\n";
+                // The guest may dispatch a padded final row or slab.
+                // A Metal write outside the actual texture view is invalid.
+                // Only suppress invalid coordinates, never clamp to an
+                // in-range texel or alter the guest EXEC condition.
+                const char* volume_bounds=std::getenv("KYTY_MSL_VOLUME_STORE_BOUNDS");
+                const bool guard_volume=dim.spatial==3u && !arrayed &&
+                    volume_bounds && std::strcmp(volume_bounds,"1")==0;
+                body << "\t\tif (" << Expr(inst.Arg(3));
+                if(guard_volume) {
+                    body << " && (" << lod << ") < " << tex << ".get_num_mip_levels()"
+                         << " && all(" << coord << " < uint3(" << tex << ".get_width(" << lod << "), "
+                         << tex << ".get_height(" << lod << "), " << tex << ".get_depth(" << lod << ")))";
+                }
+                body << ") {\n";
 				if (mem.data_bits == 16u) {
 					body << "\t\t\tconst uint4 kyty_store = kyty_d16_unpack(" << bits << ", " << mask << "u, "
 					     << (ImageIsFloatClass(image) ? "true" : "false") << ");\n";
@@ -1687,6 +1905,23 @@ struct Emitter {
 				     << ", " << coord << array_arg << ", " << lod << ");\n\t\t}\n";
 				return;
 			}
+            case IR::ValueOpcode::ImageQueryLod: {
+                const auto sampler_slot = SamplerSlotOf(mem.sampler);
+                // Metal's implicit LOD methods require fragment derivatives. Array layers
+                // do not participate in the LOD calculation. Cube faces use the guest's
+                // existing face-local coordinates, matching the sampled 2D-array view.
+                if (!sampler_slot || program.stage != ShaderType::Pixel || storage ||
+                    dim.msaa || dim.spatial < 2u) {
+                    fail("LOD query requires a sampled 2D/3D fragment image");
+                    return;
+                }
+                const std::string sampler = "ab.samplers[" + std::to_string(*sampler_slot) + "]";
+                const std::string coord = CoordF32(*address, mem, 0u, dim.spatial, image.cube);
+                EmitAssignment(inst, "uint4(as_type<uint>(" + tex + ".calculate_clamped_lod(" +
+                    sampler + ", " + coord + ")), as_type<uint>(" + tex +
+                    ".calculate_unclamped_lod(" + sampler + ", " + coord + ")), 0u, 0u)");
+                return;
+            }
 			case IR::ValueOpcode::ImageQueryDimensions: {
 				// Multisample views have no mip argument or mip count. Cube views on
 				// Metal have one array slice per face. Follow the guest resource's
@@ -1702,7 +1937,7 @@ struct Emitter {
 				} else if (dim.components > dim.spatial) {
 					depth_or_layers = "(uint)" + tex + ".get_array_size()";
 				}
-				EmitAssignment(inst, "uint4(" + width + ", " + height + ", " + depth_or_layers + ", " + mip_levels + ")");
+				assign_read("uint4(" + width + ", " + height + ", " + depth_or_layers + ", " + mip_levels + ")");
 				return;
 			}
 
@@ -1792,7 +2027,9 @@ struct Emitter {
 				if (program.stage == ShaderType::Compute) {
 					body << "\t\tif (++kyty_loop" << loop_id << " > " << MslLoopCap() << "u) { break; }\n";
 				} else {
-					body << "\t\tif (++kyty_loop" << loop_id << " > " << MslLoopCap() << "u) { return" << (HasOutInterface() ? " out" : "") << "; }\n";
+					body << "\t\tif (++kyty_loop" << loop_id << " > " << MslLoopCap() << "u) { "
+                        << TessLoopFaultStatement()
+                        << "return" << ReturnSuffix() << "; }\n";
 				}
 				if (!EmitStructuredRegion(index, UINT32_MAX, loops, seen, depth + 1, index)) return false;
 				body << "\t}\n";
@@ -1809,7 +2046,7 @@ struct Emitter {
 			}
 			if (term.kind == CFG::TerminatorKind::Return) {
 				EmitPixelDiscard();
-				body << "\t\treturn" << (HasOutInterface() ? " out" : "") << ";\n";
+				body << "\t\treturn" << ReturnSuffix() << ";\n";
 				return true;
 			}
 			if (term.kind == CFG::TerminatorKind::Branch) {
@@ -1888,7 +2125,8 @@ struct Emitter {
 	// One IR instruction for the whole wave: once per emulated half when pair-packed (the barrier once, it is a workgroup-wide
 	// operation; the whole-wave operations emit both halves' results while handling half 0).
 	void EmitWaveInstruction(const Inst& inst) {
-		if (!pair_ || inst.GetOpcode() == IR::ValueOpcode::Barrier) {
+		if (!pair_ || inst.GetOpcode() == IR::ValueOpcode::Barrier ||
+            inst.GetOpcode() == IR::ValueOpcode::Waitcnt) {
 			EmitInstruction(inst);
 			return;
 		}
@@ -1896,28 +2134,114 @@ struct Emitter {
 		half_ = 0;
 	}
 
+    void EmitTessAttribute(const Inst& inst) {
+        if(!tess_layout || !inst.Arg(0).IsImmediate()) { Unsupported(inst,"tessellation attribute outside explicit patch ABI");return; }
+        const auto kind=static_cast<IR::TessellationAttribute>(inst.Arg(0).U32());
+        const bool write=inst.GetOpcode()==IR::ValueOpcode::SetTessellationAttribute;
+        uint32_t bytes=0,base=0;
+        const char* buffer=nullptr;
+        switch(kind) {
+            case IR::TessellationAttribute::LocalOutput:
+                if(write && IsTessLocal()) { buffer="tess_local";bytes=tess_layout->local_stride; }break;
+            case IR::TessellationAttribute::ControlInput:
+                if(!write && IsTessControl()) { buffer="tess_local";bytes=tess_layout->local_stride*input_info.vertex->tess.input_control_points; }break;
+            case IR::TessellationAttribute::ControlOutput:
+                if(IsTessControl() && (write || PatchControlReadback())) { buffer="tess_control";bytes=input_info.vertex->tess.output_control_points*tess_layout->control_stride; }break;
+            case IR::TessellationAttribute::EvaluationInput:
+                if(!write && IsTessEval()) { buffer="tess_control";bytes=input_info.vertex->tess.output_control_points*tess_layout->control_stride; }break;
+            case IR::TessellationAttribute::PatchOutput:
+                if(write && IsTessControl()) { buffer="tess_aux";bytes=tess_layout->patch_bytes;base=tess_layout->patch_base; }break;
+            case IR::TessellationAttribute::Factor:
+                if(write && IsTessControl()) { buffer="tess_factors";bytes=input_info.vertex->tess.domain==1?16u:24u; }break;
+        }
+        if(!buffer || bytes==0u) { Unsupported(inst,"tessellation attribute kind/stage mismatch");return; }
+        const auto resolved_address=inst.Arg(1).Resolve();
+        if(resolved_address.IsImmediate()) {
+            const uint32_t rel=resolved_address.U32()-base;
+            if((rel&3u)!=0 || rel>=bytes) { Unsupported(inst,"patch address outside declared storage");return; }
+        } else if(IsTessEval()) {
+            Unsupported(inst,"dynamic evaluation address requires verified bounds");return;
+        }
+        const auto addr=Expr(inst.Arg(1));
+        const auto offset="("+addr+" - "+U32Literal(base)+")";
+        // A control shader that reads the other lanes' output is executed in
+        // two GPU-ordered phases. Phase zero runs the original code until
+        // its first active output read, producing all control records.
+        // Phase one replays the pure prefix, reads those records, and writes
+        // only factor/auxiliary results. Never race readers with writers.
+        const auto pred=Expr(inst.Arg(write?3u:2u));
+        std::string active=pred;
+        if(PatchControlReadback()) {
+            if(!write && kind==IR::TessellationAttribute::ControlOutput)
+                body << "\t\tif (tess_phase == 0u && " << pred << ") return;\n";
+            if(write)
+                active="("+pred+" && tess_phase == "+std::string(kind==IR::TessellationAttribute::ControlOutput?"0u":"1u")+")";
+        }
+        std::string bound="(("+offset+" & 3u) == 0u && "+offset+" < "+U32Literal(bytes)+")";
+        if(PatchControlReadback() && write) {
+            // Prove independent writers at runtime. Other control records
+            // belong to other invocations; factor/patch output belongs to CP0.
+            if(kind==IR::TessellationAttribute::ControlOutput)
+                bound="("+bound+" && "+offset+" / "+U32Literal(tess_layout->control_stride)+" == liid)";
+            else bound="("+bound+" && liid == 0u)";
+        }
+        const auto valid="("+active+" && "+bound+")";
+        const auto element=std::string(buffer)+"[ulong("+std::string(IsTessLocal()?"tess_vertex":"tess_patch")+") * "+U32Literal(bytes/4u)+" + ("+offset+" >> 2u)]";
+        if(!resolved_address.IsImmediate() || (PatchControlReadback() && write)) {
+            body << "\t\tif (" << active << " && !" << bound
+                 << ") atomic_fetch_or_explicit(tess_fault+tess_patch, " << U32Literal(1u<<static_cast<uint32_t>(kind)) << ", memory_order_relaxed);\n";
+        }
+        if(write) body << "\t\tif " << valid << " " << element << " = " << Expr(inst.Arg(2)) << ";\n";
+        else EmitAssignment(inst,"("+valid+" ? "+element+" : 0u)");
+    }
+
 	void EmitInstruction(const Inst& inst) {
+        if(tess_layout && inst.GetOpcode()==IR::ValueOpcode::LaneId) {
+            if(IsTessControl()) EmitAssignment(inst,"liid");
+            else Unsupported(inst,"wave lane outside patch control stage");
+            return;
+        }
+        if(tess_layout && inst.GetOpcode()==IR::ValueOpcode::Barrier) {
+            if(IsTessControl()) {
+                if(tess_layout->replay_dispatch_barriers)body << "\t\t// Synchronization lowered to ordered control replay dispatches.\n";
+                else body << "\t\tthreadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n";
+            }
+            else Unsupported(inst,"patch barrier outside control stage");
+            return;
+        }
+        if(inst.GetOpcode()==IR::ValueOpcode::GetTessellationAttribute || inst.GetOpcode()==IR::ValueOpcode::SetTessellationAttribute) {
+            EmitTessAttribute(inst);return;
+        }
 		switch (inst.GetOpcode()) {
 			case IR::ValueOpcode::Identity:
 				EmitAssignment(inst, Expr(inst.Arg(0)));
 				return;
-			case IR::ValueOpcode::GetUserData:
-				// Push data is bound at buffer(1); user SGPRs model that block.
-				EmitAssignment(inst, "pc_data.dwords[" +
-				                        std::to_string(IR::RegIndex(inst.Arg(0).ScalarRegister())) + "u]");
+			case IR::ValueOpcode::GetUserData: {
+				const uint32_t reg = IR::RegIndex(inst.Arg(0).ScalarRegister());
+				if (reg < program.user_data_base || reg - program.user_data_base >= IR::PushData::DwordCount) {
+					Unsupported(inst, "user SGPR outside stage user data");
+					EmitAssignment(inst, "0u");
+				} else {
+					EmitAssignment(inst, "pc_data.dwords[" + std::to_string(reg - program.user_data_base) + "u]");
+				}
 				return;
+			}
 			case IR::ValueOpcode::GetBuiltin: EmitBuiltin(inst); return;
 			case IR::ValueOpcode::GetAttribute: EmitGetAttribute(inst); return;
 			case IR::ValueOpcode::SetAttribute: EmitSetAttribute(inst); return;
-			case IR::ValueOpcode::ReadConst:
-				if (HasDescriptor(IR::DescriptorBindingKind::FlattenedSrt)) {
-					EmitAssignment(inst, "ab.flattened_srt[min(" + Expr(inst.Arg(1)) +
-					                        ", 255u)]");
-				} else {
+			case IR::ValueOpcode::ReadConst: {
+				const auto slot = ImmU32(inst.Arg(1).Resolve());
+				if (!HasDescriptor(IR::DescriptorBindingKind::FlattenedSrt)) {
 					Unsupported(inst, "SRT read without flattened SRT binding");
 					EmitAssignment(inst, "0u");
+				} else if (!slot || *slot >= program.srt_reads.size()) {
+					Unsupported(inst, "SRT read outside the flattened read table");
+					EmitAssignment(inst, "0u");
+				} else {
+					EmitAssignment(inst, "ab.flattened_srt[" + U32Literal(*slot) + "]");
 				}
 				return;
+			}
 			case IR::ValueOpcode::CompositeConstructU32x2:
 				EmitAssignment(inst, "uint2(" + Expr(inst.Arg(0)) + ", " + Expr(inst.Arg(1)) + ")");
 				return;
@@ -1960,6 +2284,31 @@ struct Emitter {
 			case IR::ValueOpcode::SwizzleU32:
 				EmitWave(inst);
 				return;
+            case IR::ValueOpcode::BvhIntersect: {
+                const auto* ray=inst.Arg(1).Resolve().TryInstruction();
+                if(const char* off=std::getenv("KYTY_METAL_DISABLE_RAYTRACING");off && std::string_view(off)=="1") {
+                    if(!ray || ray->NumArgs()<11){Unsupported(inst,"invalid disabled BVH ray");return;}
+                    // Diagnostic RT-off path: valid no-hit sentinels, not a
+                    // skipped dispatch or fabricated texture. Inactive lanes
+                    // remain zero. Game shaders still run the rest of the pass.
+                    EmitAssignment(inst,"("+Expr(inst.Arg(2))+" ? (("+Expr(ray->Arg(0))+
+                        " & 7u) < 4u ? uint4(0x7f800000u,0x3f800000u,~0u,0u) : uint4(~0u)) : uint4(0u))");
+                    return;
+                }
+                if(!HasDescriptor(IR::DescriptorBindingKind::BdaPagetable) ||
+                   !ray || ray->GetOpcode()!=IR::ValueOpcode::MakeImageAddress || ray->NumArgs()<11) {
+                    Unsupported(inst,"BVH intersection requires guest page table and eleven ray components");
+                    return;
+                }
+                const auto vec=[&](uint32_t first) {
+                    return "as_type<float3>(uint3("+Expr(ray->Arg(first))+", "+
+                        Expr(ray->Arg(first+1))+", "+Expr(ray->Arg(first+2))+"))";
+                };
+                EmitAssignment(inst,"("+Expr(inst.Arg(2))+" ? kyty_bvh_intersect(ab.bda_root, "+
+                    Expr(inst.Arg(0))+", "+Expr(ray->Arg(0))+", as_type<float>("+Expr(ray->Arg(1))+"), "+
+                    vec(2)+", "+vec(5)+", "+vec(8)+") : uint4(0u))");
+                return;
+            }
 			case IR::ValueOpcode::ImageSampleRaw:
 			case IR::ValueOpcode::ImageGatherRaw:
 			case IR::ValueOpcode::ImageRead:
@@ -2082,6 +2431,19 @@ struct Emitter {
 			case IR::ValueOpcode::ReadConstBuffer: {
 				const auto& mem = Mem(inst);
 				if (mem.planning_only) return;
+                if (mem.kind == IR::ResourceKind::IndirectBuffer) {
+                    const auto* handle = inst.Arg(0).ResolveInstruction();
+                    if (!handle || handle->NumArgs() != 4 || !HasDescriptor(IR::DescriptorBindingKind::BdaPagetable)) {
+                        Unsupported(inst, "indirect scalar buffer has no guest address table");
+                        EmitAssignment(inst, "0u");
+                        return;
+                    }
+                    EmitAssignment(inst, "kyty_load_scalar_buffer(ab.bda_root, uint4(" +
+                        Expr(handle->Arg(0)) + ", " + Expr(handle->Arg(1)) + ", " +
+                        Expr(handle->Arg(2)) + ", " + Expr(handle->Arg(3)) + "), ulong(" +
+                        Expr(inst.Arg(1)) + " & ~3u) + " + std::to_string(mem.offset & ~3u) + "ul)");
+                    return;
+                }
 				const auto ptr  = BufferPtr(mem.resource);
 				if (!ptr) {
 					Unsupported(inst, "SRT buffer resource is not bound");
@@ -2091,8 +2453,8 @@ struct Emitter {
 				// Robust access like LoadBuffer: an out-of-range dword reads 0 instead of touching memory
 				// past the bound buffer (the index is data-dependent, e.g. a 16-bit table lookup).
 				const std::string idx = "((" + Expr(inst.Arg(1)) + " >> 2) + " + U32Literal(mem.offset >> 2) + ")";
-				EmitAssignment(inst, "(" + idx + " < (sizes[" + std::to_string(mem.resource) + "] >> 2) ? " + *ptr +
-				                        "[" + idx + "] : 0u)");
+				EmitAssignment(inst, "(" + idx + " < (sizes[" + std::to_string(mem.resource) + "] >> 2) ? " +
+                                    BufferWordLoad(*ptr, idx) + " : 0u)");
 				return;
 			}
 			case IR::ValueOpcode::LoadAddressU8:
@@ -2142,9 +2504,30 @@ struct Emitter {
 			case IR::ValueOpcode::LoadBufferU32x4: {
 				const auto& mem = Mem(inst);
 				const auto  ptr = BufferPtr(mem.resource);
-				if (!ptr || mem.kind != IR::ResourceKind::Buffer ||
-				    !BufferAddressable(mem.resource)) {
-					Unsupported(inst, "swizzled buffer load");
+                if (mem.kind == IR::ResourceKind::IndirectBuffer && !mem.formatted && !mem.typed) {
+                    const auto* handle = inst.Arg(0).ResolveInstruction();
+                    if (!handle || handle->NumArgs() != 4 || !HasDescriptor(IR::DescriptorBindingKind::BdaPagetable)) {
+                        Unsupported(inst,"indirect raw buffer has no guest address table");
+                        return;
+                    }
+                    const uint32_t count = IR::BufferComponentCount(inst.GetOpcode());
+                    const std::string desc = "uint4(" + Expr(handle->Arg(0)) + ", " + Expr(handle->Arg(1)) + ", " +
+                        Expr(handle->Arg(2)) + ", " + Expr(handle->Arg(3)) + ")";
+                    const std::string args = desc + ", " + Expr(inst.Arg(1)) + ", " + Expr(inst.Arg(2)) + ", " +
+                        Expr(inst.Arg(3)) + ", " + LaneIdExpr() + ", ";
+                    std::string result = count == 1 ? "" : "uint" + std::to_string(count) + "(";
+                    for (uint32_t i=0; i<count; ++i) {
+                        if (i) result += ", ";
+                        result += "(" + Expr(inst.Arg(inst.NumArgs()-1)) + " ? kyty_load_indirect_buffer(ab.bda_root, " + args +
+                            U32Literal(mem.offset + i*4u) + ") : 0u)";
+                    }
+                    if (count > 1) result += ")";
+                    EmitAssignment(inst,result);
+                    return;
+                }
+                if (!ptr || mem.kind != IR::ResourceKind::Buffer ||
+                    (!BufferAddressable(mem.resource) && mem.formatted)) {
+                    Unsupported(inst, "unsupported raw/formatted buffer layout");
 					EmitAssignment(inst, "0");
 					return;
 				}
@@ -2191,12 +2574,22 @@ struct Emitter {
 				const uint32_t count = inst.GetOpcode() == ValueOpcode::LoadBufferU32 ? 1u
 				    : inst.GetOpcode() == ValueOpcode::LoadBufferU32x2 ? 2u
 				    : inst.GetOpcode() == ValueOpcode::LoadBufferU32x3 ? 3u : 4u;
+                if(vector_raw_reads_ && CanVectorRawRead(inst)) {
+                    EmitAssignment(inst,"kyty_read_words"+std::to_string(count)+"("+*ptr+", "+d+", "+n+", "+Expr(inst.Arg(inst.NumArgs()-1))+")");
+                    return;
+                }
 				std::string result = count == 1 ? "" : "uint" + std::to_string(count) + "(";
 				for (uint32_t i = 0; i < count; ++i) {
 					if (i != 0) result += ", ";
 					const auto component = std::to_string(i) + "u";
+                    if ((packed & (1u << 14u)) && (packed & 0x3fffu)) {
+                        const auto index = "(" + BufferByte(inst,mem,packed,i*4u) + " >> 2u)";
+                        result += "(" + Expr(inst.Arg(inst.NumArgs()-1)) + " && " + index + " < " + n +
+                            " ? " + BufferWordLoad(*ptr, index) + " : 0u)";
+                    } else {
 					result += "(" + Expr(inst.Arg(inst.NumArgs() - 1)) + " && " + d + " < " + n + " && " + component + " < " + n + " - " + d +
-					          " ? " + *ptr + "[" + d + " + " + component + "] : 0u)";
+					          " ? " + BufferWordLoad(*ptr, d + " + " + component) + " : 0u)";
+                    }
 				}
 				if (count > 1) result += ")";
 				EmitAssignment(inst, result);
@@ -2221,9 +2614,18 @@ struct Emitter {
 				// desired at NumArgs-3, comparator at NumArgs-2), condition last.
 				const auto& mem = Mem(inst);
 				const auto  ptr = BufferPtr(mem.resource);
-				if (!ptr || mem.kind != IR::ResourceKind::Buffer || !BufferAddressable(mem.resource) ||
-				    mem.formatted) {
-					Unsupported(inst, "buffer atomic");
+                // Raw DWORD atomics use the same per-element stride swizzle as
+                // raw loads. BufferDword already computes the exact address;
+                // formatted or dynamically selected descriptors still require
+                // separate lowering and must not be silently accepted.
+                if (!ptr || mem.kind != IR::ResourceKind::Buffer || mem.resource >= program.info.buffers.size() ||
+                    mem.formatted || mem.typed) {
+                    const auto packed = mem.resource < program.info.buffers.size() ?
+                        program.info.buffers[mem.resource].packed_stride : 0u;
+                    const auto reason = "buffer atomic kind=" + std::to_string(static_cast<uint32_t>(mem.kind)) +
+                        " resource=" + std::to_string(mem.resource) + " stride=" + std::to_string(packed) +
+                        " formatted=" + std::to_string(mem.formatted) + " typed=" + std::to_string(mem.typed);
+                    Unsupported(inst, reason.c_str());
 					return;
 				}
 				const auto op = inst.GetOpcode();
@@ -2238,15 +2640,15 @@ struct Emitter {
 					const std::string desired    = Expr(inst.Arg(inst.NumArgs() - 3));
 					const std::string comparator = Expr(inst.Arg(inst.NumArgs() - 2));
 					body << "\t\t\t{\n\t\t\t\tuint kyty_exp = " << comparator << ";\n"
-					     << "\t\t\t\tatomic_compare_exchange_weak_explicit((device atomic_uint*)" << elem
-					     << ", &kyty_exp, " << desired << ", memory_order_relaxed, memory_order_relaxed);\n"
+                         << "\t\t\t\twhile (!atomic_compare_exchange_weak_explicit((" << BufferAtomicType() << ")" << elem
+                         << ", &kyty_exp, " << desired << ", memory_order_relaxed, memory_order_relaxed) && kyty_exp == " << comparator << ") {}\n"
 					     << "\t\t\t\t" << Name(inst) << " = kyty_exp;\n\t\t\t}\n";
 				} else if (op == IR::ValueOpcode::BufferAtomicFMin32 || op == IR::ValueOpcode::BufferAtomicFMax32) {
 					// Compare float encodings as integers to preserve NaNs and signed zero
 					// with Metal fast math enabled. Like the SPIR-V path, unordered or
 					// equal operands keep the existing value.
 					const char comparison = op == IR::ValueOpcode::BufferAtomicFMax32 ? '>' : '<';
-					body << "\t\t\tdevice atomic_uint* atomic_word = (device atomic_uint*)" << elem << ";\n"
+					body << "\t\t\t" << BufferAtomicType() << " atomic_word = (" << BufferAtomicType() << ")" << elem << ";\n"
 					     << "\t\t\tconst uint operand = " << Expr(inst.Arg(inst.NumArgs() - 2)) << ";\n"
 					     << "\t\t\tconst uint operand_key = operand ^ ((operand >> 31u) != 0u ? 0xffffffffu : 0x80000000u);\n"
 					     << "\t\t\tuint old = atomic_load_explicit(atomic_word, memory_order_relaxed);\n"
@@ -2272,7 +2674,7 @@ struct Emitter {
 						case IR::ValueOpcode::BufferAtomicSMax32: fn = "atomic_fetch_max_explicit"; break;
 						default: break;
 					}
-					const std::string ptr_type = signed_op ? "device atomic_int*" : "device atomic_uint*";
+					const std::string ptr_type = BufferAtomicType(signed_op);
 					const std::string arg = signed_op ? "(int)" + value : value;
 					body << "\t\t\t" << Name(inst) << " = " << (signed_op ? "as_type<uint>(" : "(") << fn << "((" << ptr_type
 					     << ")" << elem << ", " << arg << ", memory_order_relaxed));\n";
@@ -2321,11 +2723,37 @@ struct Emitter {
 						    "), as_type<float>(" + value + "." + ComponentName(i * 2 + 1) + ")))";
 					} else if (count > 1) component += "." + std::string(ComponentName(i));
 					body << "\t\t\tif (" << d << " < " << n << " && " << i << "u < " << n << " - " << d << ") "
-					     << *ptr << "[" << d << " + " << i << "u] = " << component << ";\n";
+					     << BufferWordStore(*ptr, d + " + " + std::to_string(i) + "u", component) << ";\n";
 				}
 				body << "\t\t}\n";
 				return;
 			}
+            case IR::ValueOpcode::SharedAtomicFMin32:
+            case IR::ValueOpcode::SharedAtomicFMax32: {
+                const auto& mem = Mem(inst);
+                const bool compute = program.stage == ShaderType::Compute;
+                const bool gds = GdsMem(mem);
+                const std::string d = "(" + LdsByte(inst,mem) + " >> 2)";
+                const std::string slot = gds ? "ab.gds[" + d + "]" : "kyty_lds[" + d + "]";
+                const std::string space = gds || UsesDeviceLds() ? "device" : "threadgroup";
+                const std::string data = Expr(inst.Arg(1)), compare = Expr(inst.Arg(2));
+                const std::string limit = std::to_string(gds ? kMslGdsDwords : LdsDwords()) + "u";
+                const bool maximum = inst.GetOpcode() == IR::ValueOpcode::SharedAtomicFMax32;
+                const std::string predicate = maximum ? "kyty_f32_ordered_less(kyty_old, " + compare + ")" :
+                    "kyty_f32_ordered_less(" + compare + ", kyty_old)";
+                body << "\t\tif (" << Expr(inst.Arg(3)) << " && " << d << " < " << limit << ") {\n";
+                if (compute) {
+                    body << "\t\t\t" << space << " atomic_uint* kyty_p = (" << space << " atomic_uint*)&" << slot << ";\n"
+                         << "\t\t\tuint kyty_old = atomic_load_explicit(kyty_p, memory_order_relaxed);\n"
+                         << "\t\t\twhile (" << predicate << " && !atomic_compare_exchange_weak_explicit(kyty_p, &kyty_old, " << data
+                         << ", memory_order_relaxed, memory_order_relaxed)) {}\n";
+                } else {
+                    body << "\t\t\tuint kyty_old = " << slot << ";\n"
+                         << "\t\t\tif (" << predicate << ") " << slot << " = " << data << ";\n";
+                }
+                body << "\t\t}\n";
+                return;
+            }
 			case IR::ValueOpcode::SharedAtomicSwap32:
 			case IR::ValueOpcode::SharedAtomicIAdd32:
 			case IR::ValueOpcode::SharedAtomicISub32:
@@ -2537,6 +2965,7 @@ void Emitter::EmitAlu(const Inst& inst) {
 		case IR::ValueOpcode::ISub32: EmitAssignment(inst, Binary(inst, "-")); return;
 		case IR::ValueOpcode::IMul32: EmitAssignment(inst, Binary(inst, "*")); return;
 		case IR::ValueOpcode::UDiv32: EmitAssignment(inst, Binary(inst, "/")); return;
+		case IR::ValueOpcode::BitwiseAnd64:
 		case IR::ValueOpcode::BitwiseAnd32: EmitAssignment(inst, Binary(inst, "&")); return;
 		case IR::ValueOpcode::BitwiseOr32: EmitAssignment(inst, Binary(inst, "|")); return;
 		case IR::ValueOpcode::BitwiseXor32: EmitAssignment(inst, Binary(inst, "^")); return;
@@ -2585,6 +3014,8 @@ void Emitter::EmitAlu(const Inst& inst) {
 		case IR::ValueOpcode::LogicalNot: EmitAssignment(inst, "(!" + Expr(inst.Arg(0)) + ")"); return;
 		case IR::ValueOpcode::IEqual32: EmitAssignment(inst, Binary(inst, "==")); return;
 		case IR::ValueOpcode::INotEqual32: EmitAssignment(inst, Binary(inst, "!=")); return;
+        case IR::ValueOpcode::IEqual64: EmitAssignment(inst, Binary(inst, "==")); return;
+        case IR::ValueOpcode::INotEqual64: EmitAssignment(inst, Binary(inst, "!=")); return;
 		case IR::ValueOpcode::ULessThan32: EmitAssignment(inst, Binary(inst, "<")); return;
 		case IR::ValueOpcode::ULessThanEqual32: EmitAssignment(inst, Binary(inst, "<=")); return;
 		case IR::ValueOpcode::UGreaterThan32: EmitAssignment(inst, Binary(inst, ">")); return;
@@ -2662,7 +3093,9 @@ void Emitter::EmitAlu(const Inst& inst) {
 			                        ") || " + Expr(inst.Arg(0)) + " != " + Expr(inst.Arg(1)) + ")");
 			return;
 		case IR::ValueOpcode::FPUnordEqual32:
-			EmitAssignment(inst, "(" + Expr(inst.Arg(0)) + " == " + Expr(inst.Arg(1)) + ")");
+            // Unordered equal includes either NaN (RDNA V_CMP_NLG).
+            EmitAssignment(inst, "(isnan(" + Expr(inst.Arg(0)) + ") || isnan(" + Expr(inst.Arg(1)) +
+                                    ") || " + Expr(inst.Arg(0)) + " == " + Expr(inst.Arg(1)) + ")");
 			return;
 		case IR::ValueOpcode::FPUnordLessThan32:
 			EmitAssignment(inst, "(isnan(" + Expr(inst.Arg(0)) + ") || isnan(" + Expr(inst.Arg(1)) +
@@ -2680,6 +3113,12 @@ void Emitter::EmitAlu(const Inst& inst) {
 			EmitAssignment(inst, "(isnan(" + Expr(inst.Arg(0)) + ") || isnan(" + Expr(inst.Arg(1)) +
 			                        ") || " + Expr(inst.Arg(0)) + " >= " + Expr(inst.Arg(1)) + ")");
 			return;
+        case IR::ValueOpcode::Waitcnt:
+            if (device_coherence_ && inst.Flags<IR::WaitcntFlags>().metal_device_fence) {
+                body << "\t\tatomic_thread_fence(mem_flags::mem_device, "
+                        "memory_order_seq_cst, thread_scope_device);\n";
+            }
+            return;
 		case IR::ValueOpcode::Barrier:
 			if (program.stage == ShaderType::Compute) {
 				body << "\t\tthreadgroup_barrier(mem_flags::mem_threadgroup | "
@@ -2689,7 +3128,11 @@ void Emitter::EmitAlu(const Inst& inst) {
 			}
 			return;
 		case IR::ValueOpcode::FPOrdEqual32: EmitAssignment(inst, Binary(inst, "==")); return;
-		case IR::ValueOpcode::FPOrdNotEqual32: EmitAssignment(inst, Binary(inst, "!=")); return;
+		case IR::ValueOpcode::FPOrdNotEqual32:
+            // Unlike C/MSL !=, ordered not-equal excludes both NaN operands.
+            EmitAssignment(inst, "(!isnan(" + Expr(inst.Arg(0)) + ") && !isnan(" + Expr(inst.Arg(1)) +
+                                    ") && " + Expr(inst.Arg(0)) + " != " + Expr(inst.Arg(1)) + ")");
+            return;
 		case IR::ValueOpcode::FPOrdLessThan32: EmitAssignment(inst, Binary(inst, "<")); return;
 		case IR::ValueOpcode::FPOrdGreaterThan32: EmitAssignment(inst, Binary(inst, ">")); return;
 		case IR::ValueOpcode::FPOrdLessThanEqual32: EmitAssignment(inst, Binary(inst, "<=")); return;
@@ -2714,8 +3157,20 @@ void Emitter::EmitAlu(const Inst& inst) {
 		case IR::ValueOpcode::FPRoundEven32:
 			EmitAssignment(inst, "rint(" + Expr(inst.Arg(0)) + ")");
 			return;
-		case IR::ValueOpcode::FPSin: EmitAssignment(inst, "sin(" + Expr(inst.Arg(0)) + ")"); return;
-		case IR::ValueOpcode::FPCos: EmitAssignment(inst, "cos(" + Expr(inst.Arg(0)) + ")"); return;
+		case IR::ValueOpcode::FPSin:
+		case IR::ValueOpcode::FPCos: {
+			// RDNA measures angles in turns. Reduce before doubling so large finite
+			// inputs remain integral turns and small negative phases keep their precision.
+			const auto x = Expr(inst.Arg(0));
+			const auto phase = "((" + x + " - trunc(" + x + ")) * 2.0f)";
+			if (inst.GetOpcode() == IR::ValueOpcode::FPSin) {
+				EmitAssignment(inst, "((as_type<uint>(" + x + ") & 0x7fffffffu) == 0u ? " +
+				                     x + " : sinpi(" + phase + "))");
+			} else {
+				EmitAssignment(inst, "cospi(" + phase + ")");
+			}
+			return;
+		}
 		case IR::ValueOpcode::FPExp2: EmitAssignment(inst, "exp2(" + Ftz(Expr(inst.Arg(0))) + ")"); return;
 		case IR::ValueOpcode::FPLog2: EmitAssignment(inst, "log2(" + Ftz(Expr(inst.Arg(0))) + ")"); return;
 		case IR::ValueOpcode::FPAbs32: EmitAssignment(inst, "fabs(" + Expr(inst.Arg(0)) + ")"); return;
@@ -2743,6 +3198,15 @@ void Emitter::EmitAlu(const Inst& inst) {
 			EmitAssignment(inst, "kyty_double_minmax(" + Expr(inst.Arg(0)) + ", " + Expr(inst.Arg(1)) +
 			                         (inst.GetOpcode() == IR::ValueOpcode::FPMax64 ? ", true)" : ", false)"));
 			return;
+        case IR::ValueOpcode::FPTrunc64:
+            EmitAssignment(inst, "kyty_trunc_double(" + Expr(inst.Arg(0)) + ")");
+            return;
+        case IR::ValueOpcode::FPRecip64:
+            EmitAssignment(inst,"kyty_double_reciprocal(" + Expr(inst.Arg(0)) + ")");
+            return;
+        case IR::ValueOpcode::FPFma64:
+            EmitAssignment(inst,"kyty_double_fma(" + Expr(inst.Arg(0)) + ", " + Expr(inst.Arg(1)) + ", " + Expr(inst.Arg(2)) + ")");
+            return;
 		case IR::ValueOpcode::FPAdd64:
 			EmitAssignment(inst, "kyty_double_add(" + Expr(inst.Arg(0)) + ", " + Expr(inst.Arg(1)) + ")");
 			return;
@@ -2797,6 +3261,10 @@ void Emitter::EmitAlu(const Inst& inst) {
 				EmitAssignment(inst, "0u");
 				return;
 			}
+            if(*attr<32u && pixel_plan.defaults[*attr]) {
+                EmitAssignment(inst,U32Literal(NativePixelDefaultBits(pixel_plan.defaults[*attr]-1u,*chan)));
+                return;
+            }
 			const auto it = in_param_field.find(*attr);
 			if (it == in_param_field.end()) {
 				Unsupported(inst, "interpolation parameter location");
@@ -2843,13 +3311,91 @@ void Emitter::EmitAlu(const Inst& inst) {
 		EmitAssignment(inst, "0");
 		return;
 	}
-	if (IR::HasSideEffects(inst.GetOpcode())) {
+	if (inst.MayHaveSideEffects()) {
 		Unsupported(inst, "side effect not lowered");
 	}
 }
 
+// Generated dispatcher value scope reduction. A value may be local only if
+// ALL token uses are in one case and the first is a standalone unconditional
+// assignment that does not read its old value. Reject unfamiliar syntax.
+using DispatcherDecl=StructuredLocalDecl;
+static size_t ScopeDispatcherValues(std::string& code,
+    const std::vector<std::pair<size_t,size_t>>& ranges,
+    const std::vector<DispatcherDecl>& declarations,std::ostringstream& globals) {
+    struct Use { size_t owner=SIZE_MAX; bool safe=false; };
+    std::unordered_map<std::string_view,size_t> ids;
+    for(size_t i=0;i<declarations.size();++i)ids.emplace(declarations[i].name,i);
+    std::vector<Use> uses(declarations.size());
+    auto ident=[](char c){return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_';};
+    const std::string_view source(code);
+    bool valid=true;
+    for(size_t n=0;n<ranges.size() && valid;++n) {
+        const auto [begin,end]=ranges[n];
+        if(begin>end || end>source.size()){valid=false;break;}
+        int depth=0;
+        for(size_t p=begin;p<end;) {
+            const char c=source[p];
+            if(c=='/' && p+1<end && source[p+1]=='/') {
+                const auto nl=source.find('\n',p);p=nl==source.npos?end:std::min(nl,end);continue;
+            }
+            if(c=='"'||c=='\''||(c=='/'&&p+1<end&&source[p+1]=='*')){valid=false;break;}
+            if(c=='{')++depth;
+            if(c=='}' && --depth<0){valid=false;break;}
+            if(!ident(c)){++p;continue;}
+            const size_t first=p++;while(p<end&&ident(source[p]))++p;
+            if(c!='v')continue;
+            const auto word=source.substr(first,p-first);auto it=ids.find(word);
+            if(it==ids.end())continue;
+            auto& u=uses[it->second];
+            if(u.owner!=SIZE_MAX){if(u.owner!=n)u.safe=false;continue;}
+            u.owner=n;
+            const auto line=source.rfind('\n',first);
+            const auto semi=source.find(';',p),nl=source.find('\n',p);
+            if(depth!=0 || line==source.npos || first!=line+3 || source.substr(line+1,2)!="\t\t" ||
+               source.substr(p,3)!=" = " || semi==source.npos || semi>=end || (nl!=source.npos&&semi>nl))continue;
+            if(line>begin) {
+                // A preceding unbraced if/for could make this assignment conditional.
+                size_t prev=line;
+                while(prev>begin && (source[prev-1]==' ' || source[prev-1]=='\t' || source[prev-1]=='\n' || source[prev-1]=='\r'))--prev;
+                if(prev>begin && source[prev-1]!=';' && source[prev-1]!='}')continue;
+            }
+            bool self=false;
+            for(size_t q=p+3;q<semi;) {
+                if(!ident(source[q])){++q;continue;}
+                size_t a=q++;while(q<semi&&ident(source[q]))++q;
+                if(source.substr(a,q-a)==word){self=true;break;}
+            }
+            u.safe=!self;
+        }
+        if(depth!=0)valid=false;
+    }
+    std::vector<std::string> local(ranges.size());size_t count=0;
+    for(size_t i=0;i<declarations.size();++i) {
+        const auto& d=declarations[i];const auto& u=uses[i];
+        if(valid && u.safe && u.owner<local.size()) {local[u.owner]+='\t';local[u.owner]+=d.text;++count;}
+        else globals<<d.text;
+    }
+    // Reverse insertion leaves original byte offsets valid.
+    for(size_t i=ranges.size();i>0;--i)if(!local[i-1].empty())code.insert(ranges[i-1].first,local[i-1]);
+    return count;
+}
+
 std::string Emitter::Emit() {
+    early_z_=CanUseEarlyFragmentTests();
+    // Only large pixel programs with repeated read-only contiguous vectors
+    // are selected in normal performance runs. Keep all other native keys.
+    const char* vector_reads=std::getenv("KYTY_MSL_VECTOR_READS");
+    if(vector_reads && (std::string_view(vector_reads)=="all" || std::string_view(vector_reads)=="large")) {
+        size_t candidates=0;
+        for(const auto* block:program.blocks)for(const auto& inst:*block)if(CanVectorRawRead(inst))++candidates;
+        vector_raw_reads_=candidates!=0 && !IR::HasMetalDeviceWaits(program) &&
+            (std::string_view(vector_reads)=="all" || (program.stage==ShaderType::Pixel && candidates>=16));
+    }
+
 	pair_ = Wave64Pair(program.stage, program.wave_size, input_info, program.shader_hash);
+    device_coherence_ = IR::HasMetalDeviceWaits(program) &&
+        IR::MetalDeviceCoherenceUnsupportedReason(program) == nullptr;
 	if (const char* trace = std::getenv("KYTY_MSL_NAN_TRACE"); trace != nullptr && (program.stage == ShaderType::Pixel || program.stage == ShaderType::Compute)) {
 		// A comma-separated list of pixel or compute shader hashes (the guest shader hash, not the translated variant hash that traces print).
 		for (const char* p = trace; *p != '\0';) {
@@ -2863,6 +3409,7 @@ std::string Emitter::Emit() {
 	BuildImageSlots();
 	std::ostringstream out;
 	out << "// generated by Kyty RDNA->MSL backend\n";
+    if (device_coherence_) out << "// KYTY_MSL_DEVICE_COHERENCE_3_2\n";
 	for (const auto& [resource, slot]: image_slots_) {
 		out << "// image_" << resource << " id=" << slot.id
 		    << " kind=" << static_cast<uint32_t>(slot.kind) << "\n";
@@ -2870,6 +3417,24 @@ std::string Emitter::Emit() {
 	out << "#include <metal_stdlib>\n";
 	out << "#include <simd/simd.h>\n";
 	out << "using namespace metal;\n\n";
+    // Emit only when used: unchanged shader source keeps its existing cache key.
+    if (std::ranges::any_of(program.blocks, [](const IR::Block* block) {
+        return std::ranges::any_of(*block, [](const Inst& inst) {
+            return inst.GetOpcode() == IR::ValueOpcode::FPTrunc64;
+        });
+    })) {
+        out << R"(
+inline ulong kyty_trunc_double(ulong bits) {
+    const uint exponent = uint((bits >> 52u) & 0x7fful);
+    // Integral values, infinities and NaNs retain their bits; sub-unit values
+    // become signed zero. No native Metal FP64 arithmetic is required.
+    if (exponent >= 1075u) return bits;
+    if (exponent < 1023u) return bits & 0x8000000000000000ul;
+    const uint fractional_bits = 1075u - exponent;
+    return bits & (~0ul << fractional_bits);
+}
+)";
+    }
 	if (std::ranges::any_of(program.blocks, [](const IR::Block* block) {
 		    return std::ranges::any_of(*block, [](const Inst& inst) {
 			    switch (inst.GetOpcode()) {
@@ -2878,6 +3443,8 @@ std::string Emitter::Emit() {
 				    case IR::ValueOpcode::FPMin64:
 				    case IR::ValueOpcode::FPMax64:
 				    case IR::ValueOpcode::FPAdd64:
+                    case IR::ValueOpcode::FPRecip64:
+                    case IR::ValueOpcode::FPFma64:
 				    case IR::ValueOpcode::FPMul64: return true;
 				    default: return false;
 			    }
@@ -3025,7 +3592,139 @@ inline ulong kyty_double_multiply(ulong a, ulong b) {
 }
 
 )";
+    }
+    if (std::ranges::any_of(program.blocks, [](const IR::Block* block) {
+        return std::ranges::any_of(*block, [](const Inst& inst) {
+            return inst.GetOpcode() == IR::ValueOpcode::FPRecip64 || inst.GetOpcode() == IR::ValueOpcode::FPFma64;
+        });
+    })) {
+        out << R"(
+// Software binary64 on integer Metal hardware. Normalize finite nonzero inputs.
+inline ulong kyty_f64_normalize(ulong a, thread int& exponent) {
+    exponent = int((a & ~kyty_f64_sign) >> 52u);
+    ulong sig = a & kyty_f64_fraction;
+    if (exponent != 0) return sig | (1ul<<52u);
+    const uint shift = uint(clz(sig))-11u;
+    exponent = 1-int(shift);
+    return sig<<shift;
+}
+inline ulong kyty_double_reciprocal(ulong a) {
+    const ulong sign = a & kyty_f64_sign, magnitude = a & ~kyty_f64_sign;
+    if (magnitude > kyty_f64_inf) return a | kyty_f64_quiet;
+    if (magnitude == kyty_f64_inf) return sign;
+    if (magnitude == 0ul) return sign | kyty_f64_inf;
+    int exponent;
+    const ulong sig = kyty_f64_normalize(a,exponent);
+    if (sig == (1ul<<52u)) return kyty_double_round(sign,2046-exponent,1ul<<55u);
+    // Generate floor(2^108/sig), then jam any remaining fraction into sticky.
+    // The remainder stays below a 53-bit divisor throughout.
+    ulong remainder = 1ul<<52u, quotient=0ul;
+    for (uint i=0u;i<56u;++i) {
+        remainder <<= 1u;
+        const bool bit = remainder >= sig;
+        if (bit) remainder -= sig;
+        quotient = (quotient<<1u) | ulong(bit);
+    }
+    return kyty_double_round(sign,2045-exponent,quotient | ulong(remainder!=0ul));
+}
+// Two unsigned 64-bit limbs, low first. Keep 127 significant bits until
+// after adding/subtracting the exact 106-bit product and the third operand.
+inline ulong2 kyty_u128_shl(ulong2 v,uint n) {
+    if (n==0u) return v;
+    if (n>=128u) return ulong2(0ul);
+    if (n>=64u) return ulong2(0ul,v.x<<(n-64u));
+    return ulong2(v.x<<n,(v.y<<n)|(v.x>>(64u-n)));
+}
+inline ulong2 kyty_u128_shr_jam(ulong2 v,uint n) {
+    if (n==0u) return v;
+    if (n>=128u) return ulong2(ulong((v.x|v.y)!=0ul),0ul);
+    if (n>=64u) return ulong2(kyty_shift_right_sticky(v.y,n-64u)|ulong(v.x!=0ul),0ul);
+    return ulong2((v.x>>n)|(v.y<<(64u-n))|ulong((v.x<<(64u-n))!=0ul),v.y>>n);
+}
+inline ulong2 kyty_u128_add(ulong2 a,ulong2 b) {
+    const ulong lo=a.x+b.x;
+    return ulong2(lo,a.y+b.y+ulong(lo<a.x));
+}
+inline ulong2 kyty_u128_sub(ulong2 a,ulong2 b) {
+    return ulong2(a.x-b.x,a.y-b.y-ulong(a.x<b.x));
+}
+inline bool kyty_u128_less(ulong2 a,ulong2 b) {
+    return a.y<b.y || (a.y==b.y && a.x<b.x);
+}
+inline ulong kyty_double_fma(ulong a,ulong b,ulong c) {
+    const ulong aa=a & ~kyty_f64_sign,bb=b & ~kyty_f64_sign,cc=c & ~kyty_f64_sign;
+    ulong sign=(a^b)&kyty_f64_sign, cs=c&kyty_f64_sign;
+    if (aa>kyty_f64_inf) return a|kyty_f64_quiet;
+    if (bb>kyty_f64_inf) return b|kyty_f64_quiet;
+    if (cc>kyty_f64_inf) return c|kyty_f64_quiet;
+    if (aa==kyty_f64_inf || bb==kyty_f64_inf) {
+        if (aa==0ul || bb==0ul || (cc==kyty_f64_inf && sign!=cs)) return kyty_f64_inf|kyty_f64_quiet;
+        return sign|kyty_f64_inf;
+    }
+    if (cc==kyty_f64_inf) return c;
+    if (aa==0ul || bb==0ul) return cc==0ul ? sign&cs : c;
+    if (cc==0ul) return kyty_double_multiply(a,b);
+    int ae,be,ce;
+    const ulong asig=kyty_f64_normalize(a,ae),bsig=kyty_f64_normalize(b,be),csg=kyty_f64_normalize(c,ce);
+    const ulong l=ulong(uint(asig))*uint(bsig);
+    const ulong mid=(l>>32u)+(asig>>32u)*uint(bsig)+(bsig>>32u)*uint(asig);
+    const ulong high=(asig>>32u)*(bsig>>32u)+(mid>>32u);
+    const bool leading=(high&(1ul<<41u))!=0ul;
+    int exponent=ae+be-1023+int(leading);
+    ulong2 product=kyty_u128_shl(ulong2((mid<<32u)|uint(l),high),leading?21u:22u);
+    ulong2 addend=kyty_u128_shl(ulong2(csg,0ul),74u);
+    // Both magnitudes have their leading bit at bit 126. Align and keep a
+    // sticky bit for discarded low-order bits. Close cancellation is exact
+    // because the unrounded product has only 106 significant bits.
+    if (exponent<ce || (exponent==ce && kyty_u128_less(product,addend))) {
+        const ulong2 swap=product; product=addend; addend=swap;
+        const int e=exponent; exponent=ce; ce=e;
+        const ulong sg=sign; sign=cs; cs=sg;
+    }
+    addend=kyty_u128_shr_jam(addend,uint(exponent-ce));
+    ulong2 sum=sign==cs ? kyty_u128_add(product,addend) : kyty_u128_sub(product,addend);
+    if ((sum.x|sum.y)==0ul) return 0ul;
+    if ((sum.y>>63u)!=0ul) { sum=kyty_u128_shr_jam(sum,1u); ++exponent; }
+    else {
+        const uint shift=sum.y!=0ul ? uint(clz(sum.y))-1u : uint(clz(sum.x))+63u;
+        sum=kyty_u128_shl(sum,shift); exponent-=int(shift);
+    }
+    const ulong extended=(sum.y>>7u)|ulong((sum.y&127ul)!=0ul || sum.x!=0ul);
+    return kyty_double_round(sign,exponent,extended);
+}
+
+)";
 	}
+    if (std::ranges::any_of(program.blocks, [](const IR::Block* block) {
+        return std::ranges::any_of(*block, [](const Inst& inst) {
+            return inst.GetOpcode() == IR::ValueOpcode::SharedAtomicFMin32 ||
+                   inst.GetOpcode() == IR::ValueOpcode::SharedAtomicFMax32;
+        });
+    })) {
+        out << R"(
+inline bool kyty_f32_ordered_less(uint a, uint b) {
+    const uint am = a & 0x7fffffffu, bm = b & 0x7fffffffu;
+    if (am > 0x7f800000u || bm > 0x7f800000u || (am | bm) == 0u) return false;
+    const uint ak = a ^ ((a >> 31u) ? ~0u : 0x80000000u);
+    const uint bk = b ^ ((b >> 31u) ? ~0u : 0x80000000u);
+    return ak < bk;
+}
+)";
+    }
+    if(vector_raw_reads_) {
+        // Packed vectors have DWORD alignment, unlike uint3/4. Check the
+        // entire span before issuing a vector read. Preserve partial reads,
+        // EXEC=false and overflow/OOB behavior exactly on the slow path.
+        for(unsigned count=2;count<=4;++count) {
+            out<<"\ninline uint"<<count<<" kyty_read_words"<<count<<"(device const uint* p,uint d,uint n,bool active) {\n"
+               <<"    if(!active || d>=n) return uint"<<count<<"(0u);\n"
+               <<"    const uint remaining=n-d;\n"
+               <<"    if(remaining>="<<count<<"u) return uint"<<count<<"(*reinterpret_cast<device const packed_uint"<<count<<"*>(p+d));\n"
+               <<"    return uint"<<count<<"(p[d]";
+            for(unsigned i=1;i<count;++i)out<<", remaining>"<<i<<"u ? p[d+"<<i<<"u] : 0u";
+            out<<");\n}\n";
+        }
+    }
 	if (HasDescriptor(IR::DescriptorBindingKind::BdaPagetable)) {
 		out << R"(
 // Two-level native Metal page table: 16 KiB pages, 1024 entries per leaf.
@@ -3053,9 +3752,166 @@ inline uint kyty_load_guest(device const ulong* root, ulong address, uint bytes)
 	}
 	return value;
 }
+// Match LoadIndirectBuffer in the SPIR-V backend, including all four
+// OOB_SELECT modes and component-wise stride swizzle.
+inline uint kyty_load_indirect_buffer(device const ulong* root, uint4 desc, uint index,
+                                     uint offset, uint soffset, uint lane, uint immediate) {
+    const uint stride = (desc.y >> 16u) & 0x3fffu;
+    const bool swizzle = stride != 0u && (desc.y >> 31u) != 0u;
+    if ((desc.w & (1u << 23u)) != 0u) index += lane & 63u;
+    offset += immediate;
+    uint address = index * stride + offset;
+    if (swizzle) {
+        const uint shift = ((desc.w >> 21u) & 3u) + 3u;
+        const uint indices = 1u << shift;
+        address = (((index >> shift)*stride + (offset & ~3u))*indices) +
+            ((index & (indices-1u)) << 2u) + (offset & 3u);
+    }
+    const uint mode = (desc.w >> 28u) & 3u;
+    const uint records = desc.z;
+    bool valid = false;
+    switch(mode) {
+        case 0u: valid = index < records && offset < stride; break;
+        case 1u: valid = index < records; break;
+        case 2u: valid = records != 0u; break;
+        default:
+            if (soffset <= records) {
+                const uint size = records - soffset;
+                valid = swizzle ? index < size && stride >= 4u && offset <= stride-4u :
+                                  size >= 4u && offset <= size-4u;
+            }
+            break;
+    }
+    if (!valid || ((desc.w >> 12u)&127u)==0u) return 0u;
+    const ulong base = (ulong(desc.y & 0xffffu) << 32u) | ulong(desc.x);
+    return kyty_load_guest(root, base + ulong(address+soffset), 4u);
+}
+// Scalar buffer loads are byte-addressed, with a 48-bit base and a size
+// described by NUM_RECORDS * STRIDE (or bytes when STRIDE is zero).
+inline uint kyty_load_scalar_buffer(device const ulong* root, uint4 desc, ulong offset) {
+    const ulong stride = (desc.y >> 16u) & 0x3fffu;
+    const ulong size = ulong(desc.z) * max(stride, 1ul);
+    const ulong base = (ulong(desc.y & 0xffffu) << 32u) | ulong(desc.x & ~3u);
+    if ((desc.w >> 30u) != 0u || offset > size || size - offset < 4ul ||
+        offset > 0xfffffffffffful - base) return 0u;
+    return kyty_load_guest(root, base + offset, 4u);
+}
 
 )";
 	}
+
+    const char* rt_off=std::getenv("KYTY_METAL_DISABLE_RAYTRACING");
+    if(!(rt_off && std::string_view(rt_off)=="1") &&
+       HasDescriptor(IR::DescriptorBindingKind::BdaPagetable) &&
+       std::ranges::any_of(program.blocks,[](const IR::Block* block) {
+           return std::ranges::any_of(*block,[](const Inst& inst){return inst.GetOpcode()==IR::ValueOpcode::BvhIntersect;});
+       })) {
+        // Match spirvEmitterBvh.cpp. The guest node format is not a Metal
+        // acceleration structure; operate directly on its mapped 64-byte
+        // records, including the two-block FP32 box representation.
+        out << R"(
+inline float3 kyty_bvh_rotate(float3 p,uint major) {
+    return major==2u?p:(major==1u?p.zxy:p.yzx);
+}
+inline uint4 kyty_bvh_triangle(device const uint* node,uint kind,bool bary,float3 origin,float3 direction) {
+#pragma clang fp contract(off)
+    const uint vertices[3]={min(kind,2u),kind==0u?1u:(kind==3u?4u:3u),
+                            kind==2u?4u:(kind==3u?0u:2u)};
+    const uint flag=node[15];
+    const bool y_largest=abs(direction.x)<abs(direction.y);
+    const uint major=(y_largest?abs(direction.y):abs(direction.x))<abs(direction.z)?2u:uint(y_largest);
+    origin=kyty_bvh_rotate(origin,major);direction=kyty_bvh_rotate(direction,major);
+    float3 projected[3];
+    for(uint i=0;i<3;++i) {
+        const uint first=vertices[i]*3u;
+        const float3 p=kyty_bvh_rotate(as_type<float3>(uint3(node[first],node[first+1],node[first+2])),major)-origin;
+        projected[i]=float3(p.x*direction.z-direction.x*p.z,p.y*direction.z-direction.y*p.z,p.z);
+    }
+    float3 edge,weighted;
+    for(uint i=0;i<3;++i) {
+        const float3 a=projected[(i+1u)%3u],b=projected[(i+2u)%3u];
+        edge[i]=b.x*a.y-b.y*a.x;weighted[i]=edge[i]*direction.z;
+    }
+    const float numerator=(edge.x*projected[0].z+edge.y*projected[1].z)+edge.z*projected[2].z;
+    const float denominator=(weighted.x+weighted.y)+weighted.z;
+    const bool winding=denominator>0.f;
+    bool missed=(any(edge<0.f)&&any(edge>0.f))||denominator==0.f||isnan(numerator)||
+                (winding?numerator:-numerator)<0.f;
+    for(uint i=0;i<3;++i) {
+        const float a=projected[(i+1u)%3u].y,b=projected[(i+2u)%3u].y;
+        const bool horizontal=a==0.f&&b==0.f;
+        const bool below=a<0.f||(a==0.f&&b>0.f);
+        const bool excluded=horizontal?projected[i].y>0.f:below!=winding;
+        missed|=edge[i]==0.f&&excluded;
+    }
+    const uint remap=flag>>(kind*8u);
+    const uint x=remap&3u,y=(remap>>2u)&3u;
+    return uint4(missed?0x7f800000u:as_type<uint>(numerator),
+                 missed?0x3f800000u:as_type<uint>(denominator),
+                 bary?as_type<uint>(weighted[x==1u?1u:(x==2u?2u:0u)]):flag+kind,
+                 bary?as_type<uint>(weighted[y==1u?1u:(y==2u?2u:0u)]):uint(!missed));
+}
+inline uint4 kyty_bvh_boxes(device const uint* first,device const uint* second,bool packed,
+                           uint grow,bool sort,float extent,float3 origin,float3 inverse) {
+#pragma clang fp contract(off)
+    uint4 depths,indices;
+    for(uint child=0;child<4;++child) {
+        float3 lo,hi;
+        if(packed) {
+            const float2 a=float2(as_type<half2>(first[4+child*3]));
+            const float2 b=float2(as_type<half2>(first[5+child*3]));
+            const float2 c=float2(as_type<half2>(first[6+child*3]));
+            lo=float3(a,b.x);hi=float3(b.y,c);
+        } else {
+            float words[6];
+            for(uint j=0;j<6;++j) {
+                const uint k=4+child*6+j;
+                words[j]=as_type<float>(k<16u?first[k]:second[k-16u]);
+            }
+            lo=float3(words[0],words[1],words[2]);hi=float3(words[3],words[4],words[5]);
+        }
+        const float3 a=(lo-origin)*inverse,b=(hi-origin)*inverse;
+        const float3 near=select(b,a,inverse>=0.f),far=select(a,b,inverse>=0.f);
+        const float entry=max(max(near.x,near.y),near.z),exit=min(min(far.x,far.y),far.z);
+        const uint bits=exit==0.f?0u:as_type<uint>(exit);
+        const float grown=as_type<float>(min(bits+grow,0x7f800000u));
+        const bool hit=exit>=0.f&&entry<extent&&entry<=grown;
+        depths[child]=hit?as_type<uint>(entry>0.f?entry:0.f):0x7f800000u;
+        indices[child]=hit?first[child]:~0u;
+    }
+    if(sort) {
+        const uint2 pairs[5]={uint2(0,1),uint2(2,3),uint2(0,2),uint2(1,3),uint2(1,2)};
+        for(uint j=0;j<5;++j) {
+            const uint a=pairs[j].x,b=pairs[j].y;
+            if(depths[a]>depths[b]) {
+                const uint d=depths[a],i=indices[a];
+                depths[a]=depths[b];depths[b]=d;indices[a]=indices[b];indices[b]=i;
+            }
+        }
+    }
+    return indices;
+}
+inline uint4 kyty_bvh_intersect(device const ulong* root,uint4 desc,uint node,float extent,
+                                float3 origin,float3 direction,float3 inverse) {
+    const uint kind=node&7u;
+    const bool triangle=kind<4u,full=kind==5u;
+    const uint4 invalid=triangle?uint4(0x7f800000u,0x3f800000u,~0u,0u):uint4(~0u);
+    const ulong base=((ulong(desc.y&0xffu)<<32u)|ulong(desc.x))<<8u;
+    const ulong index=ulong(node>>3u),last=index+ulong(full);
+    const ulong limit=(ulong(desc.w&0x3ffu)<<32u)|ulong(desc.z);
+    const ulong address=base+(index<<6u),last_address=base+(last<<6u);
+    if((desc.w>>28u)!=8u||kind>5u||last>limit||last_address>0xffffffffffc0ul||
+       isnan(extent)||any(isnan(origin))||any(isnan(direction))||any(isnan(inverse))||any(isinf(origin)))return invalid;
+    // Blocks are 64-byte aligned and cannot cross a 16 KiB guest page.
+    // Resolve the second block independently; physical pages need not be adjacent.
+    device const uint* first=reinterpret_cast<device const uint*>(kyty_guest_pointer(root,address));
+    device const uint* second=full?reinterpret_cast<device const uint*>(kyty_guest_pointer(root,last_address)):nullptr;
+    if(first==nullptr||(full&&second==nullptr))return invalid;
+    if(triangle)return kyty_bvh_triangle(first,kind,(desc.w&0x01000000u)!=0u,origin,direction);
+    return kyty_bvh_boxes(first,second,!full,(desc.y>>23u)&0xffu,(desc.y>>31u)!=0u,extent,origin,inverse);
+}
+)";
+    }
 
 	// Wave-wide ballot lowered to the simdgroup builtin, matching the SPIR-V path's
 	// uint4 representation (low 32 lanes in .x, high lanes in .y).
@@ -3099,11 +3955,15 @@ inline bool kyty_class_f32(uint bits, uint mask) {
 inline uint kyty_f16_rtz(float f) {
     uint bits = as_type<uint>(f);
     uint sign = (bits >> 16) & 0x8000u;
+    uint magnitude = bits & 0x7fffffffu;
+    // Common finite normal-half case: subtract the exponent bias and shift
+    // once. Clamp finite overflow before truncation. Preserve the original
+    // bit-exact handling of subnormals, signed zero, infinity and NaN payloads.
+    if (magnitude >= 0x38800000u && magnitude < 0x7f800000u)
+        return sign | ((min(magnitude, 0x477fe000u) - 0x38000000u) >> 13);
     uint exponent = (bits >> 23) & 0xffu;
     uint mantissa = bits & 0x007fffffu;
     if (exponent == 255u) return sign | 0x7c00u | (mantissa != 0u ? 0x0200u | (mantissa >> 13) : 0u);
-    if (exponent >= 143u) return sign | 0x7bffu;
-    if (exponent > 112u) return sign | ((exponent - 112u) << 10) | (mantissa >> 13);
     if (exponent < 103u) return sign;
     return sign | ((mantissa | 0x00800000u) >> (126u - exponent));
 }
@@ -3131,10 +3991,29 @@ inline float kyty_med3f(float a, float b, float c) {
 	return (isnan(a) || isnan(b) || isnan(c)) ? minimum : median;
 }
 )";
-	out << "inline float4 kyty_sample_cmp(float4 s, float ref) {\n";
-	out << "\treturn float4(ref <= s.x ? 1.0f : 0.0f);\n}\n\n";
-	out << "inline float4 kyty_gather_cmp(float4 g, float ref) {\n";
-	out << "\treturn float4(ref <= g.x ? 1.0f : 0.0f, ref <= g.y ? 1.0f : 0.0f, ref <= g.z ? 1.0f : 0.0f, ref <= g.w ? 1.0f : 0.0f);\n}\n\n";
+	if (std::ranges::any_of(program.memory_info, [](const IR::MemoryInfo& mem) {
+		    return (mem.image_sample_flags & Decoder::ImageSampleFlagOffset) != 0u;
+	    })) {
+		out << R"(inline int3 kyty_texel_offset(uint packed) {
+	// Each byte carries a signed six-bit component in its low bits.
+	int3 bits = int3(uint3(packed, packed >> 8u, packed >> 16u) & 63u);
+	return (bits ^ 32) - 32;
+}
+)";
+	}
+	out << R"(inline float4 kyty_depth_compare(float4 samples, float ref, uint func) {
+	switch (func) {
+		case 0: return float4(0.0f);
+		case 1: return float4(ref < samples);
+		case 2: return float4(ref == samples);
+		case 3: return float4(ref <= samples);
+		case 4: return float4(ref > samples);
+		case 5: return float4(ref != samples);
+		case 6: return float4(ref >= samples);
+		default: return float4(1.0f);
+	}
+}
+)";
 	// D16 image data: two 16-bit components per dword. `mask` is the dmask (enabled texel components in order).
 	out << "inline uint4 kyty_d16_pack(uint4 t, uint mask, bool is_float) {\n";
 	out << "\tuint v[4] = {0u, 0u, 0u, 0u};\n\tuint n = 0u;\n";
@@ -3157,15 +4036,17 @@ inline float kyty_med3f(float a, float b, float c) {
 	// The MSL argument buffer uses a flat, non-overlapping id space; the historical
 	// NativeBinding layout overlaps as soon as a descriptor group has more than one
 	// element (Buffers at 0..N-1 vs images starting at 1).
+    const bool vertex_pulling=program.stage==ShaderType::Vertex ||
+        (IsTessLocal() && std::ranges::any_of(program.info.vertex_fetch_components,[](uint8_t n){return n!=0;}));
 	out << "struct KytyArgumentBuffer {\n";
-	if (program.bindings.descriptors.empty() && program.stage != ShaderType::Vertex) {
+	if (program.bindings.descriptors.empty() && !vertex_pulling) {
 		// A struct with no members cannot be bound as an argument buffer.
 		out << "\tdevice uint *kyty_padding [[id(0)]];\n";
 	}
 	{
 		// (first id, number of ids the member occupies, declaration)
 		std::vector<std::tuple<uint32_t, uint32_t, std::string>> members;
-		if (program.stage == ShaderType::Vertex && !HasDescriptor(IR::DescriptorBindingKind::Buffers)) {
+		if (vertex_pulling && !HasDescriptor(IR::DescriptorBindingKind::Buffers)) {
 			members.emplace_back(kMslBufferBase, 64u, "device uint *buffers [[id(0)]][64];");
 		}
 		for (const auto& binding: program.bindings.descriptors) {
@@ -3173,7 +4054,8 @@ inline float kyty_med3f(float a, float b, float c) {
 				case IR::DescriptorBindingKind::Buffers:
 					// Buffers are read/write storage, never const-qualified.
 					members.emplace_back(kMslBufferBase, 64u,
-					                     "device uint *buffers [[id(" +
+					                     std::string(device_coherence_ ? "coherent(device) " : "") +
+                                         "device uint *buffers [[id(" +
 					                         std::to_string(kMslBufferBase) + ")]][64];");
 					break;
 				case IR::DescriptorBindingKind::Samplers:
@@ -3227,7 +4109,9 @@ inline float kyty_med3f(float a, float b, float c) {
 
 	BuildInterface();
 
-	const char* stage_qualifier = program.stage == ShaderType::Vertex    ? "vertex "
+	const char* stage_qualifier = IsTessLocal() || IsTessControl() ? "kernel "
+                                  : IsTessEval() ? "vertex "
+                                  : program.stage == ShaderType::Vertex    ? "vertex "
 	                              : program.stage == ShaderType::Pixel   ? "fragment "
 	                              : program.stage == ShaderType::Compute ? "kernel "
 	                                                                     : "";
@@ -3241,6 +4125,26 @@ inline float kyty_med3f(float a, float b, float c) {
 		}
 		out << "};\n\n";
 	}
+    if (FixedClipMask() != 0) {
+        out << "inline KytyStageOut kyty_fixed_clip(KytyStageOut value, constant uint* sizes) {\n";
+        uint32_t distance = 0;
+        for (uint32_t plane = 0; plane < 6; ++plane) {
+            if ((FixedClipMask() & (1u << plane)) == 0) continue;
+            const uint32_t base = FixedClipPlaneBase + plane * 4;
+            out << "\tvalue.clip_dist[" << distance++ << "] = dot(value.position, as_type<float4>(uint4(";
+            for (uint32_t component = 0; component < 4; ++component) {
+                if (component != 0) out << ", ";
+                out << "sizes[" << base + component << "]";
+            }
+            out << ")));\n";
+        }
+        out << "\treturn value;\n}\n\n";
+    }
+    if (RemapClipZ()) {
+        // Metal NDC z is [0,1]; guest GL-style clip coordinates are [-W,W].
+        out << "inline KytyStageOut kyty_remap_clip_z(KytyStageOut value) {\n"
+            << "\tvalue." << position_field << ".z = (value." << position_field << ".z + value." << position_field << ".w) * 0.5f;\n\treturn value;\n}\n\n";
+    }
 	if (has_in) {
 		out << "struct KytyStageIn {\n";
 		for (const auto& field: in_fields) {
@@ -3256,17 +4160,27 @@ inline float kyty_med3f(float a, float b, float c) {
 		out << "inline KytyStageOut kyty_vs_impl(constant KytyArgumentBuffer& ab, constant PushData& pc_data, "
 		       "constant uint* sizes, uint vid, uint iid) {\n";
 	} else {
+        if(IsTessEval()) out << "[[patch(" << (input_info.vertex->tess.domain==1?"triangle":"quad") << ", " << input_info.vertex->tess.output_control_points << ")]] ";
+        if (early_z_) out << "[[early_fragment_tests]] ";
 		out << stage_qualifier << (has_out ? "KytyStageOut " : "void ") << "main0(";
 		if (has_in) {
 			out << "KytyStageIn in [[stage_in]], ";
 		}
 		out << "constant KytyArgumentBuffer& ab [[buffer(0)]], "
 		    << "constant PushData& pc_data [[buffer(1)]], constant uint* sizes [[buffer(25)]]";
-		if (program.stage != ShaderType::Vertex) {
+		if (program.stage != ShaderType::Vertex && !tess_layout) {
 			// Vertex functions reject thread_index_in_simdgroup; lane id is unavailable there.
 			out << ", uint lane [[thread_index_in_simdgroup]]";
 		}
-		if (program.stage == ShaderType::Vertex) {
+        if(IsTessLocal()) {
+            out << ", device const uint2* tess_invocations [[buffer(2)]], device uint* tess_local [[buffer(3)]], constant uint& tess_count [[buffer(7)]], device atomic_uint* tess_fault [[buffer(8)]], uint tess_vertex [[thread_position_in_grid]]";
+        } else if(IsTessControl()) {
+            out << ", device const uint* tess_local [[buffer(3)]], device uint* tess_control [[buffer(4)]], device uint* tess_aux [[buffer(5)]], device uint* tess_factors [[buffer(6)]], constant uint& tess_count [[buffer(7)]], device atomic_uint* tess_fault [[buffer(8)]], uint tess_patch [[threadgroup_position_in_grid]], uint liid [[thread_index_in_threadgroup]]";
+            if(PatchControlReadback())out << ", constant uint& tess_phase [[buffer(9)]]";
+            if(tess_layout->subgroup_control_prefix)out << ", uint tess_simd_width [[threads_per_simdgroup]], uint tess_simd_lane [[thread_index_in_simdgroup]]";
+        } else if(IsTessEval()) {
+            out << ", device const uint* tess_control [[buffer(4)]], constant uint& tess_count [[buffer(7)]], " << (input_info.vertex->tess.domain==1?"float3":"float2") << " tess_uv [[position_in_patch]], uint tess_patch [[patch_id]]";
+        } else if (program.stage == ShaderType::Vertex) {
 			out << ", uint vid [[vertex_id]], uint iid [[instance_id]]";
 		} else if (program.stage == ShaderType::Pixel) {
 			out << ", uint prim_id_arg [[primitive_id]]";
@@ -3287,8 +4201,25 @@ inline float kyty_med3f(float a, float b, float c) {
 		out << "\tKytyStageOut out = {};\n";
 	}
 	out << "\t(void)ab; (void)pc_data; (void)sizes;\n";
+    if(IsTessLocal()) {
+        const auto cp=input_info.vertex->tess.input_control_points;
+        // LS v3 remains the local record index (zero); use the invocation
+        // ordinal as its external base, while HS sees all records in a patch.
+        out << "\tconst uint tess_patch=tess_vertex/" << cp << "u;\n"
+            << "\tif (tess_patch >= tess_count) return;\n\tconst uint vid=tess_invocations[tess_vertex].x, iid=tess_invocations[tess_vertex].y;\n";
+    }
+    if(IsTessControl()) {
+        out << "\tif (tess_patch >= tess_count) return;\n";
+        if(tess_layout->subgroup_control_prefix) {
+            // Width is uniform across the group. A lane-order mismatch must
+            // not return individual lanes before the physical entry barrier.
+            out << "\tif (tess_simd_width != 32u) { atomic_fetch_or_explicit(tess_fault+tess_patch, " << U32Literal(NativeTessellationSubgroupFault) << ", memory_order_relaxed); return; }\n"
+                << "\tif (tess_simd_lane != (liid & 31u)) atomic_fetch_or_explicit(tess_fault+tess_patch, " << U32Literal(NativeTessellationSubgroupFault) << ", memory_order_relaxed);\n";
+        }
+    }
+    if(IsTessEval()) out << "\tif (tess_patch >= tess_count) { out.position=float4(0,0,0,0); return" << ReturnSuffix() << "; }\n";
 	if (TracksPixelValidMask()) out << "\tbool kyty_pixel_valid = true;\n";
-	if (UsesLds()) {
+	if (UsesLds() && !tess_layout) {
 		if (UsesDeviceLds()) {
 			out << "\tconst ulong lds_group = (ulong(tgid.z) * grid_groups.y + tgid.y) * grid_groups.x + tgid.x;\n"
 			    << "\tdevice uint* kyty_lds = lds_backing + lds_group * " << LdsDwords() << "u;\n";
@@ -3307,12 +4238,28 @@ inline float kyty_med3f(float a, float b, float c) {
 		out << "\tconst uint kyty_gl0 = ((liid >> 5u) << 6u) | (lane & 31u);\n";
 		out << "\tconst uint kyty_gl1 = kyty_gl0 + 32u;\n";
 	}
+    const char* local_option=std::getenv("KYTY_MSL_DISPATCH_LOCAL");
+    const char* local_hash=std::getenv("KYTY_MSL_DISPATCH_LOCAL_HASH");
+    const bool scope_locals=program.stage==ShaderType::Compute && local_option && std::string_view(local_option)=="1" &&
+        (!local_hash || std::strtoull(local_hash,nullptr,16)==program.shader_hash);
+    const char* structured_option=std::getenv("KYTY_MSL_STRUCTURED_LOCALS");
+    const char* structured_hash=std::getenv("KYTY_MSL_STRUCTURED_LOCALS_HASH");
+    const bool structured_locals=!tess_layout && !nan_trace_ &&
+        (program.stage==ShaderType::Pixel || program.stage==ShaderType::Compute || program.stage==ShaderType::Vertex) &&
+        structured_option && std::string_view(structured_option)=="1" &&
+        (!structured_hash || std::strtoull(structured_hash,nullptr,16)==program.shader_hash);
+    std::vector<DispatcherDecl> declarations;
+    auto declare=[&](const char* type,std::string name) {
+        if(!scope_locals && !structured_locals){out<<"\t"<<type<<" "<<name<<" = ("<<type<<")0;\n";return;}
+        auto text=std::string("\t")+type+" "+name+" = ("+type+")0;\n";
+        declarations.push_back({std::move(name),std::move(text)});
+    };
 	for (const auto* block: program.blocks) {
 		for (const auto& inst: block->Instructions()) {
 			const char* type_name = MslType(inst.GetType());
 			if (type_name != nullptr) {
-				out << "\t" << type_name << " " << Name(inst) << " = (" << type_name << ")0;\n";
-				if (pair_) out << "\t" << type_name << " " << HalfName(inst, 1) << " = (" << type_name << ")0;\n";
+                declare(type_name,Name(inst));
+                if(pair_)declare(type_name,HalfName(inst,1));
 			}
 		}
 	}
@@ -3328,6 +4275,7 @@ inline float kyty_med3f(float a, float b, float c) {
 		body.str("");
 		body.clear();
 		unsupported.resize(unsupported_before_flow);
+        if(IsTessControl()) unsupported.push_back("patch control requires structured control flow");
 	}
 	if (std::getenv("KYTY_LOG_MSL_FLOW") != nullptr) {
 		std::fprintf(stderr, "[MslFlow] hash=0x%016llx blocks=%zu structured=%d\n",
@@ -3335,17 +4283,29 @@ inline float kyty_med3f(float a, float b, float c) {
 	}
 	// A dispatcher remains available for irreducible or unsupported regions and A/B checks.
 	static const bool use_goto = false;
+    // Opt-in: bypass the dispatcher only for an unconditional branch to the
+    // lexically next case. Phi copies and the exact per-block cap remain.
+    const char* fallthrough_option = std::getenv("KYTY_MSL_DISPATCH_FALLTHROUGH");
+    const char* fallthrough_hash = std::getenv("KYTY_MSL_DISPATCH_FALLTHROUGH_HASH");
+    // Restrict initial game validation to the measured guest shader. A
+    // successful local test does not prove every divergent wave's behavior.
+    const bool linear_dispatch = program.stage == ShaderType::Compute &&
+        fallthrough_option && std::string_view(fallthrough_option) == "1" &&
+        (!fallthrough_hash || std::strtoull(fallthrough_hash,nullptr,16)==program.shader_hash);
+    size_t linear_edges = 0;
+    std::vector<std::pair<size_t,size_t>> case_ranges;
 	if (!structured) for (size_t index = 0; index < program.blocks.size(); ++index) {
 		const auto* block = program.blocks[index];
 		if (use_goto) {
 			body << "L" << index << ": {\n";
 			if (program.block_info[index].terminator.loop_header) {
 				// Bound runaway loops so one bad guest loop cannot wedge the whole device queue.
-				body << "\t\tif (++kyty_iterations > " << MslLoopCap() << "u) { return" << (has_out ? " out" : "") << "; }\n";
+				body << "\t\tif (++kyty_iterations > " << MslLoopCap() << "u) { " << TessLoopFaultStatement() << "return" << ReturnSuffix() << "; }\n";
 			}
 		} else {
 			body << "\tcase " << index << ": {\n";
 		}
+        const size_t case_begin=scope_locals?static_cast<size_t>(body.tellp()):0;
 		for (const auto& inst: block->Instructions()) {
 			if (inst.GetOpcode() == IR::ValueOpcode::Phi || IsResourceType(inst.GetType())) {
 				continue;
@@ -3354,12 +4314,20 @@ inline float kyty_med3f(float a, float b, float c) {
 		}
 
 		const auto& term = program.block_info[index].terminator;
+        const bool fallthrough = !use_goto && linear_dispatch &&
+            term.kind == CFG::TerminatorKind::Branch && index + 1 < program.blocks.size() &&
+            BlockIndex(term.true_block) == index + 1;
 		switch (term.kind) {
 			case CFG::TerminatorKind::Branch:
 				EmitPhiCopies(block, term.true_block);
 				if (use_goto) {
 					body << "\t\tgoto L" << BlockIndex(term.true_block) << ";\n";
-				} else {
+				} else if (fallthrough) {
+                    // Account for the entry to the next block exactly where
+                    // the original loop would check it, before any of its work.
+                    body << "\t\tif (++kyty_iterations > " << MslDispatcherCap() << "u) { return; }\n";
+                    ++linear_edges;
+                } else {
 					body << "\t\tpc = " << BlockIndex(term.true_block) << "u; break;\n";
 				}
 				break;
@@ -3378,33 +4346,51 @@ inline float kyty_med3f(float a, float b, float c) {
 				break;
 			default:
 				EmitPixelDiscard();
-				body << "\t\treturn" << (has_out ? " out" : "") << ";\n";
+				body << "\t\treturn" << ReturnSuffix() << ";\n";
 				break;
 		}
+        if(scope_locals)case_ranges.emplace_back(case_begin,static_cast<size_t>(body.tellp()));
 		body << "\t}\n";
+        if (fallthrough) body << "\t[[fallthrough]];\n";
 	}
+    if (linear_edges && std::getenv("KYTY_LOG_MSL_FLOW")) {
+        std::fprintf(stderr,"[MslLinearDispatch] hash=%016llx edges=%zu blocks=%zu\n",
+            static_cast<unsigned long long>(program.shader_hash),linear_edges,program.blocks.size());
+    }
 
+    std::string dispatcher_body,structured_body;
+    if(structured && structured_locals) {
+        structured_body=body.str();
+        const size_t moved=ScopeStructuredValues(structured_body,declarations,out);
+        if(std::getenv("KYTY_LOG_MSL_FLOW"))std::fprintf(stderr,"[MslStructuredLocals] guest=%016llx local=%zu total=%zu\n",(unsigned long long)program.shader_hash,moved,declarations.size());
+    } else if(scope_locals && !structured && !use_goto) {
+        dispatcher_body=body.str();
+        const size_t moved=ScopeDispatcherValues(dispatcher_body,case_ranges,declarations,out);
+        if(std::getenv("KYTY_LOG_MSL_FLOW"))std::fprintf(stderr,"[MslLocalDispatch] hash=%016llx local=%zu total=%zu\n",(unsigned long long)program.shader_hash,moved,declarations.size());
+    } else for(const auto& decl:declarations)out<<decl.text;
 	// Apple GPUs kill the queue when a shader stops making progress. Bound the
 	// dispatcher iterations per invocation so a mistranslated guest loop cannot wedge
 	// the whole device (mirrors KYTY_LOOP_CAP in the SPIR-V backend).
 	if (structured) {
 		out << "\tuint kyty_iterations = 0u;\n";
-		out << body.str();
+		out << (structured_locals?structured_body:body.str());
 		out << "}\n";
 	} else if (use_goto) {
 		out << "\tuint kyty_iterations = 0u;\n";
 		out << body.str();
-		out << "\treturn" << (has_out ? " out" : "") << ";\n";
+		out << "\treturn" << ReturnSuffix() << ";\n";
 		out << "}\n";
 	} else {
 	out << "\tuint pc = 0u;\n";
 	out << "\tuint kyty_iterations = 0u;\n";
 	out << "\twhile (true) {\n";
-	out << "\t\tif (++kyty_iterations > " << MslDispatcherCap() << "u) { return" << (has_out ? " out" : "")
+	out << "\t\tif (++kyty_iterations > " << MslDispatcherCap() << "u) { "
+        << TessLoopFaultStatement()
+        << "return" << ReturnSuffix()
 	    << "; }\n";
 	out << "\t\tswitch (pc) {\n";
-	out << body.str();
-	out << "\t\tdefault: return" << (has_out ? " out" : "") << ";\n";
+	out << (scope_locals?dispatcher_body:body.str());
+	out << "\t\tdefault: return" << ReturnSuffix() << ";\n";
 	out << "\t\t}\n\t}\n";
 	out << "}\n";
 	}
@@ -3436,7 +4422,7 @@ inline float kyty_med3f(float a, float b, float c) {
 				    << field.name << ");\n";
 			}
 		}
-		out << "\t\treturn r;\n\t}\n";
+		out << "\t\treturn " << FinishPosition("r") << ";\n\t}\n";
 		// Indirect mode reads the GPU snapshot, including vertexStart. The fourth
 		// vertex must never access a fourth record in the three-record guest V#.
 		// The right-angle corner of the three guest vertices is not always vertex 0: it is the one sharing x with one neighbour and y
@@ -3459,7 +4445,12 @@ inline float kyty_med3f(float a, float b, float c) {
 		out << "\t\tKytyStageOut b = k == 1u ? v2 : (k == 2u ? v0 : v1);\n";
 		out << "\t\tKytyStageOut c = k == 1u ? v0 : (k == 2u ? v1 : v2);\n";
 		out << "\t\tconst uint slot = vid - rect_base;\n";
-		out << "\t\tif (slot == 0u) return a;\n\t\tif (slot == 1u) return b;\n\t\tif (slot == 2u) return c;\n";
+        for (uint32_t slot = 0; slot < 3; ++slot) {
+            const char* value = slot == 0 ? "a" : slot == 1 ? "b" : "c";
+            out << "\t\tif (slot == " << slot << "u) return ";
+            out << FinishPosition(value);
+            out << ";\n";
+        }
 		out << "\t\tKytyStageOut r = b;\n";
 		for (const auto& field: out_fields) {
 			if (field.type == "float4") {
@@ -3467,8 +4458,10 @@ inline float kyty_med3f(float a, float b, float c) {
 				    << field.name << ");\n";
 			}
 		}
-		out << "\t\treturn r;\n\t}\n";
-		out << "\treturn kyty_vs_impl(ab, pc_data, sizes, vid, iid);\n}\n";
+		out << "\t\treturn " << FinishPosition("r") << ";\n\t}\n";
+        out << "\treturn ";
+        out << FinishPosition("kyty_vs_impl(ab, pc_data, sizes, vid, iid)");
+        out << ";\n}\n";
 	}
 
 	EmitResult result;
@@ -3534,6 +4527,8 @@ bool Wave64PairCompiled(uint64_t shader_hash, bool* pair, uint32_t* threads) {
 }
 
 EmitResult EmitProgram(const IR::Program& program, ShaderStageInputInfo input_info) {
+    if(program.stage==ShaderType::Local || program.stage==ShaderType::TessellationControl || program.stage==ShaderType::TessellationEvaluation)
+        return {.unsupported={"native tessellation requires explicit patch ABI"}};
 	Emitter emitter(program, std::move(input_info));
 	EmitResult result;
 	result.source      = emitter.Emit();
@@ -3547,6 +4542,450 @@ EmitResult EmitProgram(const IR::Program& program, ShaderStageInputInfo input_in
 	result.unsupported = emitter.unsupported;
 	result.success     = emitter.unsupported.empty();
 	return result;
+}
+
+bool ReflectTessellationLayout(const IR::Program& program,ShaderStageInputInfo input_info,TessellationLayout& layout,std::string& error) {
+    if(!input_info.vertex) { error="missing patch stage metadata";return false; }
+    layout={};
+    layout.local_stride=input_info.vertex->tess.ls_stride;
+    layout.control_stride=input_info.vertex->tess.hs_stride;
+    const uint32_t factor_count=NativeTessellationFactorCount(input_info.vertex->tess.domain);
+    if(!factor_count){error="unsupported patch domain";return false;}
+    uint32_t lo=UINT32_MAX,hi=0, factors=0;
+    for(const auto* block:program.blocks) for(const auto& inst:*block) {
+        if(program.stage==ShaderType::TessellationControl &&
+           inst.GetOpcode()==IR::ValueOpcode::GetTessellationAttribute &&
+           inst.Arg(0).U32()==uint32_t(IR::TessellationAttribute::ControlOutput))
+            layout.control_readback=true;
+        if(inst.GetOpcode()!=IR::ValueOpcode::SetTessellationAttribute)continue;
+        const auto kind=static_cast<IR::TessellationAttribute>(inst.Arg(0).U32());
+        if(kind!=IR::TessellationAttribute::PatchOutput && kind!=IR::TessellationAttribute::Factor)continue;
+        const auto addr=inst.Arg(1).Resolve();
+        if(program.stage!=ShaderType::TessellationControl || !addr.IsImmediate() || addr.U32()>32764u || (addr.U32()&3u)) {
+            error="dynamic, unaligned or out-of-range patch/factor write";return false;
+        }
+        if(kind==IR::TessellationAttribute::Factor) {
+            if(addr.U32()>=factor_count*4u) {error="unsupported factor slot";return false;}
+            factors|=1u<<(addr.U32()/4u);
+        } else {lo=std::min(lo,addr.U32());hi=std::max(hi,addr.U32()+4u);}
+    }
+    if(program.stage==ShaderType::TessellationControl && factors!=((1u<<factor_count)-1u)) {error="patch requires every factor explicitly written";return false;}
+    // Round to a 16-byte boundary to keep adjacent patch records separate
+    // and preserve the padding of 128-bit guest ring slots.
+    if(hi>lo){layout.patch_base=lo&~15u;layout.patch_bytes=((hi+15u)&~15u)-layout.patch_base;}
+    return true;
+}
+
+// Recognize the RDNA register-index waterfall, not arbitrary subgroup
+// communication. A local invocation independently computes its own lane;
+// the loop selects all lanes with the same index then removes them from EXEC.
+// Each accepted ballot must be used exclusively as an any-active loop test.
+static bool ValidatePatchWaterfalls(const IR::Program& program,bool allow_local_loops=false,bool subgroup_prefix=false) {
+    using namespace IR;
+    std::unordered_set<const Inst*> first_lanes,validated;
+    std::unordered_set<const Block*> waterfall_headers;
+    for(const auto* block:program.blocks) for(const auto& inst:*block) {
+        if(inst.GetOpcode()==ValueOpcode::ReadFirstLane) first_lanes.insert(&inst);
+        if(inst.GetOpcode()!=ValueOpcode::Ballot || subgroup_prefix)continue;
+        const auto* remaining=inst.Arg(0).Resolve().TryInstruction();
+        if(!remaining || remaining->GetOpcode()!=ValueOpcode::LogicalAnd) return false;
+        const auto* negate=remaining->Arg(1).Resolve().TryInstruction();
+        if(!negate || negate->GetOpcode()!=ValueOpcode::LogicalNot)return false;
+        const auto* selected=negate->Arg(0).Resolve().TryInstruction();
+        if(!selected || selected->GetOpcode()!=ValueOpcode::LogicalAnd)return false;
+        const auto* equal=selected->Arg(1).Resolve().TryInstruction();
+        if(!equal || equal->GetOpcode()!=ValueOpcode::IEqual32)return false;
+        const auto* first=equal->Arg(0).Resolve().TryInstruction();
+        if(!first || first->GetOpcode()!=ValueOpcode::ReadFirstLane ||
+           first->Arg(0).Resolve()!=equal->Arg(1).Resolve() ||
+           first->Arg(1).Resolve()!=selected->Arg(0).Resolve() ||
+           !first->Arg(1).IsPhi() || !remaining->Arg(0).IsPhi() ||
+           first->Parent()!=block || remaining->Parent()!=block || first->UseCount()<2u)
+            return false;
+        // Both phi values represent the saved active set. Their back edges
+        // must use precisely the remaining-mask expression for this loop.
+        const auto* active=first->Arg(1).Resolve().TryInstruction();
+        const auto* saved=remaining->Arg(0).Resolve().TryInstruction();
+        if(active->Parent()!=saved->Parent() || active->NumArgs()!=2 || saved->NumArgs()!=2)
+            return false;
+        bool back=false, entry=false;
+        for(size_t i=0;i<2;++i) {
+            const auto* pred=active->PhiBlock(i);
+            size_t j=saved->PhiBlock(0)==pred ? 0 : 1;
+            if(saved->PhiBlock(j)!=pred || active->Arg(i).Resolve()!=saved->Arg(j).Resolve())
+                return false;
+            if(pred==block) back=active->Arg(i).Resolve().TryInstruction()==remaining;
+            else entry=active->Arg(i).Resolve().GetType()==Type::U1;
+        }
+        if(!back || !entry)return false;
+        for(const auto& use:first->Uses()) if(use.user!=equal) {
+            const auto* mask=use.user;
+            if(mask->GetOpcode()!=ValueOpcode::BitwiseAnd32 || mask->Parent()!=block ||
+               !mask->Arg(1).IsImmediate() || mask->Arg(1).U32()!=255u)return false;
+        }
+        if(inst.UseCount()!=2u)return false;
+        const Inst* low=nullptr,*high=nullptr;
+        for(const auto& use:inst.Uses()) {
+            const auto* extract=use.user;
+            if(extract->GetOpcode()!=ValueOpcode::CompositeExtractU32x4 || !extract->Arg(1).IsImmediate() ||
+               extract->UseCount()!=1u || extract->Parent()!=block)return false;
+            if(extract->Arg(1).U32()==0u)low=extract;
+            else if(extract->Arg(1).U32()==1u)high=extract;
+            else return false;
+        }
+        if(!low || !high)return false;
+        const auto* combine=low->Uses().front().user;
+        if(combine!=high->Uses().front().user || combine->GetOpcode()!=ValueOpcode::BitwiseOr32 ||
+           combine->UseCount()!=1u)return false;
+        const auto* test=combine->Uses().front().user;
+        if(test->GetOpcode()!=ValueOpcode::INotEqual32 || !test->Arg(1).IsImmediate() ||
+           test->Arg(1).U32()!=0u || test->UseCount()!=1u)return false;
+        const auto* ref=test->Uses().front().user;
+        if(ref->GetOpcode()!=ValueOpcode::ConditionRef)return false;
+        // No memory side effects are permitted in the waterfall body.
+        for(const auto& op:*block) {
+            if(op.MayHaveSideEffects() && op.GetOpcode()!=ValueOpcode::Reference &&
+               op.GetOpcode()!=ValueOpcode::ReferenceU32)return false;
+        }
+        if(program.stage==ShaderType::TessellationControl) {
+            const auto header=std::ranges::find(program.blocks,active->Parent());
+            const auto latch=std::ranges::find(program.blocks,block);
+            if(header==program.blocks.end() || latch==program.blocks.end())return false;
+            const auto& h=program.block_info[header-program.blocks.begin()];
+            const auto& l=program.block_info[latch-program.blocks.begin()];
+            if(!h.terminator.loop_header || h.terminator.true_block!=l.id ||
+               l.terminator.true_block!=h.id || l.terminator.false_block!=h.terminator.merge_block ||
+               (l.condition.Resolve().TryInstruction()!=test && l.condition.Resolve().TryInstruction()!=ref))return false;
+            waterfall_headers.insert(active->Parent());
+        }
+        validated.insert(first);
+    }
+    if(program.stage==ShaderType::TessellationControl && !allow_local_loops)
+        for(size_t i=0;i<program.blocks.size();++i)
+            if(program.block_info[i].terminator.loop_header && !waterfall_headers.contains(program.blocks[i]))return false;
+    return validated==first_lanes;
+}
+
+// Evaluate only integer expressions whose value is provably determined by
+// the native control invocation index. Unknown data and phi values remain
+// unknown; this deliberately over-approximates possible branch paths.
+static std::optional<uint32_t> PatchLaneConstant(IR::Value value,uint32_t lane,
+        std::unordered_map<const IR::Inst*,std::optional<uint32_t>>& memo,unsigned depth=0) {
+    using namespace IR;
+    if(depth>128)return std::nullopt;
+    value=value.Resolve();
+    if(value.IsImmediate()) {
+        if(value.GetType()==Type::U1)return uint32_t(value.U1());
+        if(value.GetType()==Type::U32)return value.U32();
+        return std::nullopt;
+    }
+    const auto* inst=value.TryInstruction();if(!inst)return std::nullopt;
+    if(auto it=memo.find(inst);it!=memo.end())return it->second;
+    memo.emplace(inst,std::nullopt);
+    const auto arg=[&](unsigned i){return PatchLaneConstant(inst->Arg(i),lane,memo,depth+1);};
+    const auto evaluate=[&]()->std::optional<uint32_t>{
+        const auto op=inst->GetOpcode();
+        if(op==ValueOpcode::LaneId)return lane;
+        if(op==ValueOpcode::GetBuiltin && inst->Arg(0).IsImmediate() && inst->Arg(0).U32()==uint32_t(StageInputKind::InvocationId))return lane;
+        if(op==ValueOpcode::Phi || !inst->NumArgs())return std::nullopt;
+        const auto a=arg(0);
+        if(op==ValueOpcode::Identity || op==ValueOpcode::ConditionRef)return a;
+        if(op==ValueOpcode::LogicalNot)return a?std::optional<uint32_t>(!*a):std::nullopt;
+        if(op==ValueOpcode::BitCount32)return a?std::optional<uint32_t>(std::popcount(*a)):std::nullopt;
+        if(op==ValueOpcode::BitwiseNot32)return a?std::optional<uint32_t>(~*a):std::nullopt;
+        if(op==ValueOpcode::SelectU32 || op==ValueOpcode::SelectU1){if(a)return arg(*a?1:2);const auto b=arg(1),c=arg(2);return b && c && b==c?b:std::nullopt;}
+        if(inst->NumArgs()<2)return std::nullopt;
+        const auto b=arg(1);
+        if(op==ValueOpcode::LogicalAnd && ((a && !*a)||(b && !*b)))return 0u;
+        if(op==ValueOpcode::LogicalOr && ((a && *a)||(b && *b)))return 1u;
+        if(!a || !b)return std::nullopt;
+        switch(op){
+            case ValueOpcode::IAdd32:return *a+*b;case ValueOpcode::ISub32:return *a-*b;case ValueOpcode::IMul32:return *a**b;
+            case ValueOpcode::ShiftLeftLogical32:return *a<<(*b&31u);case ValueOpcode::ShiftRightLogical32:return *a>>(*b&31u);
+            case ValueOpcode::BitwiseAnd32:return *a&*b;case ValueOpcode::BitwiseOr32:return *a|*b;case ValueOpcode::BitwiseXor32:return *a^*b;
+            case ValueOpcode::ULessThan32:return *a<*b;case ValueOpcode::ULessThanEqual32:return *a<=*b;
+            case ValueOpcode::UGreaterThan32:return *a>*b;case ValueOpcode::UGreaterThanEqual32:return *a>=*b;
+            case ValueOpcode::IEqual32:return *a==*b;case ValueOpcode::INotEqual32:return *a!=*b;
+            case ValueOpcode::LogicalAnd:return bool(*a)&&bool(*b);case ValueOpcode::LogicalOr:return bool(*a)||bool(*b);case ValueOpcode::LogicalXor:return bool(*a)!=bool(*b);
+            default:return std::nullopt;
+        }
+    };
+    const auto result=evaluate();memo[inst]=result;return result;
+}
+
+// Native ballot is exact only if the entire participating guest mask is in
+// lanes 0..31 of this isolated patch's wave64. Permit straight-line ballot
+// and scalar write-lane sites before the split replay's first control read.
+// A write-lane scalar must be immediate or a same-block ballot component;
+// arbitrary cross-half shuffles, collective loops and late collectives
+// still require a different lowering. Never pretend a ballot is one bit.
+bool ValidatePatchSubgroupPrefix(const IR::Program& program) {
+    using namespace IR;
+    const size_t n=program.blocks.size();
+    if(program.stage!=ShaderType::TessellationControl || program.wave_size!=64 || !n || program.block_info.size()!=n)return false;
+    std::unordered_map<uint32_t,size_t> ids;
+    for(size_t i=0;i<n;++i)if(!ids.emplace(program.block_info[i].id,i).second)return false;
+    std::vector<std::vector<size_t>> edges(n);std::vector<bool> collective(n),read(n);
+    bool found=false;
+    for(size_t i=0;i<n;++i){
+        const auto& term=program.block_info[i].terminator;
+        const auto push=[&](uint32_t id){auto it=ids.find(id);if(it==ids.end())return false;edges[i].push_back(it->second);return true;};
+        if(term.kind==CFG::TerminatorKind::Branch || term.kind==CFG::TerminatorKind::ConditionalBranch){if(!push(term.true_block) || (term.kind==CFG::TerminatorKind::ConditionalBranch && !push(term.false_block)))return false;}
+        else if(term.kind!=CFG::TerminatorKind::Return)return false;
+        std::unordered_set<const Inst*> ballots;
+        for(const auto& inst:*program.blocks[i]){
+            const auto op=inst.GetOpcode();
+            if(op==ValueOpcode::GetTessellationAttribute && inst.Arg(0).IsImmediate() && inst.Arg(0).U32()==uint32_t(TessellationAttribute::ControlOutput))read[i]=true;
+            if(op!=ValueOpcode::Ballot && op!=ValueOpcode::WriteLane)continue;
+            if(read[i] || term.loop_header)return false;
+            collective[i]=true;found=true;
+            if(op==ValueOpcode::Ballot){ballots.insert(&inst);continue;}
+            const auto lane=inst.Arg(2).Resolve(),source=inst.Arg(1).Resolve();
+            if(!lane.IsImmediate() || lane.GetType()!=Type::U32 || lane.U32()>=32)return false;
+            if(source.IsImmediate() && source.GetType()==Type::U32)continue;
+            const auto* extract=source.TryInstruction();
+            if(!extract || extract->GetOpcode()!=ValueOpcode::CompositeExtractU32x4 || !extract->Arg(1).IsImmediate() || extract->Arg(1).U32()>=4 || !ballots.contains(extract->Arg(0).Resolve().TryInstruction()))return false;
+        }
+    }
+    if(!found)return false;
+    for(size_t i=0;i<n;++i)if(collective[i] || read[i]){
+        std::vector<bool> seen(n);auto work=edges[i];
+        while(!work.empty()){
+            const auto j=work.back();work.pop_back();
+            if((collective[i] && j==i) || (read[i] && collective[j]))return false;
+            if(seen[j])continue;seen[j]=true;for(auto next:edges[j])work.push_back(next);
+        }
+    }
+    // Explore all possible paths independently for every upper-half lane.
+    // Unknown conditions take both edges, never an assumed active mask.
+    for(uint32_t lane=32;lane<64;++lane){
+        std::unordered_map<const Inst*,std::optional<uint32_t>> memo;
+        std::vector<bool> seen(n);std::vector<size_t> work{0};
+        while(!work.empty()){
+            const auto i=work.back();work.pop_back();if(seen[i])continue;seen[i]=true;
+            if(collective[i])return false;
+            if(edges[i].size()==2){
+                const auto cond=PatchLaneConstant(program.block_info[i].condition,lane,memo);
+                if(cond){work.push_back(edges[i][*cond?0:1]);continue;}
+            }
+            for(auto next:edges[i])work.push_back(next);
+        }
+    }
+    return true;
+}
+
+// The replay prefix must be deterministic and externally
+// read-only. Reject any path (including a loop back-edge) where a
+// ControlOutput read can precede a ControlOutput write. Such a shader
+// needs a different synchronization protocol, not a replay.
+static bool ValidatePatchControlReadback(const IR::Program& program,bool subgroup_prefix=false) {
+    using namespace IR;
+    std::unordered_map<uint32_t,size_t> ids;
+    for(size_t i=0;i<program.block_info.size();++i)ids.emplace(program.block_info[i].id,i);
+    const auto output=[&](const Inst& inst,ValueOpcode op) {
+        return inst.GetOpcode()==op && inst.Arg(0).IsImmediate() &&
+               inst.Arg(0).U32()==uint32_t(TessellationAttribute::ControlOutput);
+    };
+    std::vector<bool> after_read(program.blocks.size(),false);
+    std::vector<size_t> work;
+    const auto propagate=[&](size_t i) {
+        const auto& term=program.block_info[i].terminator;
+        if(term.kind!=CFG::TerminatorKind::Branch && term.kind!=CFG::TerminatorKind::ConditionalBranch)return;
+        const auto push=[&](uint32_t id) {
+            auto it=ids.find(id);
+            if(it!=ids.end() && !after_read[it->second]){after_read[it->second]=true;work.push_back(it->second);}
+        };
+        push(term.true_block);
+        if(term.kind==CFG::TerminatorKind::ConditionalBranch)push(term.false_block);
+    };
+    for(size_t i=0;i<program.blocks.size();++i) {
+        bool read=false;
+        for(const auto& inst:*program.blocks[i]) {
+            const auto op=inst.GetOpcode();
+            if((!subgroup_prefix && (op==ValueOpcode::Ballot || op==ValueOpcode::WriteLane)) || op==ValueOpcode::ReadFirstLane ||
+               op==ValueOpcode::ReadLane ||
+               op==ValueOpcode::DppMoveU32 || op==ValueOpcode::DppUpdateU32 ||
+               op==ValueOpcode::BpermuteU32 || op==ValueOpcode::Permlane16U32 ||
+               op==ValueOpcode::SwizzleU32 || op==ValueOpcode::BvhIntersect)
+                return false;
+            if(inst.MayHaveSideEffects() && op!=ValueOpcode::SetTessellationAttribute &&
+               op!=ValueOpcode::Barrier && op!=ValueOpcode::Reference &&
+               op!=ValueOpcode::ReferenceU32)return false;
+            if(output(inst,ValueOpcode::GetTessellationAttribute))read=true;
+            if(read && output(inst,ValueOpcode::SetTessellationAttribute))return false;
+        }
+        if(read)propagate(i);
+    }
+    while(!work.empty()) {
+        const auto i=work.back();work.pop_back();
+        for(const auto& inst:*program.blocks[i])
+            if(output(inst,ValueOpcode::SetTessellationAttribute))return false;
+        propagate(i);
+    }
+    return true;
+}
+
+// A reconverged barrier must be reached exactly once by every lane, with
+// no replay early exit or bounded loop exit on any path before it.
+bool ValidateTessellationBarrierFlow(const IR::Program& program) {
+    using namespace IR;
+    const size_t n=program.blocks.size();
+    if(!n || program.block_info.size()!=n)return false;
+    std::unordered_map<uint32_t,size_t> ids;
+    for(size_t i=0;i<n;++i)if(!ids.emplace(program.block_info[i].id,i).second)return false;
+    std::vector<std::vector<size_t>> edges(n);
+    std::vector<bool> has_barrier(n),has_read(n),read_before_barrier(n);
+    for(size_t i=0;i<n;++i) {
+        const auto& term=program.block_info[i].terminator;
+        const auto push=[&](uint32_t id){const auto it=ids.find(id);if(it==ids.end())return false;edges[i].push_back(it->second);return true;};
+        if(term.kind==CFG::TerminatorKind::Branch || term.kind==CFG::TerminatorKind::ConditionalBranch) {
+            if(!push(term.true_block) || (term.kind==CFG::TerminatorKind::ConditionalBranch && !push(term.false_block)))return false;
+        } else if(term.kind!=CFG::TerminatorKind::Return)return false;
+        for(const auto& inst:*program.blocks[i]) {
+            if(inst.GetOpcode()==ValueOpcode::GetTessellationAttribute && inst.Arg(0).IsImmediate() && inst.Arg(0).U32()==uint32_t(TessellationAttribute::ControlOutput))has_read[i]=true;
+            if(inst.GetOpcode()==ValueOpcode::Barrier){has_barrier[i]=true;if(has_read[i])read_before_barrier[i]=true;}
+        }
+    }
+    for(size_t barrier=0;barrier<n;++barrier)if(has_barrier[barrier]) {
+        if(read_before_barrier[barrier] || program.block_info[barrier].terminator.loop_header)return false;
+        std::vector<uint8_t> state(n);
+        const auto all_reach=[&](auto&& self,size_t i,uint32_t depth)->bool {
+            if(i==barrier)return true;
+            if(depth>256 || state[i]==1 || has_read[i] || edges[i].empty() || program.block_info[i].terminator.loop_header)return false;
+            if(state[i]==2)return true;
+            state[i]=1;
+            for(auto next:edges[i])if(!self(self,next,depth+1))return false;
+            state[i]=2;return true;
+        };
+        if(!all_reach(all_reach,0,0))return false;
+        // Disallow back edges to this barrier, not loops strictly after it.
+        std::vector<bool> seen(n);auto work=edges[barrier];
+        while(!work.empty()){const auto i=work.back();work.pop_back();if(i==barrier)return false;if(seen[i])continue;seen[i]=true;for(auto next:edges[i])work.push_back(next);}
+    }
+    return true;
+}
+
+// For the split readback ABI, the host executes the original prefix on all
+// lanes in phase 0 and the read-only replay in phase 1, separated by a full
+// buffer barrier (or a distinct ordered compute encoder). Cross-lane output
+// reads are permitted only after a guest barrier on every reachable path;
+// no control output store may follow a read (ValidatePatchControlReadback).
+// This replaces synchronization, not guest arithmetic or output writes.
+bool ValidateReplayDispatchBarriers(const IR::Program& program) {
+    using namespace IR;
+    // A proven lower-half subgroup prefix is replayable too: every
+    // collective precedes control reads/exits, executes on the same SIMD32
+    // lanes, and has no external writes or remaining LDS. The dispatch
+    // boundary, not a divergent threadgroup barrier, orders CP readback.
+    const bool subgroup_prefix=ValidatePatchSubgroupPrefix(program);
+    if(program.stage!=ShaderType::TessellationControl || !ValidatePatchControlReadback(program,subgroup_prefix) || program.blocks.empty() || program.blocks.size()!=program.block_info.size())return false;
+    const auto n=program.blocks.size();std::unordered_map<uint32_t,size_t> ids;
+    for(size_t i=0;i<n;++i)if(!ids.emplace(program.block_info[i].id,i).second)return false;
+    for(const auto* block:program.blocks)for(const auto& inst:*block) {
+        if(SharedAccessOf(inst.GetOpcode())!=SharedAccess::None)return false;
+        if(inst.GetOpcode()==ValueOpcode::GetTessellationAttribute) {
+            const auto kind=inst.Arg(0).U32();
+            if(kind!=uint32_t(TessellationAttribute::ControlInput) && kind!=uint32_t(TessellationAttribute::ControlOutput))return false;
+        }
+        if(inst.GetOpcode()==ValueOpcode::SetTessellationAttribute) {
+            const auto kind=inst.Arg(0).U32();
+            if(kind!=uint32_t(TessellationAttribute::ControlOutput) && kind!=uint32_t(TessellationAttribute::PatchOutput) && kind!=uint32_t(TessellationAttribute::Factor))return false;
+        }
+    }
+    // Two-state reachability: a guest barrier must follow the last control
+    // store on any path to a cross-lane read. Track both states at merges and
+    // loops; do not assume predicates are uniform or silently skip a path.
+    std::vector<uint8_t> seen(n);std::vector<std::pair<size_t,bool>> work{{0,false}};bool found_read=false;
+    while(!work.empty()) {
+        auto [i,ordered]=work.back();work.pop_back();const uint8_t mask=ordered?2:1;if(seen[i]&mask)continue;seen[i]|=mask;
+        for(const auto& inst:*program.blocks[i]) {
+            if(inst.GetOpcode()==ValueOpcode::Barrier)ordered=true;
+            if(inst.GetOpcode()==ValueOpcode::SetTessellationAttribute && inst.Arg(0).U32()==uint32_t(TessellationAttribute::ControlOutput))ordered=false;
+            if(inst.GetOpcode()==ValueOpcode::GetTessellationAttribute && inst.Arg(0).U32()==uint32_t(TessellationAttribute::ControlOutput)) {
+                if(!ordered)return false;found_read=true;
+            }
+        }
+        const auto& term=program.block_info[i].terminator;
+        const auto push=[&](uint32_t id){const auto it=ids.find(id);if(it==ids.end())return false;work.emplace_back(it->second,ordered);return true;};
+        if(term.kind==CFG::TerminatorKind::Branch || term.kind==CFG::TerminatorKind::ConditionalBranch) {
+            if(!push(term.true_block) || (term.kind==CFG::TerminatorKind::ConditionalBranch && !push(term.false_block)))return false;
+        } else if(term.kind!=CFG::TerminatorKind::Return)return false;
+    }
+    return found_read;
+}
+
+EmitResult EmitTessellationProgram(const IR::Program& program,ShaderStageInputInfo input_info,const TessellationLayout& layout) {
+    const auto* vertex=input_info.vertex;
+    if(!vertex || (program.stage!=ShaderType::Local && program.stage!=ShaderType::TessellationControl && program.stage!=ShaderType::TessellationEvaluation))
+        return {.unsupported={"invalid tessellation stage"}};
+    const auto& t=vertex->tess;
+        if(!NativeTessellationShape(t.input_control_points,t.output_control_points,t.domain,t.partitioning,t.output_topology) ||
+        t.ls_stride!=layout.local_stride || t.hs_stride!=layout.control_stride || layout.local_stride==0 || layout.control_stride==0 ||
+        layout.local_stride>32768 || layout.control_stride>8192 || layout.patch_bytes>32768 ||
+        ((layout.local_stride|layout.control_stride|layout.patch_base|layout.patch_bytes)&3u)!=0 ||
+        uint64_t(layout.patch_base)+layout.patch_bytes>UINT32_MAX)
+        return {.unsupported={"unsupported patch ABI (requires 1..32 input and output CP, triangle or quad, integer/pow2/fractional-odd/fractional-even CW/CCW and aligned storage)"}};
+    if(program.stage==ShaderType::TessellationEvaluation && std::ranges::none_of(program.info.outputs,[](const auto& o){return o.kind==IR::StageOutputKind::Position && o.index==0;}))
+        return {.unsupported={"patch evaluation has no position export"}};
+    if (program.stage!=ShaderType::TessellationControl && std::ranges::any_of(program.info.buffers,[](const auto& b){return (b.packed_stride & (1u<<20u))!=0u;}))
+        return {.unsupported={"patch local/evaluation ADD_TID buffer is not supported"}};
+    const bool subgroup_prefix=layout.control_readback && ValidatePatchSubgroupPrefix(program);
+    if(layout.control_readback &&
+       (program.stage!=ShaderType::TessellationControl || !ValidatePatchControlReadback(program,subgroup_prefix)))
+        return {.unsupported={"patch control readback is not a lane-local read-only replay after independent stores"}};
+    if((program.stage==ShaderType::Local || program.stage==ShaderType::TessellationControl) && !ValidatePatchWaterfalls(program,layout.control_readback,subgroup_prefix))
+        return {.unsupported={"patch wave operations are not a proven register-index waterfall"}};
+    // True LDS should have been lowered to inter-stage attributes. Ignore
+    // obsolete metadata only; do not accept remaining LDS/GDS instructions.
+    for(const auto* block:program.blocks) for(const auto& inst:*block) {
+        if(IR::SharedAccessOf(inst.GetOpcode())!=IR::SharedAccess::None)
+            return {.unsupported={"unlowered shared memory in patch stage"}};
+    }
+    // Prototype control dispatch uses one 64-thread group per patch. It
+    // supports the captured shader's entry barrier and lane IDs, not arbitrary
+    // subgroup communication or divergent barriers.
+    if(program.stage==ShaderType::TessellationControl && (program.dispatcher_fallback ||
+        std::ranges::any_of(program.block_info,[](const auto& b){return b.terminator.kind==CFG::TerminatorKind::IndirectBranch;})))
+        return {.unsupported={"patch control requires structured direct branches"}};
+    bool linear_prefix=true, needs_reconvergence_proof=false;
+    for(size_t i=0;i<program.blocks.size();++i) {
+        for(const auto& inst:*program.blocks[i]) {
+            if(inst.GetOpcode()==ValueOpcode::Barrier && !linear_prefix)needs_reconvergence_proof=true;
+        }
+        const auto& term=program.block_info.at(i).terminator;
+        linear_prefix &= term.kind==CFG::TerminatorKind::Branch && !term.loop_header && i+1<program.blocks.size() && term.true_block==program.block_info[i+1].id;
+    }
+    TessellationLayout emitted_layout=layout;
+    emitted_layout.subgroup_control_prefix=subgroup_prefix;
+    if((needs_reconvergence_proof && !layout.control_readback) ||
+       (layout.control_readback && !ValidateTessellationBarrierFlow(program))) {
+        if(!layout.control_readback || !ValidateReplayDispatchBarriers(program))
+            return {.unsupported={"patch barrier is not proven uniformly reached once or replaced by ordered replay"}};
+        emitted_layout.replay_dispatch_barriers=true;
+    }
+    Emitter emitter(program,input_info);emitter.tess_layout=&emitted_layout;
+    EmitResult result;result.source=emitter.Emit();result.unsupported=std::move(emitter.unsupported);result.success=result.unsupported.empty();
+    // A fused LS/HS threadgroup can move one patch ahead of other
+    // patches, so external guest writes/atomics and non-local effects
+    // must not participate. The accepted native patch ABI already bounds
+    // all tessellation attributes to their own patch or invocation and
+    // scalarizes validated LS waterfalls. HS barriers are group-local.
+    if(result.success && (program.stage==ShaderType::Local || program.stage==ShaderType::TessellationControl) && !program.has_address_writes) {
+        bool safe=true;
+        for(const auto* block:program.blocks)for(const auto& inst:*block) {
+            const auto op=inst.GetOpcode();
+            if(!IR::HasSideEffects(op))continue;
+            if(op==ValueOpcode::Reference || op==ValueOpcode::ReferenceU32 || op==ValueOpcode::SetTessellationAttribute)continue;
+            if(op==ValueOpcode::Barrier && program.stage==ShaderType::TessellationControl)continue;
+            safe=false;
+        }
+        result.patch_phase_fusable=safe;
+    }
+    if(result.success && program.stage==ShaderType::TessellationControl) {
+        const char* fused=std::getenv("KYTY_METAL_TESS_FUSE_FACTORS");
+        if(fused && std::string_view(fused)=="1")result.fused_patch_factors=FuseNativePatchFactors(result.source,NativeTessellationFactorCount(t.domain),layout.control_readback,subgroup_prefix);
+    }
+    return result;
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Msl

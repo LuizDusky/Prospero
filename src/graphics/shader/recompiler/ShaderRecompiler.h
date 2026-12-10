@@ -21,6 +21,7 @@ struct CompileOptions {
 	bool                           dump_ir           = true;
 	bool                           early_dump        = false;
 	bool                           metal_guest_address_space = false;
+    bool                           metal_device_coherence = false;
 	const char*                    dump_label        = nullptr;
 	std::span<const uint32_t>      user_data;
 	std::span<const uint32_t>      back_code;
@@ -42,6 +43,10 @@ struct CompileResult {
 
 [[nodiscard]] TranslateResult TranslateProgram(std::span<const uint32_t> code,
                                                const CompileOptions&     options);
+// Finalize typed IR and bindings independently of the selected backend.
+void PrepareProgramForEmission(IR::Program& ir,const CompileOptions& options,
+    const IR::ResourceSpecialization& specialization,uint32_t push_data_start_dword=0);
+
 [[nodiscard]] CompileResult   CompileProgram(TranslateResult                   translated,
                                              const CompileOptions&             options,
                                              const IR::ResourceSpecialization& specialization,

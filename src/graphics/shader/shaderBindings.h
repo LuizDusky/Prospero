@@ -48,6 +48,11 @@ struct ShaderBufferResource {
 		// The 14-bit stride and 32-bit record count require a 64-bit product.
 		return Stride() == 0 ? NumRecords() : static_cast<uint64_t>(Stride()) * NumRecords();
 	}
+	// An unchecked zero-stride vertex attribute repeatedly fetches one formatted
+	// element. NUM_RECORDS only disables the descriptor when it is zero.
+	[[nodiscard]] uint64_t VertexFetchSize(uint32_t element_bytes) const {
+		return Stride() == 0 && NumRecords() != 0 && OutOfBounds() == 2 ? element_bytes : GetSize();
+	}
 	[[nodiscard]] uint8_t  DstSelX() const { return (fields[3] >> 0u) & 0x7u; }
 	[[nodiscard]] uint8_t  DstSelY() const { return (fields[3] >> 3u) & 0x7u; }
 	[[nodiscard]] uint8_t  DstSelZ() const { return (fields[3] >> 6u) & 0x7u; }

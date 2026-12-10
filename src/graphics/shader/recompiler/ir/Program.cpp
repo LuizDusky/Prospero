@@ -400,11 +400,18 @@ void ValidateProgram(const Program& program, bool require_ssa) {
 					                        ValueOpcodeName(inst.GetOpcode())));
 				}
 				const auto& memory = program.memory_info[memory_index];
-				if (memory.kind != ResourceKind::ScalarBuffer) {
+				if (memory.kind != ResourceKind::ScalarBuffer &&
+                    (memory.kind != ResourceKind::IndirectBuffer || memory.formatted || memory.typed)) {
 					return Fail(fmt::format("{} has an invalid scalar-memory resource kind",
 					                        ValueOpcodeName(inst.GetOpcode())));
 				}
-				const bool valid_group_width =
+				if(memory.kind==ResourceKind::IndirectBuffer) {
+                    const auto* handle=inst.Arg(0).Resolve().TryInstruction();
+                    if(!handle || handle->GetOpcode()!=ValueOpcode::GetBufferResource ||
+                       handle->NumArgs()!=4 || !program.info.uses_dma)
+                        return Fail("indirect scalar read requires a complete GPU descriptor and address table");
+                }
+                const bool valid_group_width =
 				    memory.component_count == 1u || memory.component_count == 2u ||
 				    memory.component_count == 4u || memory.component_count == 8u ||
 				    memory.component_count == 16u;
@@ -457,8 +464,9 @@ void ValidateProgram(const Program& program, bool require_ssa) {
 					                        ValueOpcodeName(inst.GetOpcode())));
 				}
 				if (memory.kind == ResourceKind::IndirectBuffer &&
-				    !memory.SupportsIndirectBufferLoad(inst.GetOpcode())) {
-					return Fail("indirect buffer requires a raw DWORD x2/x3/x4 load");
+				    inst.GetOpcode()!=ValueOpcode::ReadConstBuffer &&
+                    !memory.SupportsIndirectBufferLoad(inst.GetOpcode())) {
+					return Fail("indirect buffer requires a scalar DWORD or raw DWORD x2/x3/x4 load");
 				}
 				if (buffer_components > 1u &&
 				    (!vector_buffer || memory.data_bits != 32u ||

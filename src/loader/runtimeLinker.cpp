@@ -25,6 +25,7 @@
 
 #include <dlfcn.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -47,6 +48,8 @@
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <sys/ucontext.h>
+#include "common/platform/macFaultSnapshot.h"
 #elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 #include <sys/uio.h>
 #include <unistd.h>
@@ -202,6 +205,10 @@ static uint64_t RegisterStubbedImport(uint32_t index, const Program* program,
 	const auto record_id                     = g_stubbed_imports.size() - 1;
 	const auto thunk                         = AllocateUnresolvedImportThunk(record_id);
 	g_stubbed_imports[record_id].thunk_vaddr = thunk;
+    static const bool census=[] {const char* v=std::getenv("KYTY_HLE_CENSUS");return v&&v[0]=='1';}();
+    if(census)std::fprintf(stderr,"[HleCensusImport] record=%llu thunk=%llx patch=%llx name=%s program=%s\n",
+        (unsigned long long)record_id,(unsigned long long)thunk,(unsigned long long)record.patch_vaddr,
+        record.name.c_str(),record.program.c_str());
 	return thunk;
 }
 
@@ -691,6 +698,115 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 	return true;
 }
 
+static bool ReadFaultSnapshot(uint64_t address, void* output, size_t bytes) {
+#if defined(__APPLE__)
+	return Common::ReadMacFaultSnapshot(address, output, bytes);
+#else
+	if (!IsReadableRange(address, bytes)) return false;
+	std::memcpy(output, reinterpret_cast<const void*>(address), bytes);
+	return true;
+#endif
+}
+
+#if defined(__APPLE__) && defined(__aarch64__)
+// Read-only, bounded snapshot of the known locked-tree failure. Validate the
+// exact guest/host instruction shape before interpreting dynamic ARM registers.
+// A fatal snapshot may race other threads and cannot establish writer identity.
+static void DumpLockedTreeFault(const Common::HostException::ExceptionInfo& info,uint64_t guest_rip) {
+    constexpr std::array<uint8_t,12> guest_shape{0x48,0x8b,0x43,0x38,0x48,0x8b,0x48,0x08,0x80,0x79,0x19,0x00};
+    constexpr std::array<uint8_t,4> host_shape{0xf5,0x90,0x41,0x19};
+    std::array<uint8_t,12> guest{};std::array<uint8_t,4> host{};
+    if(guest_rip<8 || !ReadFaultSnapshot(guest_rip-8,guest.data(),guest.size()) || guest!=guest_shape ||
+       !ReadFaultSnapshot(info.exception_address,host.data(),host.size()) || host!=host_shape || !info.native_context)return;
+    const auto* uc=static_cast<const ucontext_t*>(info.native_context);
+    if(!uc->uc_mcontext)return;
+    const auto& r=uc->uc_mcontext->__ss;
+    if(r.__x[7]>UINT64_MAX-25 || r.__x[7]+25!=info.access_violation_vaddr)return;
+    const uint64_t object=r.__x[6],bad=r.__x[7],best=r.__x[4];
+    constexpr uint64_t min=0x9000000000ull,max=0xfc00000000ull;
+    const auto safe=[&](uint64_t addr,void* out,size_t size){return addr>=min && addr<max && size<=max-addr && ReadFaultSnapshot(addr,out,size);};
+    std::array<uint64_t,12> obj{};
+    if(!safe(object,obj.data(),sizeof(obj)))return;
+    const uint64_t sentinel=obj[7],count=obj[8];uint64_t key=0;
+    const bool key_read=safe(r.__fp,&key,sizeof(key));
+    std::printf("[LockedTreeFault] object=%016" PRIx64 " sentinel=%016" PRIx64 " count=%" PRIu64 " lock=%02x bad=%016" PRIx64 " best=%016" PRIx64 " previous_key=%016llx previous_side=%llu search_key=%016" PRIx64 " readable=%d\n",
+      object,sentinel,count,unsigned(obj[11]&255),bad,best,(unsigned long long)r.__x[5],(unsigned long long)r.__x[11],key,int(key_read));
+    std::array<uint64_t,8> head{};if(!safe(sentinel,head.data(),sizeof(head)))return;
+    std::printf("[LockedTreeFault] sentinel left=%016" PRIx64 " root=%016" PRIx64 " right=%016" PRIx64 " flags=%016" PRIx64 "\n",head[0],head[1],head[2],head[3]);
+    std::array<uint64_t,64> pending{},seen{};size_t tail=0,front=0,n=0;pending[tail++]=head[1];
+    while(front<tail && n<seen.size()) {
+        const auto addr=pending[front++];if(addr==sentinel || std::find(seen.begin(),seen.begin()+n,addr)!=seen.begin()+n)continue;
+        seen[n++]=addr;std::array<uint64_t,8> node{};
+        if(!safe(addr,node.data(),sizeof(node))){std::printf("[LockedTreeFault] node=%016" PRIx64 " unreadable bad_match=%d\n",addr,int(addr==bad));continue;}
+        std::printf("[LockedTreeFault] node=%016" PRIx64 " left=%016" PRIx64 " parent=%016" PRIx64 " right=%016" PRIx64 " flags=%016" PRIx64 " key=%016" PRIx64 " value=%016" PRIx64 " bad_edge=%d\n",addr,node[0],node[1],node[2],node[3],node[4],node[5],int(node[0]==bad||node[2]==bad));
+        if(((node[3]>>8)&255)==0)for(auto child:{node[0],node[2]})if(tail<pending.size())pending[tail++]=child;
+    }
+}
+
+static void DumpHostFaultSnapshots(const Common::HostException::ExceptionInfo& info) {
+	const char* enabled = std::getenv("KYTY_FEX_FAULT_SNAPSHOTS");
+	if (!enabled || enabled[0] != '1' || !info.native_context) return;
+	const auto* uc = static_cast<const ucontext_t*>(info.native_context);
+	if (!uc->uc_mcontext) return;
+	const auto& state = uc->uc_mcontext->__ss;
+	std::array<uint64_t, 31> registers {};
+	for (uint32_t i = 0; i < 29; ++i) registers[i] = state.__x[i];
+	registers[29] = state.__fp;
+	registers[30] = state.__lr;
+	std::printf("[HostContext] ARM64 x0..x30 (x29=FP, x30=LR); NOT guest GPRs\n");
+	for (uint32_t i = 0; i < registers.size(); ++i)
+		std::printf("[HostContext] x%u=0x%016" PRIx64 "\n", i, registers[i]);
+	std::printf("[HostContext] sp=0x%016llx pc=0x%016llx cpsr=%08x esr=%08x far=0x%016llx\n",
+	            (unsigned long long)state.__sp, (unsigned long long)state.__pc, state.__cpsr,
+	            uc->uc_mcontext->__es.__esr, (unsigned long long)uc->uc_mcontext->__es.__far);
+    // The faulting PC may be in libc while the invalid pointer originated
+    // in the emulator. Capture caller image bases while ASLR is knowable.
+    const auto log_caller=[](uint64_t address,unsigned frame){
+        Dl_info symbol{};
+        if(address && dladdr(reinterpret_cast<void*>(address),&symbol) && symbol.dli_fbase){
+            std::printf("[HostCaller] frame=%u pc=0x%016llx image=%s base=%p offset=0x%llx symbol=%s\n",
+                frame,(unsigned long long)address,symbol.dli_fname?symbol.dli_fname:"?",
+                symbol.dli_fbase,(unsigned long long)(address-reinterpret_cast<uint64_t>(symbol.dli_fbase)),
+                symbol.dli_sname?symbol.dli_sname:"?");
+        }
+    };
+    log_caller(registers[30],0);
+    uint64_t frame=registers[29];
+    const uint64_t sp=state.__sp;
+    for(unsigned n=1;n<=16;++n){
+        if(!frame || frame<sp || frame-sp>(8ull<<20) || (frame&15u))break;
+        std::array<uint64_t,2> record{};
+        if(!ReadFaultSnapshot(frame,record.data(),sizeof(record)))break;
+        log_caller(record[1],n);
+        if(record[0]<=frame)break;
+        frame=record[0];
+    }
+	// Conservative Apple/FEX user allocation range from memoryAddressSpace.inc.
+	// This is only a filter; the Mach copy still validates each actual mapping.
+	constexpr uint64_t user_min = 0x9000000000ull, user_end = 0xfc00000000ull;
+	std::array<uint64_t, 16> seen {};
+	uint32_t windows = 0;
+	for (uint32_t reg = 0; reg < registers.size() && windows < seen.size(); ++reg) {
+		const uint64_t address = registers[reg];
+		if (address < user_min + 64 || address >= user_end - 128) continue;
+		const uint64_t base = (address & ~uint64_t{15}) - 64;
+		bool duplicate = false;
+		for (uint32_t i = 0; i < windows; ++i) duplicate |= base == seen[i];
+		if (duplicate) continue;
+		seen[windows++] = base;
+		std::array<uint64_t, 24> words {};
+		if (!ReadFaultSnapshot(base, words.data(), sizeof(words))) {
+			std::printf("[FaultSnapshot] host_x%u base=0x%016" PRIx64 " unreadable\n", reg, base);
+			continue;
+		}
+		std::printf("[FaultSnapshot] host_x%u base=0x%016" PRIx64 " bytes=%zu (raw host-address contents)\n", reg, base, sizeof(words));
+		for (uint32_t i = 0; i < words.size(); i += 4)
+			std::printf("[FaultSnapshot] +%03x %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 "\n",
+			            i * 8, words[i], words[i+1], words[i+2], words[i+3]);
+	}
+}
+#endif
+
 static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
@@ -731,12 +847,16 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 				std::printf("[FexFault] host_pc=0x%016" PRIx64 " guest_rip_hint=0x%016" PRIx64
 				            " block_entry=0x%016" PRIx64 " saved_rip=0x%016" PRIx64 "\n",
 				            info->exception_address, location.rip, location.block_entry, location.saved_rip);
-				if (IsReadableRange(location.rip, 32)) {
-					const auto* code = reinterpret_cast<const uint8_t*>(location.rip);
+				std::array<uint8_t, 32> code {};
+				if (ReadFaultSnapshot(location.rip, code.data(), code.size())) {
 					std::printf("guest code at RIP hint:");
 					for (int i = 0; i < 32; ++i) std::printf(" %02x", code[i]);
 					std::printf("\n");
 				}
+#if defined(__APPLE__) && defined(__aarch64__)
+                if(const char* enabled=std::getenv("KYTY_FEX_FAULT_SNAPSHOTS");enabled && enabled[0]=='1')
+                    DumpLockedTreeFault(*info,location.rip);
+#endif
 			} else {
 				std::printf("[FexFault] host PC is outside the current thread's FEX JIT cache\n");
 				// Emulator code: the image and load address let `atos -o <image> -l <base> <pc>` name the function offline.
@@ -766,17 +886,20 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 		            info->rax, info->rbx, info->rcx, info->rdx, info->rsi, info->rdi, info->rbp,
 		            info->rsp, info->r8, info->r9, info->r10, info->r11, info->r12, info->r13,
 		            info->r14, info->r15);
-		if (IsReadableRange(info->exception_address - 48, 96)) {
-			const auto* code = reinterpret_cast<const uint8_t*>(info->exception_address - 48);
+#if defined(__APPLE__) && defined(__aarch64__)
+		DumpHostFaultSnapshots(*info);
+#endif
+		std::array<uint8_t, 96> code {};
+		if (info->exception_address >= 48 && ReadFaultSnapshot(info->exception_address - 48, code.data(), code.size())) {
 			std::printf("code (pc-48 .. pc+48, fault at byte 48):");
 			for (int i = 0; i < 96; i++) {
 				std::printf("%s%02x", (i % 16 == 0) ? "\n " : " ", code[i]);
 			}
 			std::printf("\n");
 		}
-		if (IsReadableRange(info->rsp, 32 * sizeof(uint64_t))) {
-			const auto* stack = reinterpret_cast<const uint64_t*>(info->rsp);
-			std::printf("stack:");
+		std::array<uint64_t, 32> stack {};
+		if (ReadFaultSnapshot(info->rsp, stack.data(), sizeof(stack))) {
+			std::printf("host stack (not a reconstructed guest backtrace):");
 			for (int i = 0; i < 32; i++) {
 				std::printf("%s %016" PRIx64, (i % 4 == 0) ? "\n " : "", stack[i]);
 			}

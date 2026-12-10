@@ -124,6 +124,7 @@ private:
 		Format      format      = Format::Unknown;
 		OutputClock clock;
 		bool        queue_primed = false;
+		bool        device_started = false;
 		int         channels_num = 0;
 		int         volume[12]   = {};
 
@@ -278,11 +279,6 @@ bool Audio::OpenSdlDevice(PortOut* port) {
 		SDL_QuitSubSystem(SDL_INIT_AUDIO);
 		return false;
 	}
-	if (!SDL_ResumeAudioStreamDevice(port->stream)) {
-		LOGF("AudioOut: SDL_ResumeAudioStreamDevice failed: %s\n", SDL_GetError());
-		CloseSdlDevice(port);
-		return false;
-	}
 
 	LOGF("AudioOut: opened SDL stream (%d Hz, %d ch, format 0x%04x)\n", desired.freq,
 	     desired.channels, static_cast<unsigned>(desired.format));
@@ -387,27 +383,33 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 	const auto           prepared_size =
 	    BytesPerSample(port->format) * output_channels * port->samples_num;
 
-	uint32_t min_queued_size = 0;
-	if (blocking) {
-		const auto buffer_us = port->freq != 0 ? (1000000ULL * port->samples_num) / port->freq : 0;
-		const auto buffers =
-		    buffer_us != 0
-		        ? static_cast<uint32_t>((AUDIO_OUT_TARGET_LATENCY_US + buffer_us - 1) / buffer_us)
-		        : 2u;
-		min_queued_size           = prepared_size * std::clamp(buffers, 2u, 16u);
-		const auto wait_start      = LibKernel::KernelGetProcessTime();
-		auto       queued          = SDL_GetAudioStreamQueued(port->stream);
-		while (queued > static_cast<int>(min_queued_size)) {
+	const auto buffer_us = (1000000ULL * port->samples_num) / port->freq;
+	const auto buffers = buffer_us != 0
+	    ? static_cast<uint32_t>((AUDIO_OUT_TARGET_LATENCY_US + buffer_us - 1) / buffer_us)
+	    : 2u;
+	const auto priming_bytes = prepared_size * std::clamp(buffers, 2u, 16u);
+	// The host can drain several guest blocks per callback. Leave room for that
+	// burst so the guest sample clock can pace normal submissions.
+	const auto max_queued_bytes = 2u * priming_bytes;
+	if (blocking && port->device_started) {
+		const auto wait_start = LibKernel::KernelGetProcessTime();
+		auto queued = SDL_GetAudioStreamQueued(port->stream);
+		while (queued > static_cast<int>(max_queued_bytes)) {
 			if (LibKernel::KernelGetProcessTime() - wait_start > 200000) {
 				SDL_ClearAudioStream(port->stream);
-				port->queue_primed = false;
+				queued = 0;
 				break;
 			}
 			Common::Thread::SleepMicro(1000);
 			queued = SDL_GetAudioStreamQueued(port->stream);
 		}
-		if (queued < static_cast<int>(prepared_size)) {
+		// On the first blocking submission after async output, rebuild the cushion
+		// if the nonblocking caller left too little audio queued.
+		const auto refill_threshold = port->queue_primed ? prepared_size : priming_bytes;
+		if (queued < static_cast<int>(refill_threshold) &&
+		    SDL_PauseAudioStreamDevice(port->stream)) {
 			port->queue_primed = false;
+			port->device_started = false;
 		}
 	}
 
@@ -420,10 +422,15 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 	if (!port->queue_primed) {
 		port->clock = {};
 	}
-	if (blocking && !port->queue_primed &&
-	    SDL_GetAudioStreamQueued(port->stream) >= static_cast<int>(min_queued_size)) {
-		port->queue_primed = true;
+	if (!port->device_started && (!blocking ||
+	    SDL_GetAudioStreamQueued(port->stream) >= static_cast<int>(priming_bytes))) {
+		if (!SDL_ResumeAudioStreamDevice(port->stream)) {
+			LOGF("AudioOut: SDL_ResumeAudioStreamDevice failed: %s\n", SDL_GetError());
+			return false;
+		}
+		port->device_started = true;
 	}
+	port->queue_primed = blocking && port->device_started;
 
 	return true;
 }
@@ -439,6 +446,9 @@ Audio::Id Audio::AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, For
 		if (!m_out_ports[id].used) {
 			auto& port = m_out_ports[id];
 
+			port.device_started = false;
+			port.queue_primed = false;
+			port.clock = {};
 			port.used        = true;
 			port.type        = type;
 			port.samples_num = samples_num;

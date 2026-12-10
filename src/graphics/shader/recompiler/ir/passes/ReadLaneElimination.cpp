@@ -119,6 +119,70 @@ Value GetRealValue(PhiMap& phi_map, Value source, uint32_t lane, uint32_t wave_s
 	return Value(&phi);
 }
 
+// Dynamic reads of scalar spill slots need no actual subgroup operation if
+// every selectable lane has a definite value. Do not use the permissive
+// undefined-path rule of the legacy constant-lane optimization here.
+uint64_t PossibleLanes(Value value,uint32_t wave_size,unsigned depth=0) {
+    const uint64_t full=wave_size==64?UINT64_MAX:UINT32_MAX;
+    if(depth>16)return full;
+    value=value.Resolve();
+    if(value.IsImmediate() && value.GetType()==Type::U32)return uint64_t{1}<<(value.U32()&(wave_size-1));
+    auto* inst=value.TryInstruction();if(!inst)return full;
+    if(inst->GetOpcode()==ValueOpcode::SelectU32)return PossibleLanes(inst->Arg(1),wave_size,depth+1)|PossibleLanes(inst->Arg(2),wave_size,depth+1);
+    if(inst->GetOpcode()==ValueOpcode::BitwiseAnd32){
+        for(unsigned i=0;i<2;++i){auto mask=inst->Arg(i).Resolve();if(!mask.IsImmediate() || mask.GetType()!=Type::U32)continue;
+            const uint32_t allowed=mask.U32()&(wave_size-1);uint64_t lanes=0;
+            for(uint32_t k=0;k<wave_size;++k)if(!(k&~allowed))lanes|=uint64_t{1}<<k;
+            return lanes;
+        }
+    }
+    return full;
+}
+
+bool DefiniteSpillLane(Value value,uint32_t lane,uint32_t wave_size) {
+    // Bound recursive phi traversal; reject cyclic or opaque inputs instead
+    // of inferring a defined value from the presence of some write.
+    std::unordered_set<Inst*> active;
+    unsigned budget=512;
+    const auto check=[&](auto&& self,Value v,unsigned depth)->bool{
+        if(!budget-- || depth>64)return false;
+        const auto chain=SearchChain(v,lane,wave_size);
+        if(chain.write)return true;
+        if(chain.value.Resolve().IsImmediate() && chain.value.GetType()==Type::U32)return true;
+        auto* inst=chain.value.TryInstruction();
+        if(!inst || inst->GetOpcode()!=ValueOpcode::Phi || !inst->NumArgs() || !active.insert(inst).second)return false;
+        bool good=true;
+        for(size_t i=0;i<inst->NumArgs()&&good;++i)good=self(self,inst->Arg(i),depth+1);
+        active.erase(inst);return good;
+    };
+    return check(check,value,0);
+}
+
+bool RewriteDynamicSpillRead(Block& block,Inst& inst,uint32_t wave_size) {
+    const auto* producer=inst.Arg(0).Resolve().TryInstruction();
+    if(!producer || (producer->GetOpcode()!=ValueOpcode::WriteLane && producer->GetOpcode()!=ValueOpcode::Phi))return false;
+    const uint64_t lanes=PossibleLanes(inst.Arg(1),wave_size);
+    std::vector<uint32_t> choices;
+    for(uint32_t lane=0;lane<wave_size;++lane)if(lanes&(uint64_t{1}<<lane)){
+        if(!DefiniteSpillLane(inst.Arg(0),lane,wave_size))return false;
+        choices.push_back(lane);
+    }
+    if(choices.empty())return false;
+    // Materialize only after proving all possible reads. Preserve dominance
+    // by creating selects immediately before the original read.
+    auto at=std::find_if(block.begin(),block.end(),[&](const Inst& x){return &x==&inst;});
+    if(at==block.end())return false;
+    const auto emit=[&](ValueOpcode op,std::initializer_list<Value> args){return Value(&*block.PrependNewInst(at,op,args));};
+    const auto selector=emit(ValueOpcode::BitwiseAnd32,{inst.Arg(1),Value(wave_size-1)});
+    Value result;
+    for(uint32_t lane:choices){
+        PhiMap map;auto v=GetRealValue(map,inst.Arg(0),lane,wave_size);
+        if(result.IsEmpty())result=v;
+        else result=emit(ValueOpcode::SelectU32,{emit(ValueOpcode::IEqual32,{selector,Value(lane)}),v,result});
+    }
+    inst.ReplaceUsesWith(result);return true;
+}
+
 } // namespace
 
 ReadLaneStats EliminateReadLane(Program& program, uint32_t wave_size) {
@@ -133,9 +197,10 @@ ReadLaneStats EliminateReadLane(Program& program, uint32_t wave_size) {
 				continue;
 			}
 			const auto selector = inst.Arg(1).Resolve();
-			if (!selector.IsImmediate() || selector.GetType() != Type::U32) {
-				continue;
-			}
+            if (!selector.IsImmediate() || selector.GetType() != Type::U32) {
+                if(program.stage==ShaderType::Vertex && RewriteDynamicSpillRead(*block,inst,wave_size))++stats.rewritten_reads;
+                continue;
+            }
 
 			const auto lane  = selector.U32() % wave_size;
 			const auto chain = SearchChain(inst.Arg(0), lane, wave_size);

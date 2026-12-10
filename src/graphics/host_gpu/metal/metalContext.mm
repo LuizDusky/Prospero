@@ -3,6 +3,7 @@
 #include <mach/mach.h>
 #include <mach/task_info.h>
 #include <algorithm>
+#include <array>
 #include <unistd.h>
 #include <thread>
 #include <deque>
@@ -14,9 +15,19 @@
 #include <cstdlib>
 #include <vector>
 #include "graphics/host_gpu/metal/metalContext.h"
-#include "graphics/host_gpu/metal/metalOrder.h"
 #include "graphics/host_gpu/metal/metalIndirect.h"
+#include "graphics/host_gpu/metal/metalOrder.h"
+#include "graphics/host_gpu/metal/metalHdrAudit.h"
+#include "graphics/host_gpu/metal/metalCompletionHandler.h"
+#include "graphics/host_gpu/metal/metalPreparedRender.h"
+#include "graphics/host_gpu/metal/metalComputeDependencies.h"
+#include "graphics/host_gpu/metal/metalLabelBlit.h"
+#include "graphics/host_gpu/metal/metalBuffer.h"
+#include "graphics/guest_gpu/guestQueueWake.h"
+#include <cstring>
+#include "graphics/host_gpu/metal/metalShaderCache.h"
 #include "common/logging/log.h"
+#include "common/assert.h"
 
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
@@ -53,13 +64,30 @@ bool MetalContext::Initialize() {
 			return false;
 		}
 
+        // Allow Metal to schedule independent compiler work on more CPU cores.
+        // Opt-in for A/B tests; synchronous requests still need a prewarm queue
+        // to benefit from concurrent compilation of independent shaders.
+        if (@available(macOS 13.3, *)) {
+            if (const char* parallel = std::getenv("KYTY_METAL_PARALLEL_COMPILE");
+                parallel && std::string_view(parallel) == "1") {
+                const auto before = m_device.maximumConcurrentCompilationTaskCount;
+                m_device.shouldMaximizeConcurrentCompilation = YES;
+                std::fprintf(stderr, "[MetalCompile] concurrency %lu -> %lu\n",
+                    (unsigned long)before, (unsigned long)m_device.maximumConcurrentCompilationTaskCount);
+            }
+        }
 		m_command_queue = [m_device newCommandQueue];
-		if (!m_inflight_semaphore) {
-			// KYTY_MAX_INFLIGHT_CBS=<n> (diagnostic): how many submitted-but-unfinished command buffers the CPU may run ahead.
-			intptr_t inflight = kMaxInflightCommandBuffers;
-			if (const char* value = std::getenv("KYTY_MAX_INFLIGHT_CBS"); value != nullptr && std::atoi(value) > 0) inflight = std::atoi(value);
-			m_inflight_semaphore = dispatch_semaphore_create(inflight);
-		}
+        if (!m_inflight_budget) {
+            unsigned inflight=InflightBudget::MaxLimit;
+            if(const char* value=std::getenv("KYTY_MAX_INFLIGHT_CBS")) {
+                char* end=nullptr;
+                const long requested=std::strtol(value,&end,10);
+                if(end!=value && !*end && requested>0 && requested<=InflightBudget::MaxLimit)
+                    inflight=static_cast<unsigned>(requested);
+            }
+            m_inflight_budget=std::make_shared<InflightBudget>(inflight);
+            std::fprintf(stderr,"[MetalInflight] initial_limit=%u max=%u\n",inflight,InflightBudget::MaxLimit);
+        }
 		if (!m_command_queue) {
 			LOGF_COLOR(Log::Color::BrightRed, "Metal: Failed to create command queue!\n");
 			m_device = nil;
@@ -68,6 +96,30 @@ bool MetalContext::Initialize() {
 
 		QueryCapabilities();
 		m_initialized = true;
+        const char* archive=std::getenv("KYTY_METAL_BINARY_ARCHIVE");
+        const char* journal=std::getenv("KYTY_METAL_PIPELINE_JOURNAL");
+        const bool use_archive=archive && std::string_view(archive)=="1";
+        const bool use_journal=journal && std::string_view(journal)=="1";
+        if(use_archive || use_journal) {
+            auto& cache=MetalBinaryCache::Instance();
+            if(cache.Initialize(m_device,{},use_archive)) {
+                const char* warm=std::getenv("KYTY_METAL_PIPELINE_PREWARM");
+                if(warm && (std::string_view(warm)=="ahead" || std::string_view(warm)=="forecast")) {
+                    size_t workers=2;
+                    if(const char* v=std::getenv("KYTY_METAL_PREWARM_WORKERS")) {char* end=nullptr;const auto n=std::strtol(v,&end,10);if(end!=v && !*end && n>=1 && n<=8)workers=static_cast<size_t>(n);}
+                    size_t lookahead=0;
+                    if(std::string_view(warm)=="forecast") {
+                        lookahead=128;
+                        if(const char* v=std::getenv("KYTY_METAL_PREWARM_LOOKAHEAD")){char* end=nullptr;const auto n=std::strtol(v,&end,10);if(end!=v && !*end && n>=16 && n<=4096)lookahead=static_cast<size_t>(n);}
+                    }
+                    cache.PrewarmJournalAhead(workers,lookahead);
+                } else if(warm && std::string_view(warm)=="1") {
+                    const auto begin=std::chrono::steady_clock::now();
+                    const auto count=cache.PrewarmJournalSync();
+                    std::fprintf(stderr,"[PipelinePrewarm] ready=%zu wall_ms=%.3f\n",count,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());
+                }
+            }
+        }
 
 		LOGF_COLOR(Log::Color::BrightGreen,
 		           "Metal backend initialized: %s (Apple10: %s, Metal 4: %s, UMA: %s)\n",
@@ -88,6 +140,7 @@ void MetalContext::Shutdown() {
 
 	WaitUntilIdle();
 	EndCurrentEncoder();
+	MetalBinaryCache::Instance().Shutdown();
 
 	@autoreleasepool {
 		m_current_command_buffer = nil;
@@ -147,6 +200,246 @@ void MetalContext::QueryCapabilities() {
 static uint64_t GpuWatchdogCommitted(const std::string& ops);
 static void     GpuWatchdogCompleted(uint64_t id);
 
+// All commits on the renderer queue (including presentation/readback) go
+// through this lock. Serial assignment and actual commit must be ordered
+// together. Completion handlers never acquire the submission lock.
+static std::mutex s_prefix_submit_mutex;
+static auto s_queue_prefix=std::make_shared<QueueCompletionPrefix>();
+static std::atomic<uint64_t> s_prefix_elided{0};
+// Actual queue commits, not logical scheduler ticks. This covers renderer
+// and tracked helper/present buffers routed through CommitQueueBuffer.
+static std::atomic<uint64_t> s_physical_main{0},s_physical_helper{0},s_physical_fused{0},s_physical_label{0};
+static std::atomic<unsigned> s_retire_mode{0};
+static bool FusedRetirementEnabled(){
+    static const char* control=KYTY_ENV("KYTY_METAL_RETIRE_CONTROL");
+    static const bool enabled=KYTY_ENV("KYTY_METAL_FUSED_RETIRE")!=nullptr;
+    if(!PrefixCompletionEnabled() || PassTimerEnabled() || (!control&&!enabled))return false;
+    // Caller owns the serialized renderer lane. Never change an already
+    // registered handler. Keep profiling's original callback ordering.
+    static auto next=std::chrono::steady_clock::time_point{};
+    if(!control)return true;
+    const auto now=std::chrono::steady_clock::now();
+    if(now>=next){
+        next=now+std::chrono::milliseconds(250);
+        if(FILE* f=std::fopen(control,"r")){
+            unsigned n=0;char extra=0;
+            if(std::fscanf(f,"%u %c",&n,&extra)==1 && n<=1)s_retire_mode.store(n,std::memory_order_relaxed);
+            std::fclose(f);
+        }
+    }
+    return s_retire_mode.load(std::memory_order_relaxed)!=0;
+}
+void PrintPhysicalSubmitCensus(){
+    static const bool on=KYTY_ENV("KYTY_METAL_SUBMIT_CENSUS")!=nullptr;
+    if(!on)return;
+    static uint64_t pm=0,ph=0,pf=0,pl=0,pe=0;
+    auto m=s_physical_main.load(std::memory_order_relaxed),h=s_physical_helper.load(std::memory_order_relaxed),
+        f=s_physical_fused.load(std::memory_order_relaxed),l=s_physical_label.load(std::memory_order_relaxed),
+        e=s_prefix_elided.load(std::memory_order_relaxed);
+    std::fprintf(stderr,"[PhysicalSubmit] mode=%u renderer=%llu helper=%llu fused=%llu label=%llu empty_attach=%llu\n",
+        s_retire_mode.load(std::memory_order_relaxed),(unsigned long long)(m-pm),(unsigned long long)(h-ph),
+        (unsigned long long)(f-pf),(unsigned long long)(l-pl),(unsigned long long)(e-pe));
+    pm=m;ph=h;pf=f;pl=l;pe=e;
+}
+static bool LabelBlitEnabled() {
+    static const bool enabled=[] {
+        const char* v=std::getenv("KYTY_METAL_LABEL_BLIT");
+        return PrefixCompletionEnabled() && v && v[0]=='1';
+    }();
+    return enabled;
+}
+static id<MTLEvent> s_label_prefix_event=nil;
+static std::atomic<uint64_t> s_label_blit_count{0},s_label_blit_batches{0};
+static id<MTLSharedEvent> s_label_tail_event=nil;
+static MTLSharedEventListener* s_label_tail_listener=nil;
+static uint64_t s_label_tail_previous=0;
+static thread_local uint64_t s_owner_tail_tick=0,s_owner_tail_serial=0;
+// Pool ownership is separate from the GPU tail signal. A slot can only
+// be recycled after its physical CB's successful completion callback.
+// Serial assignment, event creation and acquisition are under submit lock.
+struct LabelTailSlot {
+    id<MTLSharedEvent> event=nil;
+    std::atomic_bool busy{false};
+};
+static std::array<LabelTailSlot,8> s_label_tail_pool;
+static size_t s_label_tail_pool_next=0;
+static uint64_t s_label_tail_independent=0,s_label_tail_pool_fallback=0;
+static LabelTailSlot* AcquireLabelTailSlot(id<MTLDevice> device){
+    for(size_t i=0;i<s_label_tail_pool.size();++i){
+        const auto at=(s_label_tail_pool_next+i)%s_label_tail_pool.size();
+        auto& slot=s_label_tail_pool[at];
+        if(slot.busy.exchange(true,std::memory_order_acq_rel))continue;
+        if(!slot.event)slot.event=[device newSharedEvent];
+        if(!slot.event){slot.busy.store(false,std::memory_order_release);continue;}
+        s_label_tail_pool_next=(at+1)%s_label_tail_pool.size();
+        return &slot;
+    }
+    return nullptr;
+}
+static bool LabelTailConfigured(){
+    static const bool on=[] {const char* v=KYTY_ENV("KYTY_METAL_LABEL_TAIL");return v&&v[0]=='1';}();
+    return on && PrefixCompletionEnabled() && !LabelBlitEnabled();
+}
+// Called under the physical queue-submit mutex. Changes affect future
+// arms only; already submitted events keep their original ownership.
+static unsigned LabelTailMode(){
+    if(!LabelTailConfigured())return 0;
+    static const char* path=KYTY_ENV("KYTY_METAL_LABEL_TAIL_CONTROL");
+    static unsigned enabled=path?0:1;
+    static auto next=std::chrono::steady_clock::time_point{};
+    const auto now=std::chrono::steady_clock::now();
+    if(now>=next){
+        next=now+std::chrono::seconds(2);
+        const auto s=s_queue_prefix->TakeLabelTailStats();
+        std::fprintf(stderr,"[LabelTail] mode=%u armed=%llu reached=%llu late=%llu early_actions=%llu independent=%llu pool_fallback=%llu ahead_actions=%llu\n",
+            enabled,(unsigned long long)s.armed,(unsigned long long)s.reached,
+            (unsigned long long)s.late,(unsigned long long)s.early_actions,
+            (unsigned long long)s_label_tail_independent,(unsigned long long)s_label_tail_pool_fallback,(unsigned long long)s.ahead_actions);
+        s_label_tail_independent=s_label_tail_pool_fallback=0;
+        if(path)if(FILE* f=std::fopen(path,"r")){
+            unsigned v=0;char extra=0;
+            if(std::fscanf(f,"%u %c",&v,&extra)==1 && v<=3 && enabled!=v){
+                enabled=v;std::fprintf(stderr,"[LabelTailMode] mode=%u\n",v);
+            }
+            std::fclose(f);
+        }
+    }
+    return enabled;
+}
+
+static void CommitQueueBuffer(id<MTLCommandBuffer> cb,
+                              const std::shared_ptr<CompletionTimeline>& timeline={},uint64_t tick=0,
+                              id<MTLBuffer> label_source=nil,uint64_t label_offset=0,
+                              std::span<const LabelBlitCopy> labels={},
+                              const std::shared_ptr<GuestQueueWake>& label_wake={},
+                              QueueCompletionPrefix::Action publication={},bool allow_label_tail=false,bool chain_safe=false,
+                              MTLCommandBufferHandler retire=nil,bool renderer=false) {
+    EXIT_IF(publication && (!timeline || !PrefixCompletionEnabled()));
+    static const bool census=KYTY_ENV("KYTY_METAL_SUBMIT_CENSUS")!=nullptr;
+    if(census){
+        (renderer?s_physical_main:s_physical_helper).fetch_add(1,std::memory_order_relaxed);
+        if(retire)s_physical_fused.fetch_add(1,std::memory_order_relaxed);
+        if(publication || !labels.empty())s_physical_label.fetch_add(1,std::memory_order_relaxed);
+    }
+    if(!PrefixCompletionEnabled()) {
+        if(retire)[cb addCompletedHandler:retire];
+        [cb commit];return;
+    }
+    std::lock_guard lock(s_prefix_submit_mutex);
+    auto prefix=s_queue_prefix;
+    const uint64_t serial=prefix->Submit();
+    if(timeline)s_owner_tail_tick=s_owner_tail_serial=0;
+    const auto tail_mode=LabelTailMode();
+    LabelTailSlot* tail_slot=nullptr;
+    const bool tail_safe=LabelTailConfigured() && bool(publication);
+    if(timeline)prefix->AttachLatest(timeline,tick,std::move(publication),tail_safe,chain_safe);
+    if(tail_mode && tail_safe && allow_label_tail && labels.empty()) {
+        if(!s_label_tail_listener)
+            s_label_tail_listener=[[MTLSharedEventListener alloc] initWithDispatchQueue:
+                dispatch_queue_create("prospero.label-tail",DISPATCH_QUEUE_SERIAL)];
+        if(s_label_tail_listener){
+            if(tail_mode==2){
+                tail_slot=AcquireLabelTailSlot(cb.device);
+                if(!tail_slot)++s_label_tail_pool_fallback;
+            }
+            if(!tail_slot && !s_label_tail_event)s_label_tail_event=[cb.device newSharedEvent];
+            auto event=tail_slot?tail_slot->event:s_label_tail_event;
+            if(event && prefix->ArmLabelTail(serial,tail_mode==3 && chain_safe)){
+                // Independent slots cannot jump a still-pending older
+                // event on the same object. No extra GPU wait is required.
+                // CPU prefix still enforces prior real completion and all
+                // earlier publication actions, even if events reorder.
+                if(tail_slot)++s_label_tail_independent;
+                else{
+                    if(s_label_tail_previous)[cb encodeWaitForEvent:event value:s_label_tail_previous];
+                    s_label_tail_previous=serial;
+                }
+                [cb encodeSignalEvent:event value:serial];
+                if(timeline && tail_mode==1 && !tail_slot){
+                    s_owner_tail_tick=tick;s_owner_tail_serial=serial;
+                }
+                [event notifyListener:s_label_tail_listener atValue:serial block:^(id<MTLSharedEvent>,uint64_t){
+                    prefix->LabelTailReached(serial);
+                }];
+            }else if(tail_slot){
+                tail_slot->busy.store(false,std::memory_order_release);
+                tail_slot=nullptr;
+            }
+        }
+    }
+    if(LabelBlitEnabled()) {
+        if(!s_label_prefix_event)s_label_prefix_event=[cb.device newEvent];
+        EXIT_IF(!EncodeLabelBlitTail(cb,s_label_prefix_event,serial,label_source,label_offset,labels));
+        if(!labels.empty()) {
+            const auto n=s_label_blit_count.fetch_add(labels.size())+labels.size();
+            const auto batches=++s_label_blit_batches;
+            if(batches<=8 || batches%2000==0)
+                std::fprintf(stderr,"[MetalLabelBlit] batches=%llu labels=%llu last=%zu serial=%llu\n",
+                   (unsigned long long)batches,(unsigned long long)n,labels.size(),(unsigned long long)serial);
+        }
+    } else EXIT_IF(!labels.empty());
+    const auto wake=label_wake;
+    InstallOrderedCompletion(cb,retire,^(id<MTLCommandBuffer> buffer){
+        const bool ok=buffer.status==MTLCommandBufferStatusCompleted;
+        prefix->Finish(serial,ok);
+        if(!ok) {
+            std::fprintf(stderr,"[MetalPrefix] failed submission=%llu status=%ld: %s\n",
+                (unsigned long long)serial,(long)buffer.status,
+                buffer.error?buffer.error.localizedDescription.UTF8String:"unknown");
+            std::fflush(stderr);_exit(3);
+        }
+        // Only real successful completion permits event-slot reuse.
+        // A late notification carries its original immutable serial and
+        // cannot publish a subsequent record or release its resources.
+        if(tail_slot)tail_slot->busy.store(false,std::memory_order_release);
+        // A hint only, never a replacement for WAIT_REG_MEM's actual load.
+        if(wake)wake->PublishLabel();
+    });
+    [cb commit];
+}
+static void AttachQueuePrefix(const std::shared_ptr<CompletionTimeline>& timeline,uint64_t tick,
+                              QueueCompletionPrefix::Action publication={},bool chain_safe=false) {
+    std::lock_guard lock(s_prefix_submit_mutex);
+    s_owner_tail_tick=s_owner_tail_serial=0;
+    const bool tail_safe=LabelTailConfigured() && bool(publication);
+    s_queue_prefix->AttachLatest(timeline,tick,std::move(publication),tail_safe,chain_safe);
+    const auto skipped=++s_prefix_elided;
+    if(skipped%10000u==0)std::fprintf(stderr,"[MetalPrefix] elided=%llu actual=%llu completed=%llu\n",
+        (unsigned long long)skipped,(unsigned long long)s_queue_prefix->Submitted(),
+        (unsigned long long)s_queue_prefix->Completed());
+}
+
+
+// Poll only while acquiring a real renderer command buffer, not on every
+// logical PM4 tick or encoder bind. A control file enables same-scene A/B.
+static void RefreshInflightBudget(const std::shared_ptr<InflightBudget>& budget) {
+    static const char* control=std::getenv("KYTY_METAL_INFLIGHT_CONTROL");
+    static const bool report=control || std::getenv("KYTY_METAL_INFLIGHT_STATS");
+    if(!report || !budget)return;
+    using Clock=std::chrono::steady_clock;
+    static auto poll=Clock::time_point{},next_report=Clock::time_point{};
+    static unsigned previous=0;
+    const auto now=Clock::now();
+    if(control && now>=poll) {
+        poll=now+std::chrono::milliseconds(500);
+        if(FILE* f=std::fopen(control,"r")) {
+            unsigned requested=0;char extra=0;
+            if(std::fscanf(f,"%u %c",&requested,&extra)==1 &&
+               requested!=previous && budget->SetLimit(requested)) {
+                previous=requested;
+                std::fprintf(stderr,"[MetalInflight] control_limit=%u\n",requested);
+            }
+            std::fclose(f);
+        }
+    }
+    if(now>=next_report) {
+        next_report=now+std::chrono::seconds(3);
+        const auto s=budget->TakeStats();
+        std::fprintf(stderr,"[MetalInflight] limit=%u live=%u peak=%u acquire=%llu blocked=%llu wait_ms=%.3f\n",
+            s.limit,s.live,s.peak,(unsigned long long)s.acquisitions,(unsigned long long)s.blocked,s.wait_ns/1.0e6);
+    }
+}
+
 id<MTLCommandBuffer> MetalContext::GetCurrentCommandBuffer() {
 	std::lock_guard lock(m_mutex);
 	// KYTY_SYNC_ENCODERS=1 (diagnostic): every encoder gets a command buffer of its own that finishes before the next one is
@@ -154,27 +447,32 @@ id<MTLCommandBuffer> MetalContext::GetCurrentCommandBuffer() {
 	// through raw GPU addresses and through buffer-backed texture views of the same pages, which Metal's tracking cannot relate).
 	static const bool s_sync_encoders = KYTY_ENV("KYTY_SYNC_ENCODERS") != nullptr;
 	if (s_sync_encoders && m_current_command_buffer && m_command_buffer_handed_out && !m_active_render_encoder && !m_active_compute_encoder) {
-		dispatch_semaphore_t semaphore = m_inflight_semaphore;
-		const uint64_t wd_id = GpuWatchdogCommitted("sync-encoders: " + (KYTY_ENV("KYTY_MTL_GPU_TIME") != nullptr ? KytyTakeCbOps() : std::string()));
+		auto budget = m_inflight_budget;
+		const uint64_t wd_id = GpuWatchdogCommitted("sync-encoders: " + ((KYTY_ENV("KYTY_MTL_GPU_TIME") != nullptr || KYTY_ENV("KYTY_MTL_WATCHDOG_OPS") != nullptr) ? KytyTakeCbOps() : std::string()));
 		[m_current_command_buffer addCompletedHandler:^(id<MTLCommandBuffer>) {
 			GpuWatchdogCompleted(wd_id);
-			if (semaphore) dispatch_semaphore_signal(semaphore);
+			if (budget) budget->Release();
 		}];
 		PassTimerOnCommit(m_current_command_buffer);
-		[m_current_command_buffer commit];
+		CommitQueueBuffer(m_current_command_buffer);
 		[m_current_command_buffer waitUntilCompleted];
 		m_current_command_buffer = nil;
 	}
 	if (!m_current_command_buffer) {
 		m_command_buffer_handed_out = false;
+        m_guest_compute_dispatches=0;
+        m_guest_render_units=0;
+        m_label_tail_host_required=false;
+        m_compute_epoch_event=nil;m_compute_epoch_value=0;
 		if (!m_command_queue) {
 			return nil;
 		}
 		// Backpressure: never let the number of submitted-but-unfinished command
 		// buffers reach IOGPU's internal limit, where -commandBuffer blocks forever.
-		if (m_inflight_semaphore) {
-			dispatch_semaphore_wait(m_inflight_semaphore, DISPATCH_TIME_FOREVER);
-		}
+		if(m_inflight_budget) {
+            RefreshInflightBudget(m_inflight_budget);
+            m_inflight_budget->Acquire();
+        }
 		// KYTY_MTL_FAULT_INFO=1: ask Metal for per-encoder execution status when a command buffer fails.
 		if (KYTY_ENV("KYTY_MTL_FAULT_INFO") != nullptr) {
 			MTLCommandBufferDescriptor* cbd = [[MTLCommandBufferDescriptor alloc] init];
@@ -183,9 +481,10 @@ id<MTLCommandBuffer> MetalContext::GetCurrentCommandBuffer() {
 		} else {
 			m_current_command_buffer = [m_command_queue commandBuffer];
 		}
-		if (!m_current_command_buffer && m_inflight_semaphore) {
-			dispatch_semaphore_signal(m_inflight_semaphore);
-		}
+        if(m_current_command_buffer)++m_guest_buffer_generation;
+		if (!m_current_command_buffer && m_inflight_budget) {
+            m_inflight_budget->Release();
+        }
 	}
 	m_command_buffer_handed_out = true;
 	return m_current_command_buffer;
@@ -197,8 +496,10 @@ void MetalContext::SetActiveRenderEncoder(id<MTLRenderCommandEncoder> encoder) n
 	}
 	if (m_active_render_encoder && encoder != nil) {
 		OrderEnd(m_active_render_encoder); [m_active_render_encoder endEncoding];
+        AbandonHdrPassAudit();
 	}
 	if (m_active_compute_encoder && encoder != nil) {
+        EXIT_IF(m_active_compute_encoder.dispatchType==MTLDispatchTypeConcurrent);
 		OrderEnd(m_active_compute_encoder); [m_active_compute_encoder endEncoding];
 		m_active_compute_encoder = nil;
 	}
@@ -207,14 +508,17 @@ void MetalContext::SetActiveRenderEncoder(id<MTLRenderCommandEncoder> encoder) n
 }
 
 void MetalContext::SetActiveComputeEncoder(id<MTLComputeCommandEncoder> encoder) noexcept {
+    if(encoder && PreparedRender::Enabled())PreparedRender::Get().End();
 	if (m_active_compute_encoder == encoder) {
 		return;
 	}
 	if (m_active_compute_encoder && encoder != nil) {
+        EXIT_IF(m_active_compute_encoder.dispatchType==MTLDispatchTypeConcurrent);
 		OrderEnd(m_active_compute_encoder); [m_active_compute_encoder endEncoding];
 	}
 	if (m_active_render_encoder && encoder != nil) {
 		OrderEnd(m_active_render_encoder); [m_active_render_encoder endEncoding];
+        AbandonHdrPassAudit();
 		m_active_render_encoder = nil;
 	}
 	m_active_compute_encoder = encoder;
@@ -222,12 +526,16 @@ void MetalContext::SetActiveComputeEncoder(id<MTLComputeCommandEncoder> encoder)
 }
 
 void MetalContext::EndCurrentEncoder() {
+    if(PreparedRender::Enabled())PreparedRender::Get().End();
 	if (m_active_render_encoder) {
 		OrderEnd(m_active_render_encoder); [m_active_render_encoder endEncoding];
 		m_active_render_encoder = nil;
+        EndHdrPassAudit(m_current_command_buffer);
 	}
 	if (m_active_compute_encoder) {
-		OrderEnd(m_active_compute_encoder); [m_active_compute_encoder endEncoding];
+        if(!CloseConcurrentComputeEpoch(m_current_command_buffer,m_active_compute_encoder,m_compute_epoch_event,m_compute_epoch_value)){
+            OrderEnd(m_active_compute_encoder); [m_active_compute_encoder endEncoding];
+        }
 		m_active_compute_encoder = nil;
 	}
 	if (!m_pending_fills.empty()) {
@@ -251,6 +559,26 @@ void MetalContext::QueueBlitFill(id buffer, uint64_t offset, uint64_t length, ui
 		if (f.buffer == buffer && f.offset == offset && f.length == length && f.value == value) return;
 	}
 	m_pending_fills.push_back({buffer, offset, length, value});
+}
+
+bool MetalContext::QueueEopLabelBlit(id buffer,uint64_t offset,uint64_t physical,
+                                     uint64_t value,uint32_t size,
+                                     const std::shared_ptr<CompletionTimeline>& timeline,uint64_t tick,
+                                     const std::shared_ptr<GuestQueueWake>& wake) {
+    std::lock_guard lock(m_mutex);
+    if(!LabelBlitEnabled() || !m_current_command_buffer || !buffer || !timeline ||
+       (size!=4 && size!=8) || (offset&(size-1u)) || (physical&(size-1u)) ||
+       m_pending_eop_labels.size()>=256)return false;
+    if(!m_pending_eop_labels.empty() &&
+       (m_eop_label_timeline!=timeline || m_eop_label_tick!=tick))return false;
+    // A repeated/partially overlapping label falls back to the original
+    // ordered CPU callback. It must not race a later blit of the same bytes.
+    for(const auto& e:m_pending_eop_labels)
+        if(physical<e.physical+e.size && e.physical<physical+size)return false;
+    m_eop_label_timeline=timeline;m_eop_label_tick=tick;
+    if(wake)m_eop_label_wake=wake;
+    m_pending_eop_labels.push_back({buffer,offset,physical,value,size});
+    return true;
 }
 
 static std::atomic<uint64_t> s_cb_committed {0};
@@ -281,7 +609,7 @@ static uint64_t GpuWatchdogCommitted(const std::string& ops) {
 		if (limit <= 0.0) return false;
 		std::thread([] {
 			for (;;) {
-				std::this_thread::sleep_for(std::chrono::seconds(1));
+				std::this_thread::sleep_for(std::chrono::milliseconds(250));
 				// Compute-indirect arguments the total-groups guard had to zero (garbage counts where a producer's should be).
 				const std::string guard_line = Libs::Graphics::Metal::KytyPollIndirectGuard();
 				if (!guard_line.empty()) std::fprintf(stderr, "%s\n", guard_line.c_str());
@@ -316,26 +644,65 @@ static void GpuWatchdogCompleted(uint64_t id) {
 
 // A command buffer some path commits and waits on itself (a helper copy, a readback, a dump): registered with the watchdog so a hang in it is
 // named too. Call before commit. `what` says which path.
-void KytyWatchCommandBuffer(id commandBuffer, const char* what) {
+void KytyCommitTrackedCommandBuffer(id commandBuffer, const char* what) {
 	if (commandBuffer == nil) return;
 	const uint64_t id_ = GpuWatchdogCommitted(std::string(what));
 	[(id<MTLCommandBuffer>)commandBuffer addCompletedHandler:^(id<MTLCommandBuffer>) { GpuWatchdogCompleted(id_); }];
+    CommitQueueBuffer((id<MTLCommandBuffer>)commandBuffer);
 }
 
-void MetalContext::CommitCommandBuffer(bool wait) {
-	std::lock_guard lock(m_mutex);
+void MetalContext::CommitCommandBuffer(bool wait, std::shared_ptr<CompletionTimeline> timeline, uint64_t tick,
+                                       QueueCompletionPrefix::Action publication,bool chain_safe) {
+    EXIT_IF(publication && (!timeline || !PrefixCompletionEnabled()));
+    // If an earlier path committed the encoder already, submit an empty
+    // marker on the SAME renderer queue rather than pretending it completed.
+    // Acquire through the ordinary in-flight budget/watchdog path.
+    const bool coalesce=PrefixCompletionEnabled()&&!wait;
+    if(timeline && !coalesce && GetCurrentCommandBuffer()==nil) {
+        timeline->Fail(tick);
+        EXIT("Metal timeline could not acquire command buffer\n");
+    }
+    std::unique_lock lock(m_mutex);
+    const bool take_labels=timeline && !m_pending_eop_labels.empty() &&
+        m_eop_label_timeline==timeline;
+    if(take_labels)EXIT_IF(tick!=m_eop_label_tick);
+    if(coalesce && !m_current_command_buffer && (!m_pending_fills.empty() || take_labels)) {
+        lock.unlock();
+        if(GetCurrentCommandBuffer()==nil)EXIT("Metal pending fills lost their command buffer\n");
+        lock.lock();
+    }
 	EndCurrentEncoder();
-
+    if(coalesce && timeline && !m_current_command_buffer) {
+        AttachQueuePrefix(timeline,tick,std::move(publication),chain_safe);
+        return;
+    }
 	if (m_current_command_buffer) {
-		dispatch_semaphore_t semaphore = m_inflight_semaphore;
+		auto budget = m_inflight_budget;
 		std::string cb_ops;
-		if (KYTY_ENV("KYTY_MTL_GPU_TIME") != nullptr) {
-			cb_ops = KytyTakeCbOps();
-			m_current_command_buffer.label = [NSString stringWithUTF8String:cb_ops.c_str()];
-		}
+        if (KYTY_ENV("KYTY_MTL_GPU_TIME") != nullptr || KYTY_ENV("KYTY_MTL_WATCHDOG_OPS") != nullptr) {
+            cb_ops=KytyTakeCbOps();
+            if(KYTY_ENV("KYTY_MTL_GPU_TIME")!=nullptr)
+                m_current_command_buffer.label=[NSString stringWithUTF8String:cb_ops.c_str()];
+        }
 		const uint64_t wd_id = GpuWatchdogCommitted(cb_ops.empty() ? std::string("commit") : cb_ops);
-		if (semaphore) {
-			[m_current_command_buffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+        if(timeline && !PrefixCompletionEnabled()) {
+            [m_current_command_buffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+                if(buffer.status==MTLCommandBufferStatusCompleted) {
+                    timeline->Complete(tick);
+                } else {
+                    timeline->Fail(tick);
+                    // Do not publish guest completion after failed GPU work.
+                    std::fprintf(stderr,"[MetalTimeline] failed tick=%llu status=%ld\n",(unsigned long long)tick,(long)buffer.status);
+                    std::fflush(stderr);
+                    _exit(3);
+                }
+            }];
+            if(tick%2000==0) std::fprintf(stderr,"[MetalTimeline] submitted=%llu completed=%llu\n",
+                (unsigned long long)tick,(unsigned long long)timeline->Completed());
+        }
+        MTLCommandBufferHandler deferred_retire=nil;
+		if (budget) {
+            MTLCommandBufferHandler retire=^(id<MTLCommandBuffer> buffer) {
 				// KYTY_GPU_BUSY=1: share of wall time the GPU spent executing our command buffers, every ~3 s (is the frame GPU-bound?).
 				// Overlapping buffers are merged: only the part after the latest end seen so far counts.
 				static const bool s_busy = KYTY_ENV("KYTY_GPU_BUSY") != nullptr;
@@ -382,34 +749,122 @@ void MetalContext::CommitCommandBuffer(bool wait) {
 				}
 				GpuWatchdogCompleted(wd_id);
 				s_cb_completed.fetch_add(1, std::memory_order_relaxed);
-				dispatch_semaphore_signal(semaphore);
-			}];
+				budget->Release();
+			};
+            if(FusedRetirementEnabled())deferred_retire=retire;
+            else [m_current_command_buffer addCompletedHandler:retire];
 		}
 		s_cb_committed.fetch_add(1, std::memory_order_relaxed);
 		PassTimerOnCommit(m_current_command_buffer);
-		[m_current_command_buffer commit];
+        if(take_labels) {
+            // One immutable staging slice and one encoder for the whole
+            // batch. Dynamic ring rollover retains older backing in CBs.
+            auto staging=MetalBufferManager::Instance().AllocateDynamic(m_pending_eop_labels.size()*8,8);
+            EXIT_IF(!staging.IsValid() || !staging.cpu_addr);
+            std::vector<LabelBlitCopy> copies;copies.reserve(m_pending_eop_labels.size());
+            for(size_t i=0;i<m_pending_eop_labels.size();++i) {
+                const auto& e=m_pending_eop_labels[i];
+                std::memcpy(static_cast<uint8_t*>(staging.cpu_addr)+8*i,&e.value,8);
+                copies.push_back({e.buffer,e.offset,e.size});
+            }
+            CommitQueueBuffer(m_current_command_buffer,timeline,tick,staging.buffer,staging.offset,
+                              copies,m_eop_label_wake,std::move(publication),false,false,deferred_retire,true);
+            m_pending_eop_labels.clear();m_eop_label_timeline.reset();m_eop_label_wake.reset();m_eop_label_tick=0;
+        } else CommitQueueBuffer(m_current_command_buffer,timeline,tick,nil,0,{}, {},std::move(publication),
+            !wait && !m_label_tail_host_required && !PassTimerEnabled(),chain_safe,deferred_retire,true);
 		if (wait) {
 			[m_current_command_buffer waitUntilCompleted];
+            if(PrefixCompletionEnabled()&&!s_queue_prefix->WaitIdle())EXIT("Metal queue completion failed\n");
 		}
 		m_current_command_buffer = nil;
 	}
 }
 
+MetalContext::TailPollResult MetalContext::PollSubmittedLabelTail(uint64_t tick,uint32_t budget_us) {
+    if(!budget_us || !tick || s_owner_tail_tick!=tick || !s_owner_tail_serial)
+        return TailPollResult::Unavailable;
+    const auto serial=std::exchange(s_owner_tail_serial,0ull);
+    s_owner_tail_tick=0;
+    // The chained event is never recycled. Acquire its strong reference
+    // under the same submit lock that installs it; do not hold that lock
+    // during a poll or publication/wakeup.
+    id<MTLSharedEvent> event;
+    {
+        std::lock_guard lock(s_prefix_submit_mutex);
+        event=s_label_tail_event;
+    }
+    if(!event)return TailPollResult::Unavailable;
+    // Mode 1000 is a native shared-event wait, not a longer spin.
+    // It is bounded to one millisecond, only for the exact current
+    // owner tick with a real chained tail. The original guest predicate
+    // still gates progress. Keep the asynchronous listener registered.
+    if(budget_us==1000){
+        if(event.signaledValue<serial &&
+           ![event waitUntilSignaledValue:serial timeoutMS:1])return TailPollResult::Timeout;
+        if(event.signaledValue<serial)return TailPollResult::Timeout;
+        s_queue_prefix->LabelTailReached(serial);
+        return TailPollResult::Observed;
+    }
+    // Read the actual GPU signal, NOT a software scheduled tick.
+    const auto until=std::chrono::steady_clock::now()+std::chrono::microseconds(std::min(budget_us,256u));
+    do {
+        if(event.signaledValue>=serial){
+            s_queue_prefix->LabelTailReached(serial);
+            return TailPollResult::Observed;
+        }
+        // Bound host CPU use; this thread must remain responsive to work.
+        for(unsigned i=0;i<16;++i){
+#if defined(__aarch64__) || defined(__arm64__)
+            asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+            asm volatile("pause" ::: "memory");
+#else
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+        }
+    }while(std::chrono::steady_clock::now()<until);
+    return TailPollResult::Timeout;
+}
+
+bool MetalContext::KeepComputeRoundOpen(uint64_t& generation,uint32_t& dispatches) {
+    std::lock_guard lock(m_mutex);
+    if(!PrefixCompletionEnabled() || KYTY_ENV("KYTY_SYNC_FLUSH") ||
+       KYTY_ENV("KYTY_SYNC_ENCODERS") || PassTimerEnabled() || PreparedRender::Enabled() ||
+       !m_current_command_buffer || !m_guest_compute_dispatches || m_guest_render_units ||
+       m_active_render_encoder || m_label_tail_host_required || !m_pending_fills.empty() ||
+       !m_pending_eop_labels.empty())return false;
+    EndCurrentEncoder();
+    generation=m_guest_buffer_generation;
+    dispatches=m_guest_compute_dispatches;
+    return true;
+}
+bool MetalContext::ComputeRoundExtended(uint64_t generation,uint32_t dispatches) {
+    std::lock_guard lock(m_mutex);
+    return m_current_command_buffer && m_guest_buffer_generation==generation &&
+        m_guest_compute_dispatches>dispatches;
+}
+bool MetalContext::HasOpenWork() {
+    std::lock_guard lock(m_mutex);
+    return m_current_command_buffer!=nil || !m_pending_fills.empty() || !m_pending_eop_labels.empty() ||
+           m_active_render_encoder!=nil || m_active_compute_encoder!=nil;
+}
+
 void MetalContext::WaitUntilIdle() {
 	EndCurrentEncoder();
 	if (m_current_command_buffer) {
-		dispatch_semaphore_t semaphore = m_inflight_semaphore;
+		auto budget = m_inflight_budget;
 		// The CPU waits here for everything recorded since the last commit (the CP's BufferWait): the watchdog must see this buffer too.
-		const uint64_t wd_id = GpuWatchdogCommitted("WaitUntilIdle: " + (KYTY_ENV("KYTY_MTL_GPU_TIME") != nullptr ? KytyTakeCbOps() : std::string()));
+		const uint64_t wd_id = GpuWatchdogCommitted("WaitUntilIdle: " + ((KYTY_ENV("KYTY_MTL_GPU_TIME") != nullptr || KYTY_ENV("KYTY_MTL_WATCHDOG_OPS") != nullptr) ? KytyTakeCbOps() : std::string()));
 		[m_current_command_buffer addCompletedHandler:^(id<MTLCommandBuffer>) {
 			GpuWatchdogCompleted(wd_id);
-			if (semaphore) dispatch_semaphore_signal(semaphore);
+			if (budget) budget->Release();
 		}];
 		PassTimerOnCommit(m_current_command_buffer);
-		[m_current_command_buffer commit];
+		CommitQueueBuffer(m_current_command_buffer);
 		[m_current_command_buffer waitUntilCompleted];
 		m_current_command_buffer = nil;
 	}
+    if(PrefixCompletionEnabled()&&!s_queue_prefix->WaitIdle())EXIT("Metal queue completion failed\n");
 }
 
 // KYTY_MEM_LOG=1: process footprint and Metal allocation every ~3 s (finds unbounded growth).

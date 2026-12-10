@@ -475,11 +475,28 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 				return static_cast<uint64_t>(std::bit_cast<int64_t>(a) >> (b & 63u));
 			});
 			return;
-		case ValueOpcode::BitwiseAnd32:
-			if (!FoldU32(inst, [](uint32_t a, uint32_t b) { return a & b; })) {
-				ReplaceBinaryIdentity(inst, Type::U32, 0xffffffffu);
-			}
-			return;
+        case ValueOpcode::BitwiseAnd32: {
+            if(FoldU32(inst,[](uint32_t a,uint32_t b){return a&b;}))return;
+            // A logical shift inserts known zero bits. Fold a mask contained
+            // entirely within those bits, regardless of operand order.
+            // Shifts use the same modulo-32 semantics as FoldU32 above.
+            for(uint32_t i=0;i<2;++i) {
+                const auto mask=Arg(inst,i);
+                const auto* shift=Arg(inst,1-i).TryInstruction();
+                if(!IsImmediate(mask,Type::U32))continue;
+                if(mask.U32()==0u){Replace(inst,Value(0u));return;}
+                if(!shift)continue;
+                const auto op=shift->GetOpcode();
+                if(op!=ValueOpcode::ShiftLeftLogical32 && op!=ValueOpcode::ShiftRightLogical32)continue;
+                const auto count=Arg(*shift,1);
+                if(!IsImmediate(count,Type::U32))continue;
+                const uint32_t bits=count.U32()&31u;
+                const uint32_t possible=op==ValueOpcode::ShiftLeftLogical32?UINT32_MAX<<bits:UINT32_MAX>>bits;
+                if((mask.U32()&possible)==0u){Replace(inst,Value(0u));return;}
+            }
+            ReplaceBinaryIdentity(inst,Type::U32,0xffffffffu);
+            return;
+        }
 		case ValueOpcode::BitwiseAnd64:
 			if (!FoldU64(inst, [](uint64_t a, uint64_t b) { return a & b; })) {
 				ReplaceBinaryIdentity(inst, Type::U64, UINT64_MAX);

@@ -2,6 +2,7 @@
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_HARDWARECONTEXT_H_
 
 #include "common/abi.h"
+#include "common/assert.h"
 #include "common/common.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 
@@ -818,6 +819,16 @@ public:
 	void SetBlendColor(const BlendColor& color) { m_blend_color = color; }
 	[[nodiscard]] const ClipControl& GetClipControl() const { return m_clip_control; }
 	void SetClipControl(const ClipControl& control) { m_clip_control = control; }
+	// PA_CL_UCP coefficients are independent register state, even while UCP_ENA is zero.
+	// Keep their exact bits across context push/pop; do not normalize NaNs or signed zero.
+	void SetUserClipPlaneWord(uint32_t word, uint32_t value) {
+		EXIT_IF(word >= 24);
+		m_user_clip_plane_words[word] = value;
+	}
+	[[nodiscard]] uint32_t GetUserClipPlaneWord(uint32_t word) const {
+		EXIT_IF(word >= 24);
+		return m_user_clip_plane_words[word];
+	}
 	[[nodiscard]] const RenderControl& GetRenderControl() const { return m_render_control; }
 	void SetRenderControl(const RenderControl& control) { m_render_control = control; }
 	[[nodiscard]] const DepthRenderOverride& GetDepthRenderOverride() const {
@@ -913,6 +924,7 @@ private:
 	uint32_t        m_render_target_mask = 0;
 	ScreenViewport  m_screen_viewport;
 	ClipControl     m_clip_control;
+	uint32_t        m_user_clip_plane_words[24] {};
 	ColorControl    m_color_control;
 	ScanModeControl m_scan_mode_control;
 

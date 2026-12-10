@@ -253,7 +253,21 @@ bool MaterializeIndirectImage(const ResourcePlan& program,
 		} else {
 			return false;
 		}
-		if (indirect.material_source == UINT32_MAX) {
+        if(indirect.direct_record_stride) {
+            uint32_t count=0;
+            if(table_value.dword_count!=4 || table.Stride()!=indirect.direct_record_stride ||
+               table.SwizzleEnabled() || table.AddTid() || table.Type()!=0 ||
+               indirect.table_offset>indirect.direct_record_stride-32u ||
+               !clean.Evaluate(indirect.key_count,count) ||
+               table.NumRecords()>MaxIndirectImageProbes || count>MaxIndirectImageProbes ||
+               table_size>UINT32_MAX-indirect.direct_record_stride)return false;
+            // The one-based masked selector may yield UINT_MAX for zero.
+            // Its U32 product is far beyond the admitted table size.
+            count=std::min(count,table.NumRecords());
+            keys.resize(count);
+            std::iota(keys.begin(),keys.end(),0u);
+            keys.push_back(UINT32_MAX);
+        } else if (indirect.material_source == UINT32_MAX) {
 			uint32_t key_count = 0;
 			const bool evaluated = clean.Evaluate(indirect.key_count, key_count);
 			if (std::bit_cast<int32_t>(key_count) <= 0) key_count = 0;
@@ -330,7 +344,9 @@ bool MaterializeIndirectImage(const ResourcePlan& program,
 		DescriptorValue candidate;
 		candidate.dword_count = 8u;
 		if (sources.empty()) {
-			const auto table_offset = (key << 5u) + indirect.table_offset;
+			const uint64_t table_offset = indirect.direct_record_stride ?
+                (uint64_t(key)*indirect.direct_record_stride+indirect.table_offset) :
+                uint64_t((key<<5u)+indirect.table_offset);
 			if (!ReadScalarTable(table_base, table_size, table_offset, runtime, candidate.dwords)) {
 				return false;
 			}
@@ -342,7 +358,7 @@ bool MaterializeIndirectImage(const ResourcePlan& program,
 			candidate.dwords.fill(0);
 		}
 		uint32_t ordinal = 0;
-		if (entry == 0) {
+		if (entry == 0 && !indirect.direct_record_stride) {
 			snapshot.images[image_index] = candidate;
 		} else if (snapshot.images[image_index] != candidate) {
 			const auto found = std::find(snapshot.images.begin() + children_begin,
@@ -826,20 +842,22 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	plan.resource_tracking_complete = program.resource_tracking_complete;
 
 	std::unordered_map<const Inst*, Inst*> cloned;
+    std::unordered_map<const Inst*,Value> forwarded;
 	std::function<Value(Value)>            Clone = [&](Value value) -> Value {
 		value              = value.Resolve();
 		const auto* source = value.TryInstruction();
 		if (source == nullptr) {
 			return value;
 		}
+        if(const auto found=cloned.find(source);found!=cloned.end())return Value(found->second);
+        if(const auto found=forwarded.find(source);found!=forwarded.end())return found->second;
 		if (source->GetOpcode() == ValueOpcode::Phi) {
 			const auto invariant = ResolveInvariantPhi(program, value);
 			if (!invariant.IsEmpty() && invariant != value) {
-				return Clone(invariant);
+                const auto result=Clone(invariant);
+                forwarded.emplace(source,result);
+                return result;
 			}
-		}
-		if (const auto found = cloned.find(source); found != cloned.end()) {
-			return Value(found->second);
 		}
 		auto& target =
 		    plan.value_storage.emplace_back(source->GetOpcode(), source->Flags<uint64_t>());
@@ -917,7 +935,8 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 			continue;
 		}
 		plan.requires_specialization_memory = true;
-		capture_image_reads |= !source->indirect_image->selector_mask.IsEmpty() ||
+		capture_image_reads |= source->indirect_image->direct_record_stride!=0 ||
+                               !source->indirect_image->selector_mask.IsEmpty() ||
 		                       !source->indirect_image->sources.empty();
 		MarkCleanFlatSlots(plan, Source(plan, source->indirect_image->material_source),
 		                   plan.clean_flat_slots, source->indirect_image->selector_mask);
@@ -969,10 +988,17 @@ template <typename Walker>
 static bool MaterializeWith(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
                           DescriptorEvaluationMode mode, DescriptorEvaluationStats* stats) {
-	if (!program.resource_tracking_complete ||
-	    (program.requires_specialization_memory && runtime.read_specialization_memory == nullptr)) {
-		return false;
-	}
+    const auto failure = [&](const char* phase, uint32_t index = UINT32_MAX) {
+        std::fprintf(stderr, "[ResourceMaterialize] hash=0x%016llx stage=%u phase=%s index=%u tracking=%u flat=%u user_data=%zu required_clean=%u\n",
+            (unsigned long long)program.shader_hash, (unsigned)program.stage, phase, index,
+            (unsigned)program.resource_tracking_complete, (unsigned)program.srt_plan_complete,
+            runtime.user_data.size(), (unsigned)program.requires_specialization_memory);
+        return false;
+    };
+    if (!program.resource_tracking_complete ||
+        (program.requires_specialization_memory && runtime.read_specialization_memory == nullptr)) {
+        return failure("plan");
+    }
 	const bool capture_reads = program.capture_specialization_reads;
 	auto& reads = snapshot.specialization_reads;
 	reads.clear();
@@ -992,7 +1018,7 @@ static bool MaterializeWith(const ResourcePlan& program, const SrtRuntime& runti
 	Walker walker(program, observed, program.clean_flat_slots, &clean, inactive_mask, mode, stats);
 	{ SrtPhaseProfile phase(runtime.profile, SrtEvaluationProfile::Flat);
 	if (!walker.RefreshFlatBuffer(snapshot.flattened_srt)) {
-		return false;
+        return failure("flat-srt");
 	} }
 	const auto active = std::span<const uint8_t>(program.active_sources);
 	{ SrtPhaseProfile phase(runtime.profile, SrtEvaluationProfile::Uniform);
@@ -1027,7 +1053,7 @@ static bool MaterializeWith(const ResourcePlan& program, const SrtRuntime& runti
 	for (uint32_t i = 0; i < program.info.buffers.size(); ++i) {
 		if (!evaluate(program.info.buffers[i].source, snapshot.buffers[i],
 		              program.info.buffers[i].written)) {
-			return false;
+            return failure("buffer", i);
 		}
 		auto&                descriptor_value = snapshot.buffers[i];
 		ShaderBufferResource descriptor;
@@ -1075,7 +1101,7 @@ static bool MaterializeWith(const ResourcePlan& program, const SrtRuntime& runti
 		};
 		const auto* source = Source(program, image.source);
 		if (source == nullptr) {
-			return false;
+            return failure("image-source", i);
 		}
 		if (source->indirect_image.has_value()) {
 			snapshot.images[i] = {.dword_count = 8u};
@@ -1084,11 +1110,11 @@ static bool MaterializeWith(const ResourcePlan& program, const SrtRuntime& runti
 			}
 			const auto& indirect = *source->indirect_image;
 			if (!MaterializeIndirectImage(program, indirect, i, observed, clean, snapshot, specialization)) {
-				return false;
+                return failure("indirect-image", i);
 			}
 		} else {
 			if (!evaluate(image.source, snapshot.images[i], image.written)) {
-				return false;
+                return failure("image", i);
 			}
 			if (!ValidImageDescriptor(snapshot.images[i], image.r128)) {
 				snapshot.images[i].dwords.fill(0);
@@ -1100,7 +1126,7 @@ static bool MaterializeWith(const ResourcePlan& program, const SrtRuntime& runti
 	snapshot.samplers.resize(program.info.samplers.size());
 	for (uint32_t i = 0; i < program.info.samplers.size(); ++i) {
 		if (!evaluate(program.info.samplers[i].source, snapshot.samplers[i])) {
-			return false;
+            return failure("sampler", i);
 		}
 		if (program.info.samplers[i].gather_lod) {
 			const auto control = snapshot.samplers[i].dwords[2];
@@ -1116,7 +1142,7 @@ static bool MaterializeWith(const ResourcePlan& program, const SrtRuntime& runti
 	}
 	SrtPhaseProfile phase(runtime.profile, SrtEvaluationProfile::Specialization);
 	snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
-	return BuildResourceSpecialization(program, snapshot, specialization);
+	return BuildResourceSpecialization(program, snapshot, specialization) || failure("specialization");
 }
 
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,

@@ -9,6 +9,8 @@
 
 #if defined(__APPLE__)
 #include "graphics/host_gpu/metal/metalRenderer.h"
+#include "graphics/host_gpu/metal/metalCompletionTimeline.h"
+#include <memory>
 #endif
 
 namespace Libs::Graphics {
@@ -26,11 +28,14 @@ public:
 		return m_current_tick.load(std::memory_order_acquire);
 	}
 	[[nodiscard]] uint64_t KnownGpuTick() const noexcept {
-		return m_gpu_tick.load(std::memory_order_acquire);
+		#if defined(__APPLE__)
+        if (m_metal_timeline) return m_metal_timeline->Completed();
+#endif
+        return m_gpu_tick.load(std::memory_order_acquire);
 	}
 	[[nodiscard]] bool     IsFree(uint64_t tick) const noexcept {
 #if defined(__APPLE__)
-		if (Metal::UseNativeMetalBackend()) return true;
+		if (Metal::UseNativeMetalBackend()) return !m_metal_timeline || m_metal_timeline->IsComplete(tick);
 #endif
 		return KnownGpuTick() >= tick;
 	}
@@ -39,11 +44,17 @@ public:
 	}
 	[[nodiscard]] vk::Semaphore Handle() const noexcept { return m_semaphore; }
 
+#if defined(__APPLE__)
+    [[nodiscard]] std::shared_ptr<Metal::CompletionTimeline> MetalTimeline() const noexcept { return m_metal_timeline; }
+#endif
 	void Refresh();
 	void Wait(uint64_t tick, std::source_location site = std::source_location::current());
 	void SetProfiler(CommandScheduler* scheduler) noexcept { m_profiler = scheduler; }
 
 private:
+#if defined(__APPLE__)
+    std::shared_ptr<Metal::CompletionTimeline> m_metal_timeline;
+#endif
 	GraphicContext&       m_graphics;
 	CommandScheduler*     m_profiler = nullptr;
 	vk::Semaphore         m_semaphore = nullptr;

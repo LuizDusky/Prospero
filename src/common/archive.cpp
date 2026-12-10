@@ -1,4 +1,5 @@
 #include "common/archive.h"
+#include "common/pkg/PkgUnpacker.h"
 
 #include "common/stringUtils.h"
 
@@ -107,39 +108,26 @@ std::shared_ptr<ArchiveReader> OpenZArchive(const std::filesystem::path& path) {
 // the file index and bounded offset reads of the original, read-only package.
 class FpkgArchiveReader final: public ArchiveReader {
 public:
+	explicit FpkgArchiveReader(std::unique_ptr<Pkg::FihReader> native): m_native(std::move(native)) {}
 	FpkgArchiveReader(int socket, pid_t child): m_socket(socket), m_child(child) {}
 	~FpkgArchiveReader() override {
+		if (m_native) return;
 		close(m_socket);
 		while (waitpid(m_child, nullptr, 0) < 0 && errno == EINTR) {}
 	}
 
 	bool LoadIndex() {
-		uint32_t size = 0;
-		if (!Receive(&size, sizeof(size)) || size == 0 || size > MaxMessageSize) {
-			kill(m_child, SIGTERM);
-			return false;
-		}
-		std::string data(size, '\0');
-		if (!Receive(data.data(), size)) {
-			kill(m_child, SIGTERM);
-			return false;
-		}
-
-		const auto index = nlohmann::json::parse(data, nullptr, false);
-		if (!index.is_array()) {
-			return false;
-		}
+		std::vector<Pkg::PfsFileSummary> helper_index;
+		if (!m_native && !LoadHelperIndex(helper_index)) return false;
+		const auto& index = m_native ? m_native->Files() : helper_index;
 		m_files.emplace("", Entry {0, 0, false});
-		for (uint32_t i = 0; i < index.size(); ++i) {
-			const auto& member = index[i];
-			if (!member.is_object() || !member.contains("path") || !member.contains("size") ||
-			    !member["path"].is_string() || !member["size"].is_number_unsigned()) {
-				return false;
-			}
-			const auto& path = member["path"].get_ref<const std::string&>();
-			if (!ValidPath(path) ||
-			    !m_files.emplace(path, Entry {i, member["size"].get<uint64_t>(), true}).second) {
-				return false;
+		for (size_t i = 0; i < index.size(); ++i) {
+			const auto& path = index[i].path;
+			if (!ValidPath(path)) return false;
+			auto [it, added_file] = m_files.try_emplace(path, Entry {i, index[i].size, true});
+			if (!added_file) {
+				if (!m_native || !it->second.is_file) return false;
+				it->second = Entry {i, index[i].size, true};
 			}
 			for (auto parent = path.rfind('/'); parent != std::string::npos;) {
 				const auto [dir, added] = m_files.try_emplace(path.substr(0, parent), Entry {0, 0, false});
@@ -174,6 +162,7 @@ public:
 	}
 
 	uint64_t Read(uint64_t id, uint64_t offset, uint32_t size, void* data) override {
+		if (m_native) return m_native->Read(id, offset, data, size) ? size : 0;
 		struct Request {
 			uint32_t file;
 			uint32_t size;
@@ -191,6 +180,29 @@ public:
 	}
 
 private:
+	bool LoadHelperIndex(std::vector<Pkg::PfsFileSummary>& files) {
+		uint32_t size = 0;
+		if (!Receive(&size, sizeof(size)) || size == 0 || size > MaxMessageSize) {
+			kill(m_child, SIGTERM);
+			return false;
+		}
+		std::string data(size, '\0');
+		if (!Receive(data.data(), size)) {
+			kill(m_child, SIGTERM);
+			return false;
+		}
+
+		const auto json = nlohmann::json::parse(data, nullptr, false);
+		if (!json.is_array()) {
+			return false;
+		}
+		for (const auto& item : json) {
+			if (!item.is_object() || !item.contains("path") || !item.contains("size") ||
+			    !item["path"].is_string() || !item["size"].is_number_unsigned()) return false;
+			files.push_back({item["path"].get<std::string>(), item["size"].get<uint64_t>()});
+		}
+		return true;
+	}
 	static constexpr uint32_t MaxMessageSize = 8u << 20;
 
 	static bool ValidPath(std::string_view path) {
@@ -241,8 +253,9 @@ private:
 		return true;
 	}
 
-	int m_socket;
-	pid_t m_child;
+	std::unique_ptr<Pkg::FihReader> m_native;
+	int m_socket = -1;
+	pid_t m_child = -1;
 	bool m_failed = false; // Reads run on the single archive I/O thread.
 	std::map<std::string, Entry, std::less<>> m_files;
 	std::map<std::string, std::vector<File::DirEntry>, std::less<>> m_children;
@@ -250,7 +263,17 @@ private:
 
 std::shared_ptr<ArchiveReader> OpenFpkg(const std::filesystem::path& path) {
 	const char* helper = std::getenv("KYTY_FPKG_READER");
-	if (helper == nullptr || helper[0] != '/' || access(helper, X_OK) != 0) {
+	if (!helper || !*helper) {
+		std::string error;
+		auto native = Pkg::OpenFihReader(path, error);
+		if (!native) {
+			std::fprintf(stderr, "Native package reader: %s\n", error.c_str());
+			return {};
+		}
+		auto reader = std::make_shared<FpkgArchiveReader>(std::move(native));
+		return reader->LoadIndex() ? reader : nullptr;
+	}
+	if (helper[0] != '/' || access(helper, X_OK) != 0) {
 		std::fprintf(stderr, "Set KYTY_FPKG_READER to the executable path of a local FPKG reader.\n");
 		return {};
 	}

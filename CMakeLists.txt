@@ -450,6 +450,18 @@ endfunction()
 
 add_kyty_full_emulator_test(shader_cfg_tests "${KYTY_TESTS_DIR}/shaderCfgTests.cpp")
 
+add_executable(guest_queue_wake_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/GuestQueueWakeTests.cpp")
+target_link_libraries(guest_queue_wake_tests PRIVATE common)
+target_compile_features(guest_queue_wake_tests PRIVATE cxx_std_20)
+
+add_executable(pm4_root_snapshot_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/Pm4RootSnapshotTests.cpp")
+target_include_directories(pm4_root_snapshot_tests PRIVATE "${KYTY_SOURCE_DIR}")
+target_compile_features(pm4_root_snapshot_tests PRIVATE cxx_std_20)
+add_executable(pm4_prepare_pool_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/Pm4PreparePoolTests.cpp")
+target_include_directories(pm4_prepare_pool_tests PRIVATE "${KYTY_SOURCE_DIR}")
+target_compile_features(pm4_prepare_pool_tests PRIVATE cxx_std_20)
+
+
 add_executable(shader_optimizer_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ShaderOptimizerTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/backend/spirv/SpirvOptimizer.cpp"
@@ -575,6 +587,10 @@ add_executable(save_data_memory_tests EXCLUDE_FROM_ALL
 target_link_libraries(save_data_memory_tests common fmt::fmt)
 target_include_directories(save_data_memory_tests PRIVATE ${inc_headers})
 
+add_executable(font_metrics_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FontMetricsTests.cpp")
+target_link_libraries(font_metrics_tests common fmt::fmt FFmpeg::ffmpeg)
+target_include_directories(font_metrics_tests PRIVATE ${inc_headers})
+
 add_executable(png_enc_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PngEncTests.cpp")
 target_link_libraries(png_enc_tests common fmt::fmt)
 target_include_directories(png_enc_tests PRIVATE ${inc_headers})
@@ -617,6 +633,18 @@ add_executable(image_page_table_tests EXCLUDE_FROM_ALL
 )
 target_link_libraries(image_page_table_tests common fmt::fmt)
 target_include_directories(image_page_table_tests PRIVATE ${inc_headers})
+
+add_executable(kytx_pkg_unpack
+	"${KYTY_SOURCE_DIR}/tools/pkgUnpackMain.cpp"
+)
+target_link_libraries(kytx_pkg_unpack common)
+target_include_directories(kytx_pkg_unpack PRIVATE ${inc_headers})
+
+add_executable(pkg_unpacker_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/PkgUnpackerTests.cpp"
+)
+target_link_libraries(pkg_unpacker_tests common)
+target_include_directories(pkg_unpacker_tests PRIVATE ${inc_headers})
 
 add_kyty_full_emulator_test(shader_recompiler_compute_tests "${KYTY_TESTS_DIR}/ShaderRecompilerComputeTests.cpp")
 
@@ -666,12 +694,16 @@ if(BUILD_TESTING)
 	set_tests_properties(emulator_present_mode_invalid PROPERTIES WILL_FAIL TRUE)
 	add_test(NAME ime_dialog COMMAND $<TARGET_FILE:ime_dialog_tests>)
 	add_test(NAME shader_cfg COMMAND $<TARGET_FILE:shader_cfg_tests>)
+	add_test(NAME guest_queue_wake COMMAND $<TARGET_FILE:guest_queue_wake_tests>)
+	add_test(NAME pm4_root_snapshot COMMAND $<TARGET_FILE:pm4_root_snapshot_tests>)
+	add_test(NAME pm4_prepare_pool COMMAND $<TARGET_FILE:pm4_prepare_pool_tests>)
 	add_test(NAME shader_optimizer COMMAND $<TARGET_FILE:shader_optimizer_tests>)
 	add_test(NAME scalar_provenance COMMAND $<TARGET_FILE:scalar_provenance_tests>)
 	add_test(NAME image_page_table COMMAND $<TARGET_FILE:image_page_table_tests>)
 	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
 	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
 	add_test(NAME archive_file COMMAND $<TARGET_FILE:archive_file_tests>)
+	add_test(NAME pkg_unpacker COMMAND $<TARGET_FILE:pkg_unpacker_tests>)
 	add_test(NAME avplayer_file COMMAND $<TARGET_FILE:avplayer_file_tests>)
 	add_test(NAME bit_array COMMAND $<TARGET_FILE:bit_array_tests>)
 	add_test(NAME lru_cache COMMAND $<TARGET_FILE:lru_cache_tests>)
@@ -687,6 +719,7 @@ if(BUILD_TESTING)
 	add_test(NAME pad_haptics COMMAND $<TARGET_FILE:pad_haptics_tests>)
 	add_test(NAME controller_settings COMMAND $<TARGET_FILE:controller_settings_tests>)
 	add_test(NAME save_data_memory COMMAND $<TARGET_FILE:save_data_memory_tests>)
+	add_test(NAME font_metrics COMMAND $<TARGET_FILE:font_metrics_tests>)
 	add_test(NAME png_enc COMMAND $<TARGET_FILE:png_enc_tests>)
 	add_test(NAME ces COMMAND $<TARGET_FILE:ces_tests>)
 	add_test(NAME save_data_dialog COMMAND $<TARGET_FILE:save_data_dialog_tests>)
@@ -768,6 +801,7 @@ if(BUILD_TESTING)
 		pad_haptics_tests
 		controller_settings_tests
 		save_data_memory_tests
+		font_metrics_tests
 		png_enc_tests
 		ces_tests
 		save_data_dialog_tests

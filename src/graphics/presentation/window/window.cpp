@@ -27,6 +27,7 @@
 
 #if defined(__APPLE__)
 #include "graphics/host_gpu/metal/metalContext.h"
+#include "graphics/host_gpu/metal/metalCompileStatus.h"
 #include "graphics/host_gpu/metal/metalPresenter.h"
 #include "graphics/host_gpu/metal/metalRenderer.h"
 #include "kernel/memory.h"
@@ -741,6 +742,7 @@ void WindowContext::Run() {
 	loop.need_exit = false;
 	loop.paused.store(false, std::memory_order_release);
 
+	uint64_t next_title_update = 0;
 	while (!loop.need_exit) {
 		if (loop.paused.load(std::memory_order_acquire)) {
 			if (!timer.IsPaused()) {
@@ -750,10 +752,13 @@ void WindowContext::Run() {
 			timer.Resume();
 		}
 
-		if (!HostInputWaitEvent(&loop.event)) {
-			continue;
-		}
-		ProcessEvent(timer.GetTimeS());
+        // The title must stay live even if Metal is compiling and no flips arrive.
+        const auto now = SDL_GetTicks();
+        if (now >= next_title_update) {
+            RefreshTitle();
+            next_title_update = now + 500;
+        }
+        if (HostInputWaitEvent(&loop.event, 250)) ProcessEvent(timer.GetTimeS());
 	}
 }
 
@@ -976,18 +981,21 @@ void WindowContext::UpdateIcon() {
 }
 
 void WindowContext::UpdateTitle() {
+    presented_frames.fetch_add(1, std::memory_order_relaxed);
+}
+
+void WindowContext::RefreshTitle() {
 	static char title[128];
 	static char title_id[12];
 	static char app_ver[12];
-	static bool has_title = Loader::SystemContentParamSfoGetString("TITLE", title, sizeof(title));
-	static bool has_title_id =
-	    Loader::SystemContentParamSfoGetString("TITLE_ID", title_id, sizeof(title_id));
-	static bool has_app_ver =
-	    Loader::SystemContentParamSfoGetString("APP_VER", app_ver, sizeof(app_ver));
+	static bool has_title = false;
+	if (!has_title) has_title = Loader::SystemContentParamSfoGetString("TITLE", title, sizeof(title));
+	static bool has_title_id = false, has_app_ver = false;
+    if (!has_title_id) has_title_id = Loader::SystemContentParamSfoGetString("TITLE_ID", title_id, sizeof(title_id));
+    if (!has_app_ver) has_app_ver = Loader::SystemContentParamSfoGetString("APP_VER", app_ver, sizeof(app_ver));
 	static const std::string processor_name = Common::GetSystemInfo().ProcessorName;
 	static uint64_t fps_start   = Common::Timer::QueryPerformanceCounter();
-	static uint64_t frame_num   = 0;
-	static uint64_t fps_frames  = 0;
+	static uint64_t last_frame_num = 0;
 	static double   current_fps = 0.0;
 
 #if KYTY_BUILD == KYTY_BUILD_DEBUG
@@ -1000,14 +1008,13 @@ void WindowContext::UpdateTitle() {
 
 	const auto now       = Common::Timer::QueryPerformanceCounter();
 	const auto frequency = Common::Timer::QueryPerformanceFrequency();
-	frame_num++;
-	fps_frames++;
-	if (now - fps_start >= frequency) {
-		current_fps = static_cast<double>(fps_frames) * static_cast<double>(frequency) /
-		              static_cast<double>(now - fps_start);
-		fps_start   = now;
-		fps_frames  = 0;
-	}
+    const uint64_t frame_num = presented_frames.load(std::memory_order_relaxed);
+    if (now - fps_start >= frequency) {
+        current_fps = static_cast<double>(frame_num - last_frame_num) * static_cast<double>(frequency) /
+                      static_cast<double>(now - fps_start);
+        fps_start = now;
+        last_frame_num = frame_num;
+    }
 
 #if defined(__APPLE__)
 	// KyTx on macOS: the window carries the product name, the game and the live counters, not the build provenance.
@@ -1019,6 +1026,19 @@ void WindowContext::UpdateTitle() {
 	auto text = fmt::format("KyTx | {}{}{}{}{} | frame: {}, fps: {:.0f}", (has_title ? title : ""), (has_title && has_title_id ? " (" : ""),
 	                        (has_title_id ? title_id : ""), (has_title && has_title_id ? ")" : ""), (!has_title && !has_title_id ? "no game" : ""),
 	                        frame_num, current_fps);
+    if (Libs::Graphics::Metal::UseNativeMetalBackend()) {
+        const auto status = Libs::Graphics::Metal::GetCompileStatus();
+        if (status.active_shaders || status.active_pipelines) {
+            text += fmt::format(" | Compiling {}{}{}", status.active_shaders ? "shaders" : "",
+                status.active_shaders && status.active_pipelines ? "/" : "", status.active_pipelines ? "pipelines" : "");
+        } else if (frame_num == 0) {
+            text += " | Loading";
+        } else if (current_fps == 0.0) {
+            text += " | No frames";
+        }
+        text += fmt::format(" | S:{} P:{}", status.shaders, status.pipelines);
+        if (status.failures) text += fmt::format(" err:{}", status.failures);
+    }
 	text += Libs::Graphics::Metal::GpuCaptureTitleSuffix();
 #else
 	const auto* device_name = graphic_ctx.GetPhysicalDeviceProperties().deviceName.data();
@@ -1029,28 +1049,9 @@ void WindowContext::UpdateTitle() {
 	    device_name, processor_name, frame_num, current_fps);
 #endif
 
-	// Asynchronous: the presenting thread must never wait for the main thread's event loop (a missed wake-up there
-	// froze the flip thread), and at most one update is in flight.
-	struct TitleUpdate {
-		SDL_Window* window;
-		std::string text;
-	};
-	static std::atomic<bool> pending {false};
-	if (pending.exchange(true)) {
-		return;
-	}
-	auto* update = new TitleUpdate {window, std::move(text)};
-	if (!SDL_RunOnMainThread(
-	        [](void* data) {
-		        auto* title = static_cast<TitleUpdate*>(data);
-		        SDL_SetWindowTitle(title->window, title->text.c_str());
-		        delete title;
-		        pending.store(false);
-	        },
-	        update, false)) {
-		delete update;
-		pending.store(false);
-	}
+    // Only the main event loop updates the SDL title; the render thread only
+    // increments the atomic frame counter. Avoid UI calls from the GPU thread.
+    if (window != nullptr) SDL_SetWindowTitle(window, text.c_str());
 }
 
 } // namespace Libs::Graphics

@@ -22,6 +22,10 @@
 #include <memory>
 #include <mutex>
 #include <vector>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #ifndef NOMINMAX
@@ -840,6 +844,17 @@ static constexpr uint64_t GUEST_DEFAULT_MAP_BASE = 0x8200000000ull; // 0x2000000
 static constexpr uint64_t GUEST_DEFAULT_MAP_BASE = 0x200000000ull;
 #endif
 
+// Host-owned PRT apertures exclude ordinary virtual allocations, but
+// do not allocate physical pages until an explicit guest map operation.
+static bool PrtHostResidencyEnabled() {
+#if defined(__APPLE__) && defined(__aarch64__)
+    static const bool enabled=[] {const char* v=std::getenv("KYTY_PRT_HOST_RESIDENCY");return v && std::strcmp(v,"1")==0;}();
+    return enabled;
+#else
+    return false;
+#endif
+}
+static uint64_t PrtOverlapEnd(uint64_t start,uint64_t size,int excluded=-1);
 static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t alignment) {
 	EXIT_IF(g_guest_address_space == nullptr || g_virtual_ranges == nullptr);
 
@@ -851,6 +866,10 @@ static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t
 			if (candidate == 0) {
 				return uint64_t {0};
 			}
+            if(PrtHostResidencyEnabled()) {
+                const auto prt_end=PrtOverlapEnd(candidate,size);
+                if(prt_end>candidate){current=prt_end;continue;}
+            }
 			VirtualRanges::Range overlap {};
 			if (!g_virtual_ranges->QueryOverlap(candidate, size, &overlap)) {
 				return candidate;
@@ -877,6 +896,69 @@ static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t
 bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
 	return g_guest_address_space != nullptr &&
 	       g_guest_address_space->TryWriteBacking(vaddr, data, size);
+}
+
+bool TryWriteAprFileData(uint64_t vaddr,const void* data,uint32_t size) {
+    if(!size)return true;
+    if(!vaddr || !data || vaddr>UINT64_MAX-size)return false;
+#if defined(__APPLE__)
+    // Validate the entire range before the first write. Never make a
+    // reserved page writable, or invent a mapping for an invalid pointer.
+    // Mach self-task writes return a kernel error rather than crashing the
+    // APR worker if host protection changes during the actual transfer.
+    uint64_t last_fault=UINT64_MAX;
+    for(;;){
+        uint64_t blocked=0;
+        bool can_invalidate=false;
+        {
+            std::lock_guard<std::recursive_mutex> lock(g_memory_operation_mutex);
+            std::vector<VirtualRanges::Range> ranges;
+            const bool tracked=g_virtual_ranges && g_virtual_ranges->QuerySpan(vaddr,size,&ranges);
+            if(g_virtual_ranges && !tracked && g_virtual_ranges->HasOverlap(vaddr,size))return false;
+            if(tracked && std::any_of(ranges.begin(),ranges.end(),[](const auto& r){
+                return !IsCommittedRangeType(r.type) || !(r.protection&(PROT_CPU_WRITE|PROT_GPU_WRITE));
+            }))return false;
+#if defined(__aarch64__)
+            // The host shared-cache reservation is not a guest I/O arena.
+            // Do not redirect or force-map an unrelocated guest address.
+            if(!tracked && vaddr<0x7000000000ull && vaddr+size>0x180000000ull)return false;
+#endif
+            const auto end=vaddr+size;
+            for(uint64_t cursor=vaddr;cursor<end;){
+                mach_vm_address_t address=cursor;mach_vm_size_t length=0;
+                natural_t depth=0;
+                vm_region_submap_info_data_64_t info{};
+                for(;;){
+                    mach_msg_type_number_t count=VM_REGION_SUBMAP_INFO_COUNT_64;
+                    const auto status=mach_vm_region_recurse(mach_task_self(),&address,&length,&depth,
+                        reinterpret_cast<vm_region_recurse_info_t>(&info),&count);
+                    if(status!=KERN_SUCCESS || address>cursor || !length || length>UINT64_MAX-address ||
+                       address+length<=cursor)return false;
+                    if(!info.is_submap)break;
+                    ++depth;
+                }
+                if(!(info.protection&VM_PROT_WRITE)){blocked=cursor;break;}
+                cursor=std::min<uint64_t>(end,address+length);
+            }
+            if(!blocked){
+                return mach_vm_write(mach_task_self(),vaddr,reinterpret_cast<vm_offset_t>(data),size)==KERN_SUCCESS;
+            }
+            can_invalidate=tracked && g_gpu_resources && IsGpuAddressRange(blocked,1) &&
+                g_gpu_resources->IsMapped(blocked,1);
+        }
+        // A GPU watch can temporarily protect an otherwise writable
+        // page. Use the original fault/invalidation path, outside the
+        // memory operation lock (it may marshal work to the GPU owner).
+        if(!can_invalidate || blocked==last_fault ||
+           !HandleGpuFault(Graphics::PageFaultAccess::Write,blocked))return false;
+        last_fault=blocked;
+    }
+#else
+    // Preserve other platforms' original path. Apple host fault recovery
+    // is scoped to this backend; portable checked writes remain separate.
+    std::memcpy(reinterpret_cast<void*>(vaddr),data,size);
+    return true;
+#endif
 }
 
 bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
@@ -949,6 +1031,18 @@ constexpr uint64_t PRT_APERTURE_END       = 0xfc00000000ull;
 static std::array<PrtAperture, PRT_APERTURE_MAX_INDEX + 1> g_prt_apertures {};
 static Common::Mutex                                       g_prt_aperture_mutex;
 
+static uint64_t PrtOverlapEnd(uint64_t start,uint64_t size,int excluded) {
+    if(!size || size>UINT64_MAX-start)return 0;
+    Common::LockGuard lock(g_prt_aperture_mutex);
+    uint64_t end=0;
+    for(size_t i=0;i<g_prt_apertures.size();++i){
+        if(static_cast<int>(i)==excluded)continue;
+        const auto& a=g_prt_apertures[i];
+        if(a.size && VirtualRangesOverlap(start,size,a.address,a.size))
+            end=std::max(end,a.address+a.size);
+    }
+    return end;
+}
 static bool IsInPrtAperture(uint64_t address, uint64_t size = 1) {
 	if (size == 0 || UINT64_MAX - address < size) {
 		return false;
@@ -2442,7 +2536,7 @@ int KYTY_SYSV_ABI KernelSetPrtAperture(int index, void* addr, size_t len) {
 
 	if (len != 0 && (address == 0 || (address & (PRT_PAGE_SIZE - 1u)) != 0 ||
 	                 (len & (PRT_PAGE_SIZE - 1u)) != 0 || address < PRT_APERTURE_START ||
-	                 len > PRT_APERTURE_END - address)) {
+	                 address >= PRT_APERTURE_END || len > PRT_APERTURE_END - address)) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
@@ -2451,6 +2545,16 @@ int KYTY_SYSV_ABI KernelSetPrtAperture(int index, void* addr, size_t len) {
 		Common::LockGuard lock(g_prt_aperture_mutex);
 		old = g_prt_apertures[static_cast<size_t>(index)];
 	}
+    if(PrtHostResidencyEnabled()){
+        if(old.address==address && old.size==len)return OK;
+        if(old.size && g_virtual_ranges->HasOverlap(old.address,old.size))return KERNEL_ERROR_EBUSY;
+        if(len && (PrtOverlapEnd(address,len,index) ||
+            !g_guest_address_space->ReserveFixed(address,len) ||
+            g_virtual_ranges->HasOverlap(address,len))) {
+            std::fprintf(stderr,"[PrtAperture] rejected index=%d base=%llx size=%llx (not free/owned)\n",index,(unsigned long long)address,(unsigned long long)len);
+            return KERNEL_ERROR_ENOMEM;
+        }
+    }
 	if (old.size != 0) {
 		UnmapGpuRange(old.address, old.size);
 	}
@@ -2462,6 +2566,8 @@ int KYTY_SYSV_ABI KernelSetPrtAperture(int index, void* addr, size_t len) {
 	if (len != 0) {
 		MapGpuRange(address, len);
 	}
+    if(PrtHostResidencyEnabled())std::fprintf(stderr,"[PrtAperture] registered index=%d base=%llx size=%llx resident_bytes=0\n",
+        index,(unsigned long long)address,(unsigned long long)len);
 
 	LOGF_COLOR(Log::Color::Green, "\t[Ok]\n");
 
@@ -3034,7 +3140,10 @@ int KYTY_SYSV_ABI KernelMapDirectMemory(void** addr, size_t len, int prot, int f
 	if (!DecodeMemoryProtection(prot, &mode, &gpu_mode)) {
 		return KERNEL_ERROR_EINVAL;
 	}
-	if (!g_physical_memory->CanMapDirect(static_cast<uint64_t>(direct_memory_start), len)) {
+	const bool trace_prt=PrtHostResidencyEnabled() && IsInPrtAperture(reinterpret_cast<uint64_t>(*addr),len);
+    if(trace_prt)std::fprintf(stderr,"[PrtDirectMap] request va=%llx len=%zx phys=%llx prot=%x flags=%x\n",
+        (unsigned long long)reinterpret_cast<uint64_t>(*addr),len,(unsigned long long)direct_memory_start,prot,flags);
+    if (!g_physical_memory->CanMapDirect(static_cast<uint64_t>(direct_memory_start), len)) {
 		return KERNEL_ERROR_ENOMEM;
 	}
 
@@ -3151,6 +3260,8 @@ int KYTY_SYSV_ABI KernelMapDirectMemory(void** addr, size_t len, int prot, int f
 	}
 
 	MapGpuRange(out_addr, len);
+    if(trace_prt)std::fprintf(stderr,"[PrtDirectMap] committed va=%llx len=%zx phys=%llx\n",
+        (unsigned long long)out_addr,len,(unsigned long long)direct_memory_start);
 
 	if (g_alloc_callback != nullptr) {
 		g_alloc_callback(out_addr, len);
@@ -3182,9 +3293,11 @@ int KYTY_SYSV_ABI KernelMapDirectMemory2(void** addr, size_t len, int type, int 
 int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot) {
 	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
 	constexpr uint64_t                    page_size = 0x4000;
+    const bool extended=vaddr>=kExtendedMemoryBase && vaddr<kExtendedMemoryBase+kExtendedMemorySize &&
+        size<=kExtendedMemoryBase+kExtendedMemorySize-vaddr;
+    const bool prt=PrtHostResidencyEnabled() && IsInPrtAperture(vaddr,size);
 	if (size == 0 || (vaddr & (page_size - 1)) != 0 || (size & (page_size - 1)) != 0 ||
-	    vaddr < kExtendedMemoryBase || vaddr >= kExtendedMemoryBase + kExtendedMemorySize ||
-	    size > kExtendedMemoryBase + kExtendedMemorySize - vaddr) {
+        (!extended && !prt)) {
 		return KERNEL_ERROR_EINVAL;
 	}
 

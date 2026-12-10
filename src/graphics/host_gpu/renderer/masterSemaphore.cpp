@@ -15,6 +15,10 @@ MasterSemaphore::MasterSemaphore(GraphicContext& graphics): m_graphics(graphics)
 #if defined(__APPLE__)
 	if (Metal::UseNativeMetalBackend()) {
 		m_semaphore = nullptr;
+        if (Metal::OrderedCompletionEnabled()) {
+            m_metal_timeline=std::make_shared<Metal::CompletionTimeline>();
+            std::fprintf(stderr,"[MetalTimeline] real completion tracking enabled\n");
+        }
 		return;
 	}
 #endif
@@ -64,9 +68,17 @@ void MasterSemaphore::Refresh() {
 
 void MasterSemaphore::Wait(uint64_t tick, std::source_location site) {
 #if defined(__APPLE__)
-	if (Metal::UseNativeMetalBackend()) {
-		return;
-	}
+    if (Metal::UseNativeMetalBackend()) {
+        if (!m_metal_timeline) return;
+        for (;;) {
+            const auto result=m_metal_timeline->WaitFor(tick,std::chrono::milliseconds(3000));
+            if(result==Metal::CompletionTimeline::Result::Complete) return;
+            if(result==Metal::CompletionTimeline::Result::Failed)
+                EXIT("Metal timeline command buffer failed before tick %llu\n",(unsigned long long)tick);
+            std::fprintf(stderr,"[MetalTimeline] waiting tick=%llu completed=%llu current=%llu at %s:%u\n",
+                (unsigned long long)tick,(unsigned long long)KnownGpuTick(),(unsigned long long)CurrentTick(),site.file_name(),site.line());
+        }
+    }
 #endif
 	if (IsFree(tick)) {
 		return;

@@ -6,6 +6,11 @@
 #include "graphics/host_gpu/metal/metalBuffer.h"
 #include "graphics/host_gpu/metal/metalContext.h"
 #include "common/logging/log.h"
+#include "kernel/memory.h"
+#include <limits>
+#include <array>
+#include <cstdio>
+#import <dispatch/dispatch.h>
 
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
@@ -227,21 +232,67 @@ MetalBufferManager::~MetalBufferManager() {
 	ClearCache();
 }
 
+bool CanonicalGuestBackingEnabled(){
+    static const bool enabled=[] {const char* v=KYTY_ENV("KYTY_METAL_CANONICAL_BACKING");return v&&v[0]=='1';}();
+    return enabled;
+}
+
+bool ContainedGuestBackingEnabled(){
+    static const bool enabled=[] {const char* v=KYTY_ENV("KYTY_METAL_CONTAINED_BACKING");return v&&v[0]=='1';}();
+    return enabled;
+}
+
+std::shared_ptr<MetalBuffer> MetalBufferManager::CanonicalChunkLocked(uint64_t base,uint64_t capacity,uint64_t chunk){
+    if(!base || !capacity || (base&(m_page_size-1)) || (capacity&(m_page_size-1)) ||
+       capacity>UINT64_MAX-base || chunk>=(capacity-1)/CanonicalBackingChunkBytes+1)return {};
+    const uint64_t start=chunk*CanonicalBackingChunkBytes;
+    const uint64_t bytes=std::min(CanonicalBackingChunkBytes,capacity-start);
+    if(m_canonical_base!=base || m_canonical_capacity!=capacity){
+        m_canonical_chunks.clear();m_canonical_base=base;m_canonical_capacity=capacity;
+    }
+    if(auto it=m_canonical_chunks.find(chunk);it!=m_canonical_chunks.end())return it->second;
+    if(bytes>MetalContext::Instance().GetDevice().maxBufferLength)return {};
+    auto buffer=std::make_shared<MetalBuffer>();
+    if(!buffer->WrapHostMemory(reinterpret_cast<void*>(base+start),bytes,"GuestAddressBacking") ||
+       !buffer->GetGpuAddress() || buffer->GetOffset()!=0)return {};
+    m_canonical_chunks.emplace(chunk,buffer);
+    if(m_canonical_chunks.size()<=4 || m_canonical_chunks.size()%32==0)
+        std::fprintf(stderr,"[CanonicalBacking] chunks=%zu new=%llu bytes=%llu\n",
+            m_canonical_chunks.size(),(unsigned long long)chunk,(unsigned long long)bytes);
+    return buffer;
+}
+
+id<MTLBuffer> MetalBufferManager::AcquireCanonicalBackingChunk(uint64_t base,uint64_t capacity,uint64_t chunk){
+    if(!CanonicalGuestBackingEnabled())return nil;
+    std::lock_guard lock(m_cache_mutex);
+    const auto buffer=CanonicalChunkLocked(base,capacity,chunk);
+    return buffer?buffer->GetHandle():nil;
+}
+
 void MetalBufferManager::CacheStats(size_t* count, uint64_t* bytes) {
 	std::lock_guard lock(m_cache_mutex);
-	*count = m_page_cache.size();
+	*count = m_page_cache.size()+m_canonical_chunks.size();
 	uint64_t total = 0;
 	for (const auto& [addr, e]: m_page_cache) total += e.buffer->GetLength();
+    for(const auto& [chunk,buffer]:m_canonical_chunks)total+=buffer->GetLength();
 	*bytes = total;
 }
 
 MetalBufferAllocation MetalBufferManager::GetBufferForGuestRange(uint64_t vaddr, size_t size) {
+    return GetBufferForGuestRangeInternal(vaddr,size,false);
+}
+MetalBufferAllocation MetalBufferManager::GetStableIndexBuffer(uint64_t vaddr,size_t size) {
+    return GetBufferForGuestRangeInternal(vaddr,size,true);
+}
+MetalBufferAllocation MetalBufferManager::GetBufferForGuestRangeInternal(uint64_t vaddr,size_t size,bool index_stable) {
 	if (vaddr == 0 || size == 0) {
 		return {};
 	}
 
 	const uint64_t page_aligned = vaddr & ~(static_cast<uint64_t>(m_page_size) - 1);
 	const uint64_t offset_in_page = vaddr - page_aligned;
+	if (size > std::numeric_limits<uint64_t>::max() - vaddr ||
+	    size > std::numeric_limits<uint64_t>::max() - offset_in_page - (m_page_size - 1)) return {};
 	const uint64_t total_bytes = offset_in_page + size;
 	const uint64_t aligned_size = (total_bytes + m_page_size - 1) & ~(static_cast<uint64_t>(m_page_size) - 1);
 
@@ -257,11 +308,42 @@ MetalBufferAllocation MetalBufferManager::GetBufferForGuestRange(uint64_t vaddr,
 	if (s_evict_ms > 0 && now_ms - m_page_cache_swept_ms >= 2000) {
 		m_page_cache_swept_ms = now_ms;
 		for (auto e = m_page_cache.begin(); e != m_page_cache.end();) {
-			if (now_ms - e->second.used_ms > s_evict_ms) e = m_page_cache.erase(e);
-			else ++e;
+			if (now_ms - e->second.used_ms > s_evict_ms) {
+                m_page_starts.erase(e->first);e=m_page_cache.erase(e);
+            }else ++e;
 		}
 	}
-	auto it = m_page_cache.find(page_aligned);
+	// Cache only wrappers of a stable backing alias. Guest virtual pages can be
+	// remapped while previously encoded Metal commands still retain their buffer.
+	uint64_t base = 0, capacity = 0, offset = 0;
+	const bool stable = LibKernel::Memory::GetGuestBackingAlias(&base, &capacity) &&
+	                    LibKernel::Memory::TryGetGuestBackingOffset(page_aligned, aligned_size, &offset) &&
+	                    offset <= capacity && aligned_size <= capacity - offset;
+    if(index_stable && (!stable || base>UINT64_MAX-offset ||
+        base+offset>UINT64_MAX-aligned_size))return {};
+    if(CanonicalGuestBackingEnabled()){
+        if(stable){
+            const uint64_t chunk=offset/CanonicalBackingChunkBytes;
+            const uint64_t in_chunk=offset%CanonicalBackingChunkBytes+offset_in_page;
+            // Never widen the guest descriptor, cross a chunk, or admit an
+            // unmapped span just because a larger physical wrapper exists.
+            if(in_chunk<CanonicalBackingChunkBytes && size<=CanonicalBackingChunkBytes-in_chunk){
+                if(auto cached=CanonicalChunkLocked(base,capacity,chunk)){
+                    if(in_chunk<=cached->GetLength() && size<=cached->GetLength()-in_chunk){
+                        ++m_canonical_hits;
+                        if(m_canonical_hits<=4 || m_canonical_hits%100000==0)
+                            std::fprintf(stderr,"[CanonicalBacking] bindings=%llu cross=%llu fallback=%llu chunks=%zu\n",
+                              (unsigned long long)m_canonical_hits,(unsigned long long)m_canonical_cross,
+                              (unsigned long long)m_canonical_fallback,m_canonical_chunks.size());
+                        return {cached->GetHandle(),in_chunk,size,reinterpret_cast<void*>(vaddr),cached->GetGpuAddress()+in_chunk};
+                    }
+                }
+                ++m_canonical_fallback;
+            }else ++m_canonical_cross;
+        }else ++m_canonical_fallback;
+    }
+	const uint64_t host_page = stable ? base + offset : page_aligned;
+	auto it = stable ? m_page_cache.find(host_page) : m_page_cache.end();
 	if (it != m_page_cache.end()) {
 		it->second.used_ms = now_ms;
 		const auto& cached = it->second.buffer;
@@ -276,12 +358,53 @@ MetalBufferAllocation MetalBufferManager::GetBufferForGuestRange(uint64_t vaddr,
 		}
 	}
 
+    if(stable && ContainedGuestBackingEnabled()){
+        // A previous allocation can cover this physical subrange even
+        // when it started on a different page. Never widen a guest span,
+        // reuse a noncontiguous mapping, or replace a live GPU wrapper.
+        // The bounded search is an optimization: a miss keeps legacy behavior.
+        auto candidate=m_page_starts.upper_bound(host_page);
+        for(unsigned inspected=0;candidate!=m_page_starts.begin() && inspected<16;++inspected){
+            --candidate;
+            auto found=m_page_cache.find(*candidate);
+            if(found==m_page_cache.end())continue;
+            const auto& wrapper=found->second.buffer;
+            const uint64_t delta=host_page-*candidate;
+            if(delta>UINT64_MAX-offset_in_page)continue;
+            const auto start=delta+offset_in_page;
+            if(start>wrapper->GetLength()||size>wrapper->GetLength()-start)continue;
+            // Check the entire logical mapping using the same stable
+            // physical store already proved above, plus real object length.
+            if(wrapper->GetOffset()>wrapper->GetHandle().length ||
+               start>wrapper->GetHandle().length-wrapper->GetOffset() ||
+               size>wrapper->GetHandle().length-wrapper->GetOffset()-start)continue;
+            found->second.used_ms=now_ms;
+            ++m_contained_hits;
+            if(m_contained_hits<=5||m_contained_hits%65536==0)
+                std::fprintf(stderr,"[ContainedBacking] hits=%llu misses=%llu starts=%zu\n",
+                    (unsigned long long)m_contained_hits,(unsigned long long)m_contained_misses,m_page_starts.size());
+            return {wrapper->GetHandle(),wrapper->GetOffset()+start,size,reinterpret_cast<void*>(vaddr),
+                wrapper->GetGpuAddress()?wrapper->GetGpuAddress()+start:0};
+        }
+        ++m_contained_misses;
+    }
+    if(index_stable){
+        constexpr uint64_t max_bytes=128ull<<20,max_objects=512;
+        // Never grow/replace a common wrapper just for an index binding.
+        // Bound additional wired memory; retain original fallback.
+        if(it!=m_page_cache.end() || m_index_inserted>=max_objects ||
+           aligned_size>max_bytes-m_index_inserted_bytes)return {};
+    }
 	auto buf = std::make_shared<MetalBuffer>();
-	if (!buf->WrapHostMemory(reinterpret_cast<void*>(page_aligned), aligned_size, "GuestMemoryUMA")) {
+	if (!buf->WrapHostMemory(reinterpret_cast<void*>(host_page), aligned_size, "GuestMemoryUMA")) {
 		return {};
 	}
 
-	m_page_cache[page_aligned] = {buf, now_ms};
+	if (stable) {
+        m_page_cache[host_page] = {buf, now_ms};
+        if(ContainedGuestBackingEnabled())m_page_starts.insert(host_page);
+        if(index_stable){++m_index_inserted;m_index_inserted_bytes+=aligned_size;}
+    }
 
 	MetalBufferAllocation alloc {};
 	alloc.buffer = buf->GetHandle();
@@ -290,6 +413,81 @@ MetalBufferAllocation MetalBufferManager::GetBufferForGuestRange(uint64_t vaddr,
 	alloc.cpu_addr = reinterpret_cast<void*>(vaddr);
 	alloc.gpu_addr = buf->GetGpuAddress() ? (buf->GetGpuAddress() + offset_in_page) : 0;
 	return alloc;
+}
+
+void MetalBufferManager::PrepareStableRanges(std::span<const GuestRange> ranges) {
+    static const bool enabled=[] {const char* v=KYTY_ENV("KYTY_METAL_PARALLEL_RESOURCES");return v&&v[0]=='1';}();
+    // In canonical mode, avoid manufacturing page wrappers that direct
+    // binding won't use. The existing BDA table creates shared chunks.
+    if(!enabled || CanonicalGuestBackingEnabled() || ranges.size()<2)return;
+    uint64_t base=0,capacity=0;
+    if(!LibKernel::Memory::GetGuestBackingAlias(&base,&capacity))return;
+    struct Job{uint64_t page=0;size_t length=0;std::shared_ptr<MetalBuffer> buffer;};
+    std::array<Job,16> jobs{};
+    size_t count=0,total=0;
+    constexpr size_t budget=128u<<20;
+    // A hint miss is never a correctness failure. Avoid repeating physical
+    // lookups for the same hot ranges; actual binding still validates them.
+    struct Recent{uint64_t address=0;size_t size=0;};
+    static thread_local std::array<Recent,4096> recent{};
+    for(const auto& r:ranges){
+        if(!r.address||!r.size||r.size>budget || r.size>UINT64_MAX-r.address)continue;
+        auto& hint=recent[((r.address>>4)^(r.address>>19)^r.size)%recent.size()];
+        if(hint.address==r.address && hint.size==r.size)continue;
+        hint={r.address,r.size};
+        const uint64_t page=r.address&~(uint64_t(m_page_size)-1);
+        const size_t offset=r.address-page;
+        const size_t length=(offset+r.size+m_page_size-1)&~(m_page_size-1);
+        uint64_t physical=0;
+        if(!LibKernel::Memory::TryGetGuestBackingOffset(page,length,&physical) ||
+            physical>capacity || length>capacity-physical || base>UINT64_MAX-physical)continue;
+        const auto host=base+physical;
+        {
+            std::lock_guard lock(m_cache_mutex);
+            auto it=m_page_cache.find(host);
+            if(it!=m_page_cache.end()&&it->second.buffer->GetLength()>=offset+r.size)continue;
+        }
+        size_t i=0;for(;i<count;++i)if(jobs[i].page==host)break;
+        if(i<count){
+            if(length>jobs[i].length && length-jobs[i].length<=budget-total){
+                total+=length-jobs[i].length;jobs[i].length=length;
+            }
+            continue;
+        }
+        if(count==jobs.size()||length>budget-total)continue;
+        jobs[count++]={host,length,{}};total+=length;
+    }
+    // Warm hits and lone misses follow the original path. Dispatching a
+    // job for every already-cached buffer is counterproductive.
+    if(count<2)return;
+    auto* work=jobs.data();
+    dispatch_apply(count,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^(size_t i){
+        @autoreleasepool {
+            auto buffer=std::make_shared<MetalBuffer>();
+            if(buffer->WrapHostMemory(reinterpret_cast<void*>(work[i].page),work[i].length,"GuestMemoryUMA"))
+                work[i].buffer=std::move(buffer);
+        }
+    });
+    const auto now_ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    size_t inserted=0;
+    {
+        std::lock_guard lock(m_cache_mutex);
+        for(size_t i=0;i<count;++i)if(jobs[i].buffer){
+            auto it=m_page_cache.find(jobs[i].page);
+            if(it!=m_page_cache.end()&&it->second.buffer->GetLength()>=jobs[i].length)continue;
+            m_page_cache[jobs[i].page]={std::move(jobs[i].buffer),now_ms};
+            if(ContainedGuestBackingEnabled())m_page_starts.insert(jobs[i].page);
+            ++inserted;
+        }
+    }
+    // Actual binding still resolves the live guest mapping with the
+    // original GetBufferForGuestRange; a changed mapping cannot use a
+    // stale predicted physical key. No CPU guest snapshot in workers.
+    static uint64_t batches=0,prepared=0;
+    prepared+=inserted;
+    if(++batches<=5||batches%512==0)
+        std::fprintf(stderr,"[ParallelResources] batches=%llu prepared=%llu last=%zu bytes=%zu\n",
+            (unsigned long long)batches,(unsigned long long)prepared,inserted,total);
 }
 
 MetalBufferAllocation MetalBufferManager::AllocateDynamic(size_t size, size_t alignment) {
@@ -319,6 +517,8 @@ MetalBufferAllocation MetalBufferManager::SnapshotReadOnly(const MetalBufferAllo
 void MetalBufferManager::ClearCache() {
 	std::lock_guard lock(m_cache_mutex);
 	m_page_cache.clear();
+    m_page_starts.clear();
+    m_canonical_chunks.clear();m_canonical_base=m_canonical_capacity=0;
 	if (m_dynamic_ring) {
 		m_dynamic_ring->Shutdown();
 	}

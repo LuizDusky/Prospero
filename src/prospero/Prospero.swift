@@ -116,21 +116,6 @@ final class Library: ObservableObject {
         }
     }
 
-    static func packageReader(override: String, emulator: URL) -> String? {
-        if !override.isEmpty {
-            return FileManager.default.isExecutableFile(atPath: override) ? override : nil
-        }
-        let coreFolder = emulator.deletingLastPathComponent()
-        let candidates = [
-            Bundle.main.url(forResource: "read-fpkg", withExtension: nil),
-            coreFolder.appendingPathComponent("read-fpkg"),
-            coreFolder.deletingLastPathComponent().appendingPathComponent("fpkg-reader/read-fpkg")
-        ]
-        return candidates.compactMap { $0?.path }.first {
-            FileManager.default.isExecutableFile(atPath: $0)
-        }
-    }
-
     func launch(_ game: LibraryGame) {
         guard emulatorProcess == nil else { return }
         guard FileManager.default.fileExists(atPath: game.path) else {
@@ -149,8 +134,8 @@ final class Library: ObservableObject {
             return
         }
         let executable = URL(fileURLWithPath: corePath)
-        let resolvedReader = game.isPackage ? Self.packageReader(override: reader, emulator: executable) : nil
-        if game.isPackage && resolvedReader == nil {
+        let resolvedReader = game.isPackage && !reader.isEmpty ? reader : nil
+        if let resolvedReader, !FileManager.default.isExecutableFile(atPath: resolvedReader) {
             error = "Select a compatible package reader in Prospero Settings."
             return
         }
@@ -281,7 +266,7 @@ struct ProsperoSettings: View {
         Form {
             Section("Emulator") {
                 FileSetting(title: "Executable", path: $core, defaultLabel: "Use adjacent emulator")
-                FileSetting(title: "Package reader", path: $reader, defaultLabel: "Find adjacent reader")
+                FileSetting(title: "Package reader", path: $reader, defaultLabel: "Built-in PS5 reader")
                 Toggle("Enable tessellation", isOn: $tessellation)
             }
             Section("Video") {

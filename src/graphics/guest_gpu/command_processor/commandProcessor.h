@@ -3,9 +3,14 @@
 
 #include "common/assert.h"
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/guest_gpu/command_processor/pm4RootSnapshot.h"
+#include "graphics/guest_gpu/command_processor/pm4PreparePool.h"
+#include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
+#include "graphics/guest_gpu/command_processor/pm4WaitRetry.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -28,11 +33,51 @@ public:
 	[[nodiscard]] bool MadeProgress() const noexcept { return m_made_progress; }
 
 private:
-	friend class CommandProcessor;
+    friend class GuestGpu;
+    friend class CommandProcessor;
+    struct TraceEntry {
+        uint64_t address=0, parent_address=0;
+        uint32_t dwords=0, parent_offset=0, prefix_count=0, parent_count=0;
+        bool readable=false, chain=false;
+        std::array<uint32_t,8> prefix{};
+        std::array<uint32_t,14> parent{};
+    };
+    Pm4RootSnapshot m_root_snapshot;
+    using RootPreparePool=Pm4PreparePool<cp_op_parser_func_t>;
+    std::shared_ptr<RootPreparePool::Job> m_root_prepare;
+    // CP alone updates usage counters. The worker only publishes immutable data.
+    bool m_prepare_used=false;
+    uint32_t m_prepare_poll=0;
+    // Non-owning identity of a live graphics root; workers only own a copy.
+    const uint32_t* m_prepare_live_base=nullptr;
+    struct ChildPrepare {
+        const uint32_t* live=nullptr;
+        uint32_t dwords=0;
+        std::shared_ptr<RootPreparePool::Job> job;
+    };
+    std::vector<ChildPrepare> m_child_prepares;
+    size_t m_child_prepare_words=0;
+
+    TraceEntry m_submitted{};
+    TraceEntry m_initial_fetch{};
+    std::array<TraceEntry,16> m_indirect_history{};
+    uint32_t m_indirect_count=0;
+    uint32_t m_trace_queue=UINT32_MAX;
+    static TraceEntry Capture(std::span<const uint32_t> commands);
+    void DumpTrace(uint64_t submit_id, uint32_t offset) const;
 
 	struct BufferCursor {
 		std::span<const uint32_t> commands;
 		uint32_t                  offset_dw = 0;
+        size_t prepared_hint=0;
+        std::shared_ptr<RootPreparePool::Job> child_prepare;
+        uint32_t child_poll=0;
+        bool child_ready=false,lookahead_done=false;
+        uint32_t previous_header=0;
+        // For partial live continuation hints only. Whole-child jobs use
+        // base zero. A window never changes the actual indirect cursor.
+        uint32_t child_base=0,continuation_next_attempt=0;
+        bool continuation_window=false;
 	};
 
 	std::vector<BufferCursor> m_buffer_stack;
@@ -139,7 +184,7 @@ public:
 	void SetFlip(const FlipInfo& flip) { m_flip = flip; }
 
 	[[nodiscard]] uint64_t GetSubmitId() const { return m_submit_id; }
-	void                   SetSubmitId(uint64_t submit_id) { m_submit_id = submit_id; }
+	void                   SetSubmitId(uint64_t submit_id) { m_submit_id = submit_id; m_wait_retry.Clear(); }
 	[[nodiscard]] bool     IsAsyncComputeQueue() const { return m_interrupt_event_id >= 0x20; }
 
 private:
@@ -149,6 +194,7 @@ private:
 	                      void* dst_gpu_addr, T value, uint32_t interrupt_selector,
 	                      uint32_t interrupt_context_id);
 	void ProcessPm4(Pm4Execution& execution);
+    bool PrepareWaitContinuation(Pm4Execution& execution,uint32_t packet_dw,bool exact_wait=false);
 	void SuspendPm4();
 	CommandScheduler&   GetScheduler() const { return m_renderer.GetCommandScheduler(); }
 	CommandBuffer&      CurrentBuffer() { return GetScheduler().Current(); }
@@ -176,6 +222,7 @@ private:
 
 	FlipInfo  m_flip;
 	const int m_interrupt_event_id;
+	Pm4WaitRetry m_wait_retry;
 	uint64_t  m_submit_id                   = 0;
 	uint64_t  m_synthetic_occlusion_counter = 0;
 	bool      m_predicate_skip              = false;

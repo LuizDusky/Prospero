@@ -1,6 +1,7 @@
 // Standalone GPU regression test: tools/test_metal_tiling.sh
 // Tiled guest memory -> texture -> tiled guest memory must reproduce the reference layout of guest_gpu/tile.cpp exactly.
 #include "graphics/host_gpu/metal/metalTiling.h"
+#include "graphics/host_gpu/metal/metalLegacyDetile.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -19,7 +20,79 @@ static void Check(bool ok, const char* what, const char* family, uint32_t eb, ui
 	}
 }
 
+static void TestBc4Volume() {
+	// Selectors 0 through 7 in each pair of rows. The second slice uses the
+	// palette with explicit black and white. Crop both blocks to three rows.
+	const std::vector<uint8_t> blocks = {210, 0, 0x88, 0xc6, 0xfa, 0x88, 0xc6, 0xfa,
+	                                    10, 110, 0x88, 0xc6, 0xfa, 0x88, 0xc6, 0xfa};
+	const std::vector<uint8_t> expected = {210, 0, 180, 120, 90, 60, 210, 0, 180,
+	                                      10, 110, 30, 70, 90, 0, 10, 110, 30};
+	Check(DecodeBc4Volume(blocks, 3, 3, 2) == expected, "cropped BC4 volume", "BC4", 8);
+	const auto full = DecodeBc4Volume(blocks, 4, 4, 2);
+	Check(full.size() == 32 && full[23] == 255, "BC4 white endpoint", "BC4", 8);
+	Check(DecodeBc4Volume(blocks, 5, 4, 2).empty(), "truncated BC4 blocks", "BC4", 8);
+}
+
+template <uint32_t Bytes>
+static void TestLegacyDetile() {
+    std::mt19937 rng(12345 + Bytes);
+    for (bool large : {false, true}) {
+        const uint32_t tile_bytes = large ? 65536 : 4096;
+        const uint32_t tile_width = large ? (Bytes <= 2 ? 256 : Bytes <= 8 ? 128 : 64)
+                                          : (Bytes <= 2 ? 64 : Bytes <= 8 ? 32 : 16);
+        const uint32_t tile_height = tile_bytes / (tile_width * Bytes);
+        for (uint32_t width : {1u, tile_width - 1, tile_width, tile_width * 2 + 3}) {
+            for (uint32_t height : {1u, tile_height - 1, tile_height, tile_height * 2 + 5}) {
+                const uint32_t columns = (width + tile_width - 1) / tile_width;
+                const uint32_t rows = (height + tile_height - 1) / tile_height;
+                std::vector<uint8_t> source(size_t(columns) * rows * tile_bytes);
+                for (auto& v : source) v = uint8_t(rng());
+                std::vector<uint8_t> actual(size_t(width) * height * Bytes), expected(actual.size());
+                for (uint32_t y = 0; y < height; ++y) for (uint32_t x = 0; x < width; ++x) {
+                    const uint32_t sx = x % tile_width, sy = y % tile_height;
+                    const size_t offset = size_t(y / tile_height * columns + x / tile_width) * tile_bytes +
+                        (large ? Standard64Offset(sx, sy, Bytes) : StandardOffset(sx, sy, Bytes));
+                    std::memcpy(expected.data() + (size_t(y) * width + x) * Bytes, source.data() + offset, Bytes);
+                }
+                Check(LegacyDetileRows<Bytes>(source,actual,width,height,tile_bytes,tile_width,tile_height,large),
+                    "valid detile rejected",large?"legacy64":"legacy4",Bytes);
+                Check(actual == expected, "optimized legacy detile equals scalar", large ? "legacy64" : "legacy4", Bytes);
+                std::fill(actual.begin(),actual.end(),0xcd);
+                Check(!LegacyDetileRows<Bytes>(std::span(source).first(source.size()-1),actual,width,height,tile_bytes,tile_width,tile_height,large),
+                      "truncated source accepted",large?"legacy64":"legacy4",Bytes);
+                Check(!LegacyDetileRows<Bytes>(source,std::span(actual).first(actual.size()-1),width,height,tile_bytes,tile_width,tile_height,large),
+                      "truncated destination accepted",large?"legacy64":"legacy4",Bytes);
+                Check(std::all_of(actual.begin(),actual.end(),[](uint8_t x){return x==0xcd;}),
+                      "failed detile modified output",large?"legacy64":"legacy4",Bytes);
+            }
+        }
+    }
+}
+
+static void TestGuestTextureSnapshot() {
+    constexpr uint64_t invalid=0x2920000000ull,valid=0x9250000000ull;
+    std::vector<uint8_t> out={1,2,3};
+    unsigned calls=0;
+    const auto reader=[&](uint64_t a,void* dst,uint64_t bytes) {
+        ++calls;
+        if(a!=valid || bytes!=262144)return false;
+        std::memset(dst,0x5a,bytes);return true;
+    };
+    Check(!ReadCpuTextureSnapshot(invalid,262144,out,reader) && out.empty() && calls==1,
+        "captured invalid address not rejected","snapshot",2);
+    Check(ReadCpuTextureSnapshot(valid,262144,out,reader) && out.size()==262144 && out.back()==0x5a,
+        "mapped snapshot not preserved","snapshot",2);
+    Check(!ReadCpuTextureSnapshot(valid,262143,out,reader) && out.empty(),"partial mapping accepted","snapshot",2);
+    const auto before=calls;
+    Check(!ReadCpuTextureSnapshot(UINT64_MAX-2,4,out,reader) && calls==before,"overflow reached backing reader","snapshot",2);
+    Check(!ReadCpuTextureSnapshot(valid,MaxCpuTextureSnapshotBytes+1,out,reader) && calls==before,"oversized snapshot allocated","snapshot",2);
+    Check(!ReadCpuTextureSnapshot(0,32,out,reader) && calls==before,"null address reached backing reader","snapshot",2);
+}
 int main() {
+    TestGuestTextureSnapshot();
+	TestLegacyDetile<1>(); TestLegacyDetile<2>(); TestLegacyDetile<4>(); TestLegacyDetile<8>(); TestLegacyDetile<16>();
+	std::printf("legacy detile: 160 exact-output cases + 320 truncated-buffer rejections + snapshot checks, %d failures\n", s_failures);
+	TestBc4Volume();
 	@autoreleasepool {
 		id<MTLDevice> device = MTLCreateSystemDefaultDevice();
 		if (device == nil) { std::fprintf(stderr, "Metal device unavailable\n"); return 1; }

@@ -5,6 +5,8 @@
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/metal/metalBuffer.h"
+#include "graphics/host_gpu/metal/metalComputeDependencies.h"
+#include "graphics/host_gpu/metal/metalResourceGraph.h"
 #include "graphics/host_gpu/metal/metalPipeline.h"
 #include "graphics/host_gpu/metal/metalTexture.h"
 
@@ -45,6 +47,7 @@ struct MetalColorAttachmentConfig {
 	MTLLoadAction   load_action  = static_cast<MTLLoadAction>(0); // MTLLoadActionDontCare
 	MTLStoreAction  store_action = static_cast<MTLStoreAction>(1); // MTLStoreActionStore
 	double          clear_color[4] = {0.0, 0.0, 0.0, 1.0};
+    uint64_t        guest_address=0; // diagnostic provenance, not part of pipeline identity
 };
 
 struct MetalDepthStencilAttachmentConfig {
@@ -70,6 +73,49 @@ struct MetalRenderPassDesc {
 	bool                                     has_stencil = false;
 };
 
+#ifdef __OBJC__
+// An unopened pass with only load/store attachments has no pixel-side effect.
+// The caller must immediately execute the original draw in its later pass;
+// clears, resolves, discard actions and memoryless attachments cannot defer.
+inline bool CanDeferLoadOnlyRenderPass(const MetalRenderPassDesc& desc) {
+    bool any=false;
+    const auto safe=[&](const auto& att) {
+        if(!att.texture)return true;
+        any=true;
+        return att.texture.storageMode!=MTLStorageModeMemoryless &&
+               att.load_action==MTLLoadActionLoad && att.store_action==MTLStoreActionStore;
+    };
+    if(desc.color_attachment_count>desc.color_attachments.size())return false;
+    for(uint32_t i=0;i<desc.color_attachment_count;++i)if(!safe(desc.color_attachments[i]))return false;
+    if(desc.has_depth && !safe(desc.depth_attachment))return false;
+    if(desc.has_stencil && !safe(desc.stencil_attachment))return false;
+    return any;
+}
+// End an already encoded pass, preserving every attachment, then resume
+// with loads rather than replaying a clear. Do not split memoryless,
+// discard, resolve or unknown load/store passes.
+inline bool CompileResumePass(const MetalRenderPassDesc& desc,MetalRenderPassDesc& resume) {
+    if(desc.color_attachment_count>desc.color_attachments.size())return false;
+    bool any=false;
+    const auto safe=[&](const auto& att){
+        if(!att.texture)return true;
+        any=true;
+        return att.texture.storageMode!=MTLStorageModeMemoryless &&
+            att.store_action==MTLStoreActionStore &&
+            (att.load_action==MTLLoadActionLoad || att.load_action==MTLLoadActionClear);
+    };
+    for(uint32_t i=0;i<desc.color_attachment_count;++i)if(!safe(desc.color_attachments[i]))return false;
+    if(desc.has_depth && !safe(desc.depth_attachment))return false;
+    if(desc.has_stencil && !safe(desc.stencil_attachment))return false;
+    if(!any)return false;
+    resume=desc;
+    for(uint32_t i=0;i<resume.color_attachment_count;++i)resume.color_attachments[i].load_action=MTLLoadActionLoad;
+    if(resume.has_depth)resume.depth_attachment.load_action=MTLLoadActionLoad;
+    if(resume.has_stencil)resume.stencil_attachment.load_action=MTLLoadActionLoad;
+    return true;
+}
+#endif
+
 class MetalDrawExecutor {
 public:
 	static MetalDrawExecutor& Instance();
@@ -86,6 +132,22 @@ public:
 	void     SetTraceVisibility(bool on) { m_trace_visibility = on; }
 	uint64_t LastPassVisibleSamples() const;
 	void EndRenderPass();
+    // Exact compile miss on the ordered renderer lane, before the current
+    // draw's resource binds. No CPU/GPU wait or guest tick publication.
+    bool SubmitBeforeCompile(MetalRenderPassDesc& resume,bool& reopen
+#ifdef __OBJC__
+        ,id<MTLEvent> signal=nil
+#else
+        ,id signal=nullptr
+#endif
+        ,bool wait_for_completion=false
+    );
+    // Profiling only: split an already populated STORE-safe render pass
+    // without submitting its command buffer or advancing a guest tick.
+    bool SplitRenderForProfile();
+    // Native patch draws call this after both completion/lease callbacks
+    // are attached. Indirect batches must finish before a physical submit.
+    void FinishDrawBatch(bool last_in_batch=true,uint32_t units=1);
 
 #ifdef __OBJC__
 	void SetRenderPipeline(id<MTLRenderPipelineState> pipeline);
@@ -165,6 +227,21 @@ public:
 
 	// Compute pass lifecycle
 	bool BeginComputePass();
+    // A proved, buffer-only native guest dispatch. Non-proved work retains
+    // the old one-encoder path; all boundary/commit rules remain unchanged.
+    bool BeginGuestComputePass(std::span<const ComputeAccessRange> accesses);
+#ifdef __OBJC__
+    // Packet preparation may materialize resources through existing owner
+    // helpers. Only the final, actual binding packet chooses a batch.
+    void PrepareNativePacket();
+    bool EncodeNativePacket(const NativeComputePacket& packet);
+#endif
+    [[nodiscard]] uint64_t NativePacketReuses() const {return m_native_packet_reuses;}
+    [[nodiscard]] uint64_t NativePacketBarriers() const {return m_native_packet_barriers;}
+    [[nodiscard]] uint64_t NativePacketBarrierElisions() const {return m_native_packet_elided;}
+    [[nodiscard]] uint64_t NativePacketAliasWaits() const {return m_native_packet_alias;}
+    [[nodiscard]] uint64_t ConcurrentComputeReuses() const {return m_compute_reuses;}
+    [[nodiscard]] uint64_t ConcurrentComputeBarriers() const {return m_compute_barriers;}
 	void EndComputePass();
 
 #ifdef __OBJC__
@@ -201,6 +278,14 @@ private:
 	bool m_scissor_empty = false;
 	bool m_has_render_pipeline = false;
 	bool m_has_compute_pipeline = false;
+    ResourceGraph m_native_graph;
+    uint64_t m_native_serial=UINT64_MAX;
+    uint64_t m_native_packet_reuses=0,m_native_packet_barriers=0,m_native_packet_epochs=0,
+             m_native_packet_fallback=0,m_native_packet_alias=0,m_native_packet_full=0;
+    uint64_t m_native_packet_elided=0,m_native_packet_ordered=0;
+    ComputeDependencyWindow m_compute_dependencies;
+    uint64_t m_compute_schedule_serial=UINT64_MAX;
+    uint64_t m_compute_reuses=0,m_compute_barriers=0,m_compute_epochs=0,m_compute_serial=0,m_compute_alias_waits=0;
 };
 
 } // namespace Libs::Graphics::Metal

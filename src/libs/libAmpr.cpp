@@ -1224,6 +1224,11 @@ static int ExecuteCommand(const CommandBufferState::Command& entry) {
 			result = ExecuteAmmMapCommand(command);
 		}
 
+        static const bool trace_maps=std::getenv("KYTY_TRACE_APR_MAPS")!=nullptr;
+        if(trace_maps || result!=OK)std::fprintf(stderr,
+            "[AmprMap] kind=%u va=%llx offset=%llx size=%llx type=%d prot=%x result=%08x\n",
+            unsigned(command.kind),(unsigned long long)command.va,(unsigned long long)command.dmem_offset,
+            (unsigned long long)command.size,command.type,unsigned(command.prot),unsigned(result));
 		if (result != OK) {
 			LOGF("\tAMM submit command failed: kind=%u va=0x%016" PRIx64 " dmem=0x%016" PRIx64
 			     " size=0x%016" PRIx64 " type=%" PRId32 " prot=0x%08" PRIx32 " result=0x%08" PRIx32
@@ -1438,7 +1443,13 @@ static int ReadHostFileToGuest(const std::string& host_path, uint64_t file_offse
 		if (read == 0) {
 			break;
 		}
-		std::memcpy(reinterpret_cast<void*>(destination + *bytes_read), buffer.data(), read);
+        if(!LibKernel::Memory::TryWriteAprFileData(destination+*bytes_read,buffer.data(),read)){
+            std::fprintf(stderr,"[AprDestinationFault] dst=%llx bytes=%u total=%llu file_offset=%llu file=%s\n",
+                (unsigned long long)(destination+*bytes_read),read,(unsigned long long)size,
+                (unsigned long long)(file_offset+*bytes_read),host_path.c_str());
+            file.Close();
+            return LibKernel::KERNEL_ERROR_EFAULT;
+        }
 		*bytes_read += read;
 	}
 
@@ -2142,16 +2153,22 @@ static int KYTY_SYSV_ABI AprCommandBufferResetGatherScatterState(void* command_b
 }
 
 static int KYTY_SYSV_ABI AprCommandBufferMapBegin(void* command_buffer, uint64_t va, uint64_t size,
-                                                  int32_t, int32_t) {
+                                                  int32_t type, int32_t prot) {
 	PRINT_NAME();
 
 	if (command_buffer == nullptr || !ValidateAmmMapArgs(va, size)) {
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
 
-	if (AppendNoOpCommand(command_buffer, APR_MAP_BEGIN_RECORD_SIZE) != OK) {
-		return LibKernel::KERNEL_ERROR_EFAULT;
-	}
+    uint32_t flags=0;
+    const auto addr=reinterpret_cast<uint64_t>(command_buffer);
+    if(!AprShared::ReadGuest(addr+COMMAND_BUFFER_TYPE_OFFSET,&flags))return LibKernel::KERNEL_ERROR_EFAULT;
+    if(flags&APR_TYPE_MAP_ACTIVE)return LibKernel::KERNEL_ERROR_EPERM;
+    CommandBufferState::AmmMapCommand command{};
+    command.kind=AmmCommandKind::MapAuto;command.va=va;command.size=size;command.type=type;command.prot=prot;
+    if(!AppendCommandRecord(addr,command,APR_MAP_BEGIN_RECORD_SIZE))return LibKernel::KERNEL_ERROR_EFAULT;
+    if(std::getenv("KYTY_TRACE_APR_MAPS"))std::fprintf(stderr,"[AprMapRecord] auto va=%llx size=%llx type=%d prot=%x\n",
+        (unsigned long long)va,(unsigned long long)size,type,unsigned(prot));
 
 	UpdateCommandBufferTypeFlags(reinterpret_cast<uint64_t>(command_buffer), APR_TYPE_MAP_ACTIVE,
 	                             0);
@@ -2160,7 +2177,7 @@ static int KYTY_SYSV_ABI AprCommandBufferMapBegin(void* command_buffer, uint64_t
 
 static int KYTY_SYSV_ABI AprCommandBufferMapDirectBegin(void* command_buffer, uint64_t va,
                                                         uint64_t dmem_offset, uint64_t size,
-                                                        int32_t, int32_t) {
+                                                        int32_t type, int32_t prot) {
 	PRINT_NAME();
 
 	if (command_buffer == nullptr || !ValidateAmmMapArgs(va, size) ||
@@ -2168,9 +2185,16 @@ static int KYTY_SYSV_ABI AprCommandBufferMapDirectBegin(void* command_buffer, ui
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
 
-	if (AppendNoOpCommand(command_buffer, APR_MAP_DIRECT_BEGIN_SIZE) != OK) {
-		return LibKernel::KERNEL_ERROR_EFAULT;
-	}
+    uint32_t flags=0;
+    const auto addr=reinterpret_cast<uint64_t>(command_buffer);
+    if(!AprShared::ReadGuest(addr+COMMAND_BUFFER_TYPE_OFFSET,&flags))return LibKernel::KERNEL_ERROR_EFAULT;
+    if(flags&APR_TYPE_MAP_ACTIVE)return LibKernel::KERNEL_ERROR_EPERM;
+    CommandBufferState::AmmMapCommand command{};
+    command.kind=AmmCommandKind::MapDirect;command.va=va;command.dmem_offset=dmem_offset;
+    command.size=size;command.type=type;command.prot=prot;
+    if(!AppendCommandRecord(addr,command,APR_MAP_DIRECT_BEGIN_SIZE))return LibKernel::KERNEL_ERROR_EFAULT;
+    if(std::getenv("KYTY_TRACE_APR_MAPS"))std::fprintf(stderr,"[AprMapRecord] direct va=%llx offset=%llx size=%llx type=%d prot=%x\n",
+        (unsigned long long)va,(unsigned long long)dmem_offset,(unsigned long long)size,type,unsigned(prot));
 
 	UpdateCommandBufferTypeFlags(reinterpret_cast<uint64_t>(command_buffer), APR_TYPE_MAP_ACTIVE,
 	                             0);

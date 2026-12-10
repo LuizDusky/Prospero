@@ -442,7 +442,12 @@ static AjmDecodeResult AjmDecodeInstance(uint32_t instance, const void* input, s
 
 	auto result = state->decoder->Decode(input, input_size, output, output_size, multiple_frames,
 										 &state->gapless);
-	// ATRAC9 output is kept so the playing audio port can carry the long menu beds.
+	if (std::getenv("PROSPERO_AUDIO_TRACE")) {
+        static std::unordered_map<uint32_t, unsigned> calls;
+        auto n=++calls[instance];
+        if (n<=2 || n%500==0) std::fprintf(stderr,"[AudioDecode] codec=%u id=%u n=%u in=%zu used=%zu out=%zu err=%x internal=%x\n",state->codec,instance,n,input_size,result.input_consumed,result.output_written,result.result,result.internal_result);
+    }
+    // ATRAC9 output is kept so the playing audio port can carry the long menu beds.
 	if (state->codec == static_cast<uint32_t>(AjmCodec::DecAt9) && output != nullptr &&
 		result.output_written != 0) {
 		const auto format = state->decoder->GetFormat();
@@ -682,6 +687,7 @@ int KYTY_SYSV_ABI AjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t f
 	state.codec   = codec;
 	state.flags   = flags;
 	state.decoder = AjmCreateDecoder(codec, flags);
+	if (std::getenv("PROSPERO_AUDIO_TRACE")) std::fprintf(stderr,"[AudioCodec] codec=%u instance=%u enabled=%d\n",codec,*instance, bool(state.decoder));
 
 	{
 		std::scoped_lock lock(g_ajm_instances_mutex);

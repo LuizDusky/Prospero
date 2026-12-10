@@ -10,6 +10,10 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #if defined(__APPLE__)
 #include "graphics/host_gpu/metal/metalRenderer.h"
+#include "graphics/host_gpu/metal/metalContext.h"
+#include "graphics/host_gpu/metal/metalWaitPolicy.h"
+#include "graphics/guest_gpu/guestQueueWake.h"
+#include "kernel/memory.h"
 #endif
 
 #include <algorithm>
@@ -216,9 +220,10 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
 
 CommandScheduler::~CommandScheduler() {
 #if defined(__APPLE__)
-	if (Metal::UseNativeMetalBackend()) {
-		return;
-	}
+    if (Metal::UseNativeMetalBackend()) {
+        if(m_master.MetalTimeline()) Shutdown();
+        return;
+    }
 #endif
 	Shutdown();
 	FlushCpuFrame();
@@ -233,9 +238,26 @@ CommandScheduler::~CommandScheduler() {
 
 void CommandScheduler::Shutdown() {
 #if defined(__APPLE__)
-	if (Metal::UseNativeMetalBackend()) {
-		return;
-	}
+    if (Metal::UseNativeMetalBackend()) {
+        if(!m_master.MetalTimeline()) return;
+        {
+            std::lock_guard lock(m_operation_mutex);
+            if(m_operation_state==OperationState::Closed) return;
+        }
+        // RenderContext drains the GPU before shutdown. Finish pending ticks
+        // while the renderer is still available, then stop the priority runner.
+        if(Metal::MetalRenderer::Instance().IsActive()) Finish();
+        DrainPriorityOperations();
+        m_priority_thread.request_stop();
+        m_operation_available.notify_all();
+        if(m_priority_thread.joinable()) m_priority_thread.join();
+        {
+            std::lock_guard lock(m_operation_mutex);
+            m_operation_state=OperationState::Closed;
+        }
+        m_operation_available.notify_all();
+        return;
+    }
 #endif
 	{
 		std::unique_lock lock(m_operation_mutex);
@@ -326,6 +348,15 @@ void CommandScheduler::FlushAndWait(std::source_location site) {
 
 void CommandScheduler::Finish(std::source_location site) {
 	CheckActive();
+#if defined(__APPLE__)
+    if (m_master.MetalTimeline()) {
+        const auto tick=Submit();
+        WaitMaster(tick,site);
+        PopPendingOperations();
+        WaitPriorityOperations(tick,site);
+        return;
+    }
+#endif
 	if (!m_command.IsInvalid()) {
 		Submit();
 	}
@@ -426,8 +457,64 @@ void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& ope
 	operation();
 }
 
+#if defined(__APPLE__)
+bool CommandScheduler::TryQueuePrefixEopLabel(uint64_t address,uint64_t value,uint32_t size,
+                                             const std::shared_ptr<GuestQueueWake>& wake) {
+    if(!m_master.MetalTimeline() || !Metal::PrefixCompletionEnabled() ||
+       (size!=4 && size!=8) || !address || (address&(size-1u)))return false;
+    std::lock_guard lock(m_operation_mutex);
+    if(m_operation_state!=OperationState::Open || m_priority_active ||
+       !m_priority_operations.empty() || m_prefix_eop_labels.size()>=256)return false;
+    m_prefix_eop_labels.push_back({address,value,size});
+    if(wake)m_prefix_eop_wake=wake;
+    return true;
+}
+bool CommandScheduler::PeekPrefixLabel(uint64_t address,uint32_t size,uint64_t& value) {
+    if((size!=4 && size!=8)||!address||address>UINT64_MAX-size)return false;
+    std::lock_guard lock(m_operation_mutex);
+    // Last overlapping publication must be a complete, exact label.
+    // A partial overlap, other width or unknown writer is not a hint.
+    for(auto it=m_prefix_eop_labels.rbegin();it!=m_prefix_eop_labels.rend();++it){
+        if(it->address>UINT64_MAX-it->size)return false;
+        if(address>=it->address+it->size||it->address>=address+size)continue;
+        if(it->address!=address||it->size!=size)return false;
+        value=it->value;return true;
+    }
+    return false;
+}
+bool CommandScheduler::CanGroupUnobservedComputeRound() {
+    if(!m_master.MetalTimeline() || !Metal::PrefixCompletionEnabled())return false;
+    std::lock_guard lock(m_operation_mutex);
+    return m_operation_state==OperationState::Open && !m_priority_active &&
+           m_pending_operations.empty() && m_priority_operations.empty() &&
+           m_prefix_eop_labels.empty();
+}
+bool CommandScheduler::MetalWaitNeedsSubmit() {
+    if(!m_master.MetalTimeline() || !Metal::PrefixCompletionEnabled() ||
+       Metal::MetalContext::Instance().HasOpenWork())return true;
+    // No lock is held while querying the Metal context. Priority callbacks for
+    // older ticks already have a GPU completion to await; submitting empty work
+    // cannot make that completion arrive sooner. Leave normal callbacks alone:
+    // their draining points and AfterTicks behavior are deliberately unchanged.
+    std::lock_guard lock(m_operation_mutex);
+    if(!m_prefix_eop_labels.empty())return true;
+    return Metal::WaitNeedsSubmit({
+        .ordered = true, .prefix = true, .open_work = false,
+        .normal_pending = !m_pending_operations.empty(),
+        .scheduler_open = m_operation_state == OperationState::Open,
+        .current_tick = CurrentTick(), .priority_active = m_priority_active,
+        .active_tick = m_priority_active_tick,
+        .priority_queued = !m_priority_operations.empty(),
+        .queued_tick = m_priority_operations.empty() ? 0 : m_priority_operations.back().tick});
+}
+#endif
+
 bool CommandScheduler::HasPriorityOperationAtCurrentTick() {
 	std::lock_guard lock(m_operation_mutex);
+#if defined(__APPLE__)
+    if(!m_prefix_eop_labels.empty())return true;
+#endif
+
 	// The priority thread pops an operation before waiting for its tick, so check it too.
 	const auto current = CurrentTick();
 	return (m_priority_active && m_priority_active_tick >= current) ||
@@ -551,9 +638,42 @@ uint64_t SubmitCountTotal() {
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 #if defined(__APPLE__)
-	if (Metal::UseNativeMetalBackend()) {
-		return 1;
-	}
+    if (Metal::UseNativeMetalBackend()) {
+        if(auto timeline=m_master.MetalTimeline()) {
+            const uint64_t tick=m_master.NextTick();
+            Metal::QueueCompletionPrefix::Action publication;
+            bool chain_safe=false;
+            {
+                std::lock_guard lock(m_operation_mutex);
+                // NextTick already assigned this tick. New deferred operations
+                // attach to a later tick. Pending/active callbacks have no
+                // proof of tail safety, even if the prefix contains labels.
+                chain_safe=m_operation_state==OperationState::Open &&
+                    m_pending_operations.empty() && m_priority_operations.empty() && !m_priority_active;
+                if(!m_prefix_eop_labels.empty()) {
+                    std::vector<PrefixEopLabel> labels;
+                    labels.swap(m_prefix_eop_labels);
+                    auto wake=std::move(m_prefix_eop_wake);
+                    publication=[labels=std::move(labels),wake=std::move(wake)] {
+                        uint64_t mask=0;
+                        const bool targeted=GuestQueueWake::TargetedEnabled();
+                        for(const auto& label:labels){
+                            LibKernel::Memory::WriteBacking(label.address,&label.value,label.size);
+                            if(targeted)mask|=GuestQueueWake::LabelMask(label.address,label.size);
+                        }
+                        // Publish a single coalesced hint only AFTER all
+                        // actual prefix-owned backing writes complete.
+                        if(wake)wake->PublishMask(targeted?mask:UINT64_MAX);
+                    };
+                }
+            }
+            Metal::MetalRenderer::Instance().Flush(std::move(timeline),tick,std::move(publication),chain_safe);
+            m_submitted_touches=m_open_touches;
+            g_submit_count.fetch_add(1,std::memory_order_relaxed);
+            return tick;
+        }
+        return 1;
+    }
 #endif
 	g_submit_count.fetch_add(1, std::memory_order_relaxed);
 	const auto cpu_begin = std::chrono::steady_clock::now();

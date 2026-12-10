@@ -115,6 +115,10 @@ int AllocateDirectMemory(int64_t search_start, int64_t search_end, size_t size, 
                          int memory_type, int64_t* phys_addr_out, bool automatic = false);
 int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
+// Checked asynchronous APR file transfer. On Apple, do not dereference
+// an unmapped destination in a worker thread. Preserve GPU page-watch
+// invalidation for logically writable guest mappings.
+bool                   TryWriteAprFileData(uint64_t vaddr,const void* data,uint32_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   TryReadGpuCleanBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size);

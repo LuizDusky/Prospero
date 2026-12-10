@@ -1,38 +1,55 @@
 #include "graphics/host_gpu/metal/metalPassTimer.h"
+#include "graphics/host_gpu/metal/metalLightListProbe.h"
+#include "graphics/host_gpu/metal/metalTypedArrayView.h"
+#include "graphics/host_gpu/metal/metalAtmosWriterProbe.h"
+#include "graphics/host_gpu/metal/metalVolumeBinding.h"
 #include "graphics/host_gpu/metal/metalEnv.h"
 #include "graphics/host_gpu/metal/metalRenderer.h"
 #include "graphics/host_gpu/metal/metalShaderAbi.h"
+#include "graphics/host_gpu/metal/metalShaderCache.h"
 #include "graphics/presentation/traceWindow.h"
 #include "graphics/host_gpu/metal/metalBuffer.h"
 #include "graphics/host_gpu/metal/metalIndirect.h"
 #include "graphics/host_gpu/metal/metalOrder.h"
+#include "graphics/host_gpu/metal/metalPreparedRender.h"
+#include "graphics/host_gpu/metal/metalLabelBlit.h"
 #include "graphics/host_gpu/metal/metalPresenter.h"
 #include "graphics/host_gpu/metal/metalSampler.h"
 #include "graphics/host_gpu/metal/metalTiling.h"
+#include "graphics/host_gpu/metal/metalLegacyDetile.h"
 #include "graphics/host_gpu/metal/metalAddressSpace.h"
 #include "graphics/guest_gpu/tile.h"
+#include "graphics/guest_gpu/command_processor/pm4WriteCandidates.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
+#include "graphics/host_gpu/renderer/renderDraw.h"
+#include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/backend/msl/MslEmitter.h"
+#include "graphics/host_gpu/metal/metalQuadTessellation.h"
+#include "graphics/host_gpu/metal/metalQuadScratchPool.h"
 #include "common/logging/log.h"
 #include "kernel/memory.h"
 #include "loader/systemContent.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <unistd.h>
 #include <deque>
 #include <map>
 #include <tuple>
 #include <cstring>
 #include <chrono>
 #include <mutex>
+#include <optional>
 #import <objc/runtime.h>
 #include <unordered_set>
 #include <set>
@@ -103,6 +120,22 @@ static id<MTLSamplerState> StageSampler(const ShaderStageRuntime& stage, uint32_
 	if (info.force_point_filtering) sampler.SetPointFiltering();
 	return GetSampler(MetalContext::Instance().GetDevice(), sampler);
 }
+static void FillSamplerComparisons(const ShaderStageRuntime& stage, uint32_t* functions) {
+	using namespace ShaderRecompiler::Msl;
+	std::fill_n(functions, SamplerCount, static_cast<uint32_t>(MTLCompareFunctionLessEqual));
+	static const bool legacy_compare = std::getenv("KYTY_LEGACY_DEPTH_COMPARE") != nullptr;
+	if (legacy_compare || !stage.program || !stage.resources) return;
+	const auto& samplers = stage.program->info.samplers;
+	for (size_t i = 0; i < std::min<size_t>(SamplerCount, samplers.size()); ++i) {
+		const auto index = samplers[i].snapshot_index;
+		if (!samplers[i].depth_compare || index >= stage.resources->samplers.size()) continue;
+		const auto& words = stage.resources->samplers[index];
+		if (words.dword_count < 4) continue;
+		ShaderSamplerResource descriptor {};
+		std::copy_n(words.dwords.begin(), 4, descriptor.fields);
+		functions[i] = descriptor.DepthCompareFunc();
+	}
+}
 // Size in bytes the V# declares (num_records, times stride for strided buffers). RDNA returns 0 for any access
 // past it, so this - not the largest extent the shader statically uses - is the bound the shader must honour.
 template <typename Dwords>
@@ -127,7 +160,7 @@ static MetalBufferAllocation SnapshotBytes(const MetalBufferAllocation& src, uin
 	return dyn.IsValid() ? dyn : src;
 }
 
-static bool SnapshotGt7LightingConstants(uint64_t shader_hash, size_t slot, size_t size,
+static bool SnapshotGt7LightingConstants(uint64_t guest_hash, size_t slot, size_t size,
                                          const ShaderRecompiler::IR::BufferResource& resource) {
 	static const bool enabled = [] {
 		const char* value = KYTY_ENV("KYTY_SNAPSHOT_GT7_LIGHT_CONSTANTS");
@@ -135,7 +168,7 @@ static bool SnapshotGt7LightingConstants(uint64_t shader_hash, size_t slot, size
 	}();
 	// GT7's lighting pass receives 92 dwords of scalar constants in a recycled
 	// guest upload ring. A queued read of dword 72 can see the next upload's data.
-	return enabled && shader_hash == 0x5b8c099adc368053ull && slot == 0 && size == 92 * sizeof(uint32_t) &&
+	return enabled && guest_hash == 0x638927c13ebca246ull && slot == 0 && size == 92 * sizeof(uint32_t) &&
 	       resource.read && !resource.written && !resource.atomic;
 }
 
@@ -179,6 +212,7 @@ static void ProbeSkinUpload(const std::array<MetalBufferAllocation, 64>& buffers
 		           toBuffer:output destinationOffset:i * 16 size:16];
 	}
 	[blit endEncoding];
+	MetalContext::Instance().RequireHostCompletionForLabelTail();
 	[command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
 		if (completed.status == MTLCommandBufferStatusError) {
 			std::fprintf(stderr, "[SkinProbe] flip=%llu GPU error; samples invalid\n", (unsigned long long)flip);
@@ -714,13 +748,14 @@ static void RecordComputeStorage(uint64_t addr, id<MTLTexture> tex, Prospero::Ti
 // that writer produced, not an older object the registry still holds for the address: the game reuses addresses for unrelated
 // surfaces within one frame (a compute-written image earlier, the lit scene render target later), and a stale entry fed the tonemap
 // kernel garbage. KYTY_NO_LAST_WRITER=1 restores the registry-first order.
-static id<MTLTexture> LastGpuWriterTexture(uint64_t addr, uint64_t* out_flip = nullptr) {
+static id<MTLTexture> LastGpuWriterTexture(uint64_t addr, uint64_t* out_flip = nullptr, Prospero::TileMode* out_tile = nullptr) {
 	static const bool s_off = KYTY_ENV("KYTY_NO_LAST_WRITER") != nullptr;
 	if (s_off || addr == 0) return nil;
 	std::lock_guard<std::mutex> lock(s_cs_storage_mutex);
 	const auto it = s_cs_storage.find(addr);
 	if (it == s_cs_storage.end()) return nil;
 	if (out_flip != nullptr) *out_flip = it->second.flip;
+	if (out_tile != nullptr) *out_tile = it->second.tile;
 	return it->second.tex;
 }
 
@@ -998,18 +1033,112 @@ static id<MTLTexture> ConformToDeclaredArray(id<MTLTexture> tex, bool declared_a
 	SweepViewCache(s_arr, s_arr_sweep);
 	const auto it = s_arr.find((__bridge void*)tex);
 	if (it != s_arr.end()) { it->second.second = ViewCacheNow(); return it->second.first; }
-	id<MTLTexture> v = [tex newTextureViewWithPixelFormat:tex.pixelFormat textureType:MTLTextureType2DArray
-	                                               levels:NSMakeRange(0, tex.mipmapLevelCount) slices:NSMakeRange(0, 1)];
+	id<MTLTexture> v = tex.mipmapLevelCount==1 ? MakeExactSingleSliceArray(tex) :
+        [tex newTextureViewWithPixelFormat:tex.pixelFormat textureType:MTLTextureType2DArray
+            levels:NSMakeRange(0,tex.mipmapLevelCount) slices:NSMakeRange(0,1)];
 	s_arr[(__bridge void*)tex] = {v != nil ? v : tex, ViewCacheNow()};
 	return s_arr[(__bridge void*)tex].first;
 }
 
+// Opt-in native sampled integer array correction. A live control file is
+// sampled once per flip for reproducible same-scene comparisons. No shader
+// hash changes, resource allocation copies, or changes to the writer registry.
+static bool TypedArrayViewConfigured(){
+    static const bool on=KYTY_ENV("KYTY_METAL_TYPED_ARRAY_CONTROL")!=nullptr || KYTY_ENV("KYTY_METAL_TYPED_ARRAY_VIEW")!=nullptr;
+    return on;
+}
+static unsigned TypedArrayViewMode(){
+    if(!TypedArrayViewConfigured())return 0;
+    static const char* path=KYTY_ENV("KYTY_METAL_TYPED_ARRAY_CONTROL");
+    if(!path)return 2;
+    static uint64_t checked=UINT64_MAX;
+    static unsigned enabled=0;
+    const auto flip=TraceWindow::g_flip.load(std::memory_order_relaxed);
+    if(flip!=checked){
+        checked=flip;unsigned n=0;char extra=0;
+        if(FILE* f=std::fopen(path,"r")){
+            if(std::fscanf(f,"%u %c",&n,&extra)==1 && n<=2 && enabled!=n){
+                enabled=n;std::fprintf(stderr,"[TypedArrayMode] mode=%u flip=%llu\n",n,(unsigned long long)flip);
+            }
+            std::fclose(f);
+        }
+    }
+    return enabled;
+}
+static bool TypedArrayViewEnabled(){return TypedArrayViewMode()!=0;}
+static id<MTLTexture> TypedGraphicsArrayView(const ShaderStageRuntime& stage,size_t slot,
+    const ShaderTextureResource& tex,id<MTLTexture> base,bool actual_binding){
+    if(!TypedArrayViewConfigured() || !stage.program || !stage.program->native_msl ||
+       slot>=stage.program->info.images.size() || !base)return base;
+    const auto& r=stage.program->info.images[slot];
+    if(r.dimension!=ShaderRecompiler::Decoder::ImageDimension::Dim2DArray ||
+       r.resource_class!=ShaderRecompiler::IR::ImageResourceClass::Sampled ||
+       r.numeric_class!=Prospero::TextureNumericClass::Uint || r.cube || r.written || r.atomic || r.atomic64 ||
+       r.depth_compare || r.indirect_root!=ShaderRecompiler::IR::ImageResource::NoIndirectImage ||
+       tex.Type()!=Prospero::ImageType::kColor2DArray)return base;
+    const bool mode=TypedArrayViewEnabled();
+    const auto expected=MetalFormatFromBufferFormat(tex.Format());
+    const bool exact=CanMakeExactSingleSliceArray(base,tex.Width5()+1u,tex.Height5()+1u,
+        tex.Depth(),tex.BaseArray5(),tex.BaseLevel(),tex.LastLevel(),tex.MaxMip(),expected);
+    id<MTLTexture> result=base;
+    if(mode && exact){
+        // Use existing lifetime-aware view cache, with exact shape checked
+        // before and after. Apply the guest channel selection afterwards.
+        auto view=ConformToDeclaredArray(base,true);
+        if(view && view.textureType==MTLTextureType2DArray && view.arrayLength==1 &&
+           view.pixelFormat==expected && view.width==base.width && view.height==base.height)result=view;
+    }
+    if(actual_binding && stage.program->shader_hash==0xbf0758e17f12cc90ull && slot==12){
+        static unsigned printed[2]={};
+        if(printed[unsigned(mode)]<8){
+            ++printed[unsigned(mode)];
+            Prospero::TileMode writer_tile{};
+            auto writer=LastGpuWriterTexture(tex.Base40(),nullptr,&writer_tile);
+            std::fprintf(stderr,"[TypedArrayBind] mode=%u ps=%016llx slot=%zu addr=%llx d4=%08x d5=%08x guest=%ux%u last_slice=%u base_slice=%u mips=%u:%u:%u fmt=%u tile=%u host=%lu:%lux%lux%lu:%lu writer=%lu:%lux%lux%lu:%lu:%u exact=%u result=%lu\n",
+                unsigned(mode),(unsigned long long)stage.program->shader_hash,slot,(unsigned long long)tex.Base40(),tex.fields[4],tex.fields[5],
+                tex.Width5()+1u,tex.Height5()+1u,tex.Depth(),tex.BaseArray5(),tex.BaseLevel(),tex.LastLevel(),tex.MaxMip(),unsigned(tex.Format()),unsigned(tex.TileMode()),
+                (unsigned long)base.textureType,(unsigned long)base.width,(unsigned long)base.height,(unsigned long)base.arrayLength,(unsigned long)base.pixelFormat,
+                (unsigned long)writer.textureType,(unsigned long)writer.width,(unsigned long)writer.height,(unsigned long)writer.arrayLength,(unsigned long)writer.pixelFormat,unsigned(writer_tile),
+                unsigned(exact),(unsigned long)result.textureType);
+        }
+    }
+    return result;
+}
+
 // Image bound by a draw: an image a compute shader produced at this address (texture conversion/upload kernels write
 // the UI atlases this way, guest memory stays empty) wins over a copy of guest memory when the size matches.
-static id<MTLTexture> ComputeGuestImage(const ShaderTextureResource& tex, uint32_t w, uint32_t h, uint64_t addr);
+static id<MTLTexture> ComputeGuestImage(const ShaderTextureResource& tex, uint32_t w, uint32_t h, uint64_t addr,bool sampled_readonly=false);
 static id<MTLTexture> AliasConvert(uint64_t addr, uint32_t w, uint32_t h, Prospero::BufferFormat format, Prospero::TileMode tile);
 // Last render pass begun by EnsureActiveRenderPass: reused to reopen the pass around a multi-draw clamp, and read by image binding.
 static MetalRenderPassDesc s_last_pass_desc;
+static thread_local uint64_t s_profile_target_rt=0;
+static void ProfileTargetDraw(uint64_t address,uint64_t ps){
+    s_profile_target_rt=0;
+    static const uint64_t target=[] {const char* v=KYTY_ENV("KYTY_GPU_PASS_TARGET");return v?std::strtoull(v,nullptr,16):0ull;}();
+    static const auto hashes=[]{
+        std::set<uint64_t> out;
+        const char* p=KYTY_ENV("KYTY_GPU_PASS_TARGET_SHADERS");
+        while(p && *p){
+            char* end=nullptr;auto v=std::strtoull(p,&end,16);
+            if(end==p || (*end && *end!=',')){out.clear();break;}
+            out.insert(v);p=*end?end+1:end;
+        }
+        return out;
+    }();
+    static uint64_t last_isolated=UINT64_MAX;
+    auto& ctx=MetalContext::Instance();
+    if(!target || !PassTimerEnabled()){last_isolated=UINT64_MAX;return;}
+    const bool selected=address==target && (hashes.empty() || hashes.contains(ps));
+    const bool close_previous=last_isolated==ctx.EncoderSerial();
+    if(selected || close_previous){
+        auto& exec=MetalDrawExecutor::Instance();
+        const bool split=exec.SplitRenderForProfile();
+        if(selected && split){
+            s_profile_target_rt=address;last_isolated=ctx.EncoderSerial();
+        }else last_isolated=UINT64_MAX;
+    }
+}
+
 static bool s_last_pass_valid = false;
 // A 1x1 sampled cubemap with constant component selectors has no texel
 // dependency. Games use such descriptors to disable a material contribution.
@@ -1017,6 +1146,37 @@ static bool IsConstantUnitCube(const ShaderTextureResource& tex) {
 	return tex.Type() == Prospero::ImageType::kCube && tex.Width5() == 0u &&
 	       tex.Height5() == 0u && tex.BaseLevel() == 0u && tex.LastLevel() == 0u &&
 	       tex.DstSelX() <= 1u && tex.DstSelY() <= 1u && tex.DstSelZ() <= 1u && tex.DstSelW() <= 1u;
+}
+
+static bool TypedVolumeBindings() {
+    static const bool on=KYTY_ENV("KYTY_METAL_VOLUME_BINDINGS")!=nullptr;
+    return on;
+}
+static bool DeclaresVolume(const ShaderRecompiler::IR::ImageResource* img) {
+    return img && img->dimension==ShaderRecompiler::Decoder::ImageDimension::Dim3D;
+}
+static id<MTLTexture> ConstantSampledVolume(const ShaderRecompiler::IR::ImageResource* image,
+                                           const ShaderTextureResource& tex) {
+    if(!TypedVolumeBindings()||!DeclaresVolume(image)||
+       image->resource_class!=ShaderRecompiler::IR::ImageResourceClass::Sampled||
+       tex.Type()!=Prospero::ImageType::kColor3D||tex.Width5()!=0||tex.Height5()!=0||tex.Depth()!=0||
+       tex.BaseLevel()!=0||tex.LastLevel()!=0||tex.MaxMip()!=0)return nil;
+    const std::array<uint32_t,4> selectors{tex.DstSelX(),tex.DstSelY(),tex.DstSelZ(),tex.DstSelW()};
+    if(!ConstantVolumeSelectors(selectors))return nil;
+    MTLPixelFormat fmt=MTLPixelFormatRGBA32Float;
+    switch(image->numeric_class) {
+        case Prospero::TextureNumericClass::Float:break;
+        case Prospero::TextureNumericClass::Uint:fmt=MTLPixelFormatRGBA32Uint;break;
+        case Prospero::TextureNumericClass::Sint:fmt=MTLPixelFormatRGBA32Sint;break;
+        default:return nil;
+    }
+    static std::map<std::pair<MTLPixelFormat,std::array<uint32_t,4>>,id<MTLTexture>> cache;
+    const auto key=std::make_pair(fmt,selectors);
+    auto it=cache.find(key);
+    if(it!=cache.end())return it->second;
+    auto volume=MakeConstantVolume(MetalContext::Instance().GetDevice(),fmt,selectors);
+    if(volume)cache.emplace(key,volume);
+    return volume;
 }
 
 static id<MTLTexture> ConstantComputeCube(const ShaderRecompiler::IR::CompiledShaderInfo& program,
@@ -1049,7 +1209,9 @@ static bool StrictCubeBindings() {
 	return enabled;
 }
 
-static id<MTLTexture> GraphicsImageFor(const ShaderTextureResource& tex, uint32_t w, uint32_t h, uint64_t addr) {
+static id<MTLTexture> GraphicsImageFor(const ShaderTextureResource& tex, uint32_t w, uint32_t h, uint64_t addr,bool sampled_readonly=false) {
+    if(TypedVolumeBindings() && tex.Type()==Prospero::ImageType::kColor3D)
+        return ComputeGuestImage(tex,w,h,addr);
 	if (id<MTLTexture> array = GpuWrittenArrayFor(tex, w, h)) {
 		const NSUInteger count = uint32_t(tex.LastLevel()) + 1u - tex.BaseLevel();
 		if (tex.BaseLevel() != 0 || count != array.mipmapLevelCount) {
@@ -1147,7 +1309,7 @@ static id<MTLTexture> GraphicsImageFor(const ShaderTextureResource& tex, uint32_
 			return AliasedImageFor(addr, w, h, want_fmt, 1u);
 		}
 	}
-	return ComputeGuestImage(tex, w, h, addr);
+	return ComputeGuestImage(tex, w, h, addr,sampled_readonly);
 }
 
 // Current host protection of the page holding `a` (-1 when unmapped): guest memory uses mprotect write tracking.
@@ -1188,6 +1350,24 @@ static const bool s_diag_debug_ps = KYTY_ENV("KYTY_DIAG_DEBUG_PS") != nullptr;
 namespace {
 std::mutex s_draw_stats_mutex;
 uint32_t s_ds_submitted = 0, s_ds_executed = 0, s_ds_drop_vs = 0, s_ds_drop_ps = 0, s_ds_drop_pipe = 0;
+uint64_t s_draw_cpu_ns = 0, s_draw_wall_ns = 0;
+uint32_t s_timed_draws = 0;
+
+// Measure the calling thread separately from elapsed time, which can include GPU waits.
+struct DrawHostTimer {
+	bool enabled = PassTimerEnabled();
+	uint64_t wall = enabled ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+	uint64_t cpu = enabled ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0;
+	~DrawHostTimer() {
+		if (!enabled) return;
+		const uint64_t cpu_ns = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu;
+		const uint64_t wall_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - wall;
+		std::lock_guard lock(s_draw_stats_mutex);
+		s_draw_cpu_ns += cpu_ns;
+		s_draw_wall_ns += wall_ns;
+		++s_timed_draws;
+	}
+};
 }
 // Last render pass begun by EnsureActiveRenderPass: reused to reopen the pass around a multi-draw clamp.
 
@@ -1681,6 +1861,11 @@ void MetalDrawFrameStatsTick(uint64_t flip) {
 	}
 	std::fprintf(stderr, "[DrawStats] flip=%llu submitted=%u executed=%u dropped_vs=%u dropped_ps=%u dropped_pipe=%u\n",
 	             (unsigned long long)flip, s_ds_submitted, s_ds_executed, s_ds_drop_vs, s_ds_drop_ps, s_ds_drop_pipe);
+	if (PassTimerEnabled()) {
+		std::fprintf(stderr, "[DrawHost] flip=%llu completed_calls=%u thread_cpu_ms=%.3f elapsed_ms=%.3f\n",
+		             (unsigned long long)flip, s_timed_draws, s_draw_cpu_ns / 1e6, s_draw_wall_ns / 1e6);
+		s_draw_cpu_ns = s_draw_wall_ns = s_timed_draws = 0;
+	}
 	s_ds_submitted = s_ds_executed = s_ds_drop_vs = s_ds_drop_ps = s_ds_drop_pipe = 0;
 }
 // KYTY_MSL_ONLY: draws whose vertex or pixel shader has no Metal function are skipped. Counts per
@@ -1751,19 +1936,124 @@ bool MetalRenderer::Initialize() {
 void MetalRenderer::Shutdown() {
 	if (!m_active) return;
 	WaitIdle();
+    MetalBinaryCache::Instance().StopPrewarmAhead();
 	MetalShaderManager::Instance().ClearCache();
 	MetalPipelineManager::Instance().ClearCaches();
 	MetalContext::Instance().Shutdown();
 	m_active = false;
 }
 
-void MetalRenderer::Flush() {
-	if (!m_active) return;
+bool MetalRenderer::TryQueueEopLabelBlit(uint64_t address,uint64_t value,uint32_t size,
+                                       const std::shared_ptr<CompletionTimeline>& timeline,uint64_t tick,
+                                       const std::shared_ptr<GuestQueueWake>& wake) {
+    if(!m_active || !timeline || !PrefixCompletionEnabled() ||
+       !ValidLabelRange(address,size))return false;
+    std::lock_guard lock(m_mutex);
+    auto& ctx=MetalContext::Instance();
+    if(!ctx.HasOpenWork() || !ctx.GetCapabilities().has_unified_memory)return false;
+    uint64_t physical=0,alias=0,bytes=0,probe=0;
+    if(!LibKernel::Memory::TryGetGuestBackingOffset(address,size,&physical) ||
+       !LibKernel::Memory::GetGuestBackingAlias(&alias,&bytes) ||
+       physical>bytes || size>bytes-physical ||
+       alias>UINT64_MAX-physical || (physical&(size-1u)) ||
+       !LibKernel::Memory::TryReadGpuCleanBacking(address,&probe,size))return false;
+    // The destination is the permanently mapped backing, not a guest VA
+    // wrapper which might survive a mapping change. Limit the number of
+    // pinned label pages; use the reference CPU path on new pages beyond it.
+    const uint64_t page_size=getpagesize();
+    const uint64_t page=physical&~(page_size-1u);
+    if((alias&(page_size-1u)) || page>bytes || page_size>bytes-page)return false;
+    static std::map<uint64_t,std::unique_ptr<MetalBuffer>> pages;
+    auto it=pages.find(alias+page);
+    if(it==pages.end()) {
+        if(pages.size()>=256)return false;
+        auto b=std::make_unique<MetalBuffer>();
+        if(!b->WrapHostMemory(reinterpret_cast<void*>(alias+page),page_size,"EopLabelBacking"))return false;
+        it=pages.emplace(alias+page,std::move(b)).first;
+    }
+    return ctx.QueueEopLabelBlit(it->second->GetHandle(),physical-page,physical,value,size,timeline,tick,wake);
+}
+
+void MetalRenderer::Flush(std::shared_ptr<CompletionTimeline> timeline, uint64_t tick,
+                          QueueCompletionPrefix::Action publication,bool chain_safe) {
+    if (!m_active) {
+        if(timeline) {
+            auto& context=MetalContext::Instance();
+            if(context.IsInitialized()) {
+                context.CommitCommandBuffer(false,std::move(timeline),tick,std::move(publication),chain_safe);
+            } else {
+                // Memory setup can submit an empty scheduler tick before any
+                // Metal queue exists. No GPU work can be pending at that point.
+                if(publication || !timeline->IsComplete(tick-1)) EXIT("Metal timeline lost its queue with pending work\n");
+                timeline->Complete(tick);
+            }
+        }
+        return;
+    }
 	std::lock_guard lock(m_mutex);
 	MetalDrawExecutor::Instance().EndRenderPass();
 	// KYTY_SYNC_FLUSH=1 (diagnostic): wait for the GPU at every flush; a frame that is right only with this flag points at a hazard.
 	static const bool s_sync_flush = KYTY_ENV("KYTY_SYNC_FLUSH") != nullptr;
-	MetalContext::Instance().CommitCommandBuffer(s_sync_flush);
+	MetalContext::Instance().CommitCommandBuffer(s_sync_flush,std::move(timeline),tick,std::move(publication),chain_safe);
+}
+
+bool MetalRenderer::PrepareDisplayTexture(uint64_t address, std::shared_ptr<void>& storage) {
+	std::lock_guard lock(m_mutex);
+	auto& context = MetalContext::Instance();
+	MetalDrawExecutor::Instance().EndRenderPass();
+    id<MTLTexture> legacy=(__bridge id<MTLTexture>)GetComputeWrittenImageForAddress(address);
+    if(!legacy)legacy=(__bridge id<MTLTexture>)GetRenderTextureForAddress(address);
+    uint64_t writer_flip=0;Prospero::TileMode writer_tile{};
+    id<MTLTexture> latest=LastGpuWriterTexture(address,&writer_flip,&writer_tile);
+    static const char* control=KYTY_ENV("KYTY_METAL_PRESENT_WRITER_CONTROL");
+    static bool mode=false;
+    if(control){
+        unsigned n=0;char extra=0;
+        if(FILE* f=std::fopen(control,"r")){
+            if(std::fscanf(f,"%u %c",&n,&extra)==1 && n<=1)mode=n!=0;
+            std::fclose(f);
+        }
+    }
+    // The unified writer registry tracks both compute and graphics.
+    // Do not substitute a depth, array, differently shaped or differently
+    // formatted intermediate for the registered display surface.
+    const bool compatible=legacy && latest && latest.textureType==MTLTextureType2D &&
+        writer_tile!=Prospero::TileMode::kDepth && latest.width==legacy.width && latest.height==legacy.height &&
+        latest.pixelFormat==legacy.pixelFormat && latest.sampleCount==1;
+    id<MTLTexture> source=mode && compatible ? latest : legacy;
+    if(control){
+        static uint64_t flips=0,different=0,accepted=0;
+        ++flips;different+=latest && latest!=legacy;accepted+=compatible && latest!=legacy;
+        if(flips<=8 || flips%120==0)std::fprintf(stderr,
+            "[PresentWriter] flip=%llu addr=%llx mode=%u legacy=%p:%lux%lu:%lu latest=%p:%lux%lu:%lu writer_flip=%llu tile=%u compatible=%u different=%llu eligible=%llu selected=%p\n",
+            (unsigned long long)TraceWindow::g_flip.load(),(unsigned long long)address,unsigned(mode),
+            (__bridge void*)legacy,(unsigned long)legacy.width,(unsigned long)legacy.height,(unsigned long)legacy.pixelFormat,
+            (__bridge void*)latest,(unsigned long)latest.width,(unsigned long)latest.height,(unsigned long)latest.pixelFormat,
+            (unsigned long long)writer_flip,unsigned(writer_tile),unsigned(compatible),(unsigned long long)different,
+            (unsigned long long)accepted,(__bridge void*)source);
+    }
+    if (source == nil || source.textureType != MTLTextureType2D) return false;
+
+	id<MTLTexture> target = (__bridge id<MTLTexture>)storage.get();
+	if (target == nil || target.width != source.width || target.height != source.height ||
+	    target.pixelFormat != source.pixelFormat) {
+		auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:source.pixelFormat
+		                                                                width:source.width height:source.height mipmapped:NO];
+		desc.storageMode = MTLStorageModePrivate;
+		desc.usage = MTLTextureUsageShaderRead;
+		target = KytyNewTexture(context.GetDevice(), desc, __LINE__);
+		if (target == nil) return false;
+		storage.reset((__bridge_retained void*)target, [](void* object) { CFRelease(object); });
+	}
+	id<MTLCommandBuffer> cmd = context.GetCurrentCommandBuffer();
+	id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+	if (blit == nil) return false;
+	[blit copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+	           sourceSize:MTLSizeMake(source.width, source.height, 1) toTexture:target
+	     destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+	[blit endEncoding];
+	context.CommitCommandBuffer(false);
+	return true;
 }
 
 void MetalRenderer::CaptureFrameTick(uint64_t frame) {
@@ -1992,6 +2282,7 @@ static ComputeWordTrace PrepareComputeWordTrace(uint64_t shader, const ShaderCom
 	OrderEnd(encoder);
 	[encoder endEncoding];
 	const uint64_t gpu_address = source.gpu_addr;
+	MetalContext::Instance().RequireHostCompletionForLabelTail();
 	[command addCompletedHandler:^(id<MTLCommandBuffer> done) {
 		if (done.status != MTLCommandBufferStatusCompleted) return;
 		uint32_t words[4];
@@ -2008,7 +2299,7 @@ static ComputeWordTrace PrepareComputeWordTrace(uint64_t shader, const ShaderCom
 // builder runs once, long before a triggered frame), with the first dwords of its buffers. KYTY_PASS_TRACE_DUMP=<dir> also writes the
 // 3D volumes such a dispatch reads and writes as raw texels: <dir>/cs<hash>_<n>_<IN|OUT>_r<res>_<addr>_<w>x<h>x<d>_f<pixel format>.raw.
 static bool s_pass_force = false;
-static bool PassTraceForcedKernel(uint64_t hash) {
+static bool PassTraceForcedKernel(uint64_t hash, uint64_t guest_hash) {
 	static const std::vector<uint64_t> s_list = [] {
 		std::vector<uint64_t> list;
 		for (const char* p = KYTY_ENV("KYTY_PASS_TRACE_CS"); p != nullptr && *p != '\0';) {
@@ -2020,8 +2311,15 @@ static bool PassTraceForcedKernel(uint64_t hash) {
 		}
 		return list;
 	}();
+	static const uint64_t first_flip = [] {
+		const char* value = KYTY_ENV("KYTY_PASS_TRACE_CS_MIN_FLIP");
+		return value ? std::strtoull(value, nullptr, 10) : 0ull;
+	}();
 	static std::map<uint64_t, uint32_t> s_seen;
-	return std::find(s_list.begin(), s_list.end(), hash) != s_list.end() && s_seen[hash]++ < 16;
+	return !s_list.empty() && (std::find(s_list.begin(), s_list.end(), hash) != s_list.end() ||
+	                           std::find(s_list.begin(), s_list.end(), guest_hash) != s_list.end()) &&
+	       Libs::Graphics::TraceWindow::g_flip.load(std::memory_order_relaxed) >= first_flip &&
+	       s_seen[hash]++ < 16;
 }
 
 // KYTY_MSL_NAN_TRACE=<hash>[,<hash>...]: guest shader hashes whose float results are checked for NaN (pixel: first id into the colour output;
@@ -2177,8 +2475,7 @@ static bool ReadbackVolume(id<MTLTexture> tex, std::vector<uint8_t>& out) {
 	[bl copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, d)
 	           toBuffer:b destinationOffset:0 destinationBytesPerRow:rowb destinationBytesPerImage:rowb * h];
 	[bl endEncoding];
-	KytyWatchCommandBuffer(c, "metalRenderer.mm:c#1");
-	[c commit];
+	KytyCommitTrackedCommandBuffer(c, "metalRenderer.mm:c#1");
 	[c waitUntilCompleted];
 	out.assign(static_cast<const uint8_t*>(b.contents), static_cast<const uint8_t*>(b.contents) + rowb * h * d);
 	return true;
@@ -2240,8 +2537,7 @@ static std::string PassTraceStatsImpl(id<MTLTexture> tex) {
 		[bl copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
 		           toBuffer:b destinationOffset:0 destinationBytesPerRow:rowb destinationBytesPerImage:rowb * h];
 		[bl endEncoding];
-		KytyWatchCommandBuffer(c, "metalRenderer.mm:c#2");
-		[c commit];
+		KytyCommitTrackedCommandBuffer(c, "metalRenderer.mm:c#2");
 		[c waitUntilCompleted];
 		const uint8_t* bytes = static_cast<const uint8_t*>(b.contents);
 		uint32_t       lo = 255, hi = 0;
@@ -2258,8 +2554,7 @@ static std::string PassTraceStatsImpl(id<MTLTexture> tex) {
 	[blit copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
 	             toBuffer:buf destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:row * h];
 	[blit endEncoding];
-	KytyWatchCommandBuffer(cb, "metalRenderer.mm:cb#3");
-	[cb commit];
+	KytyCommitTrackedCommandBuffer(cb, "metalRenderer.mm:cb#3");
 	[cb waitUntilCompleted];
 	const uint8_t* src = static_cast<const uint8_t*>(buf.contents);
 	double         vmin = 1e30, vmax = -1e30;
@@ -2375,8 +2670,7 @@ static std::string PassTraceStatsImpl(id<MTLTexture> tex) {
 			[lbl copyFromTexture:tex sourceSlice:0 sourceLevel:lvl sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(lw, lh, 1)
 			            toBuffer:lb destinationOffset:0 destinationBytesPerRow:lrow destinationBytesPerImage:lrow * lh];
 			[lbl endEncoding];
-			KytyWatchCommandBuffer(lc, "metalRenderer.mm:lc#4");
-			[lc commit];
+			KytyCommitTrackedCommandBuffer(lc, "metalRenderer.mm:lc#4");
 			[lc waitUntilCompleted];
 			const uint8_t* lp = static_cast<const uint8_t*>(lb.contents);
 			double sum[3] = {0, 0, 0};
@@ -2807,9 +3101,12 @@ void DumpTrackedImages(uint64_t present_index) {
 		[blit copyFromTexture:it.tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
 		             toBuffer:buf destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:row * h];
 		[blit endEncoding];
-		KytyWatchCommandBuffer(cb, "metalRenderer.mm:cb#5");
-		[cb commit];
+		KytyCommitTrackedCommandBuffer(cb, "metalRenderer.mm:cb#5");
 		[cb waitUntilCompleted];
+        if(cb.status!=MTLCommandBufferStatusCompleted){
+            std::fprintf(stderr,"[DumpImg] readback failed addr=%llx status=%lu\n",(unsigned long long)it.addr,(unsigned long)cb.status);
+            continue;
+        }
 		const uint8_t*   src  = static_cast<const uint8_t*>(buf.contents);
 		const size_t     step = (all && w * h >= 200000) ? 2 : 1;
 		std::string      first_px;
@@ -3231,7 +3528,7 @@ static void ConfigureNativeColorTargets(MetalRenderPipelineKey& key, const HW::C
 	}
 }
 
-static void EnsureActiveRenderPass(const HW::Context& context) {
+static void EnsureActiveRenderPass(const HW::Context& context,bool prepare_patch=false) {
 	const auto& rt0 = context.GetRenderTarget(0);
 	const auto& dt  = context.GetDepthRenderTarget();
 
@@ -3455,6 +3752,7 @@ static void EnsureActiveRenderPass(const HW::Context& context) {
 			if (!mipped_rt) RecordComputeStorage(rt0.base.addr, color_tex, rt0.attrib3.tile_mode);
 			pass_desc.color_attachment_count = slot + 1u;
 			pass_desc.color_attachments[slot].texture = color_tex;
+            pass_desc.color_attachments[slot].guest_address=rt0.base.addr;
 			pass_desc.color_attachments[slot].level = mipped_rt ? cur_mip : 0u;
 			static const bool s_clear_rt = [] {
 				const char* value = KYTY_ENV("KYTY_CLEAR_RT");
@@ -3728,8 +4026,21 @@ static void EnsureActiveRenderPass(const HW::Context& context) {
 		}
 		s_last_pass_desc = pass_desc;
 		s_last_pass_valid = true;
-		MetalDrawExecutor::Instance().SetTraceVisibility(PassTraceFrags());
-		if (MetalDrawExecutor::Instance().BeginRenderPass(pass_desc)) {
+        const bool tracing=PassTraceFrags();
+        MetalDrawExecutor::Instance().SetTraceVisibility(tracing);
+        static const bool defer_patch=KYTY_ENV("KYTY_METAL_TESS_DEFER_LOAD_PASS")!=nullptr;
+        const bool defer=prepare_patch && defer_patch && !tracing && !PassTraceActive() &&
+            !PassTimerEnabled() && CanDeferLoadOnlyRenderPass(pass_desc);
+        if(defer) {
+            // Preserve ordering and pending fills, but do not open an empty
+            // render encoder just to end it before LS/HS dispatch. The patch
+            // path opens the same attachments after compute has completed.
+            MetalContext::Instance().EndCurrentEncoder();
+            static uint64_t deferred=0;
+            if(++deferred<=4 || deferred%10000==0)
+                std::fprintf(stderr,"[TessDeferredPass] count=%llu\n",(unsigned long long)deferred);
+        }
+		if (defer || MetalDrawExecutor::Instance().BeginRenderPass(pass_desc)) {
 			s_pass_colors = color_layout;
 			s_pass_z_addr = dt.z_read_base_addr;
 			s_pass_stencil_addr = pass_desc.has_stencil ? dt.stencil_read_base_addr : 0ull;
@@ -3938,6 +4249,7 @@ struct CachedGuestTex {
 	uint64_t src_hash = 0;     // GuestTexSourceHash of those bytes at decode time
 	uint64_t checked_flip = 0;
 	uint64_t used_flip = 0;    // last flip that bound it (0: not yet stamped)
+    bool immutable_sample=false; // never hand out this copy to a potentially writable binding
 };
 static std::unordered_map<uint64_t, CachedGuestTex> s_guest_textures;
 
@@ -3984,11 +4296,14 @@ static uint64_t GuestTexSourceHash(uint64_t addr, uint64_t bytes) {
 	uint8_t  buf[kWindow];
 	uint64_t h = 14695981039346656037ull;
 	const auto mix = [&](const uint8_t* p, size_t n) {
-		for (size_t k = 0; k + 8 <= n; k += 8) {
+        size_t k=0;
+		for (; k + 8 <= n; k += 8) {
 			uint64_t v;
 			std::memcpy(&v, p + k, 8);
 			h = (h ^ v) * 1099511628211ull;
 		}
+        // The old loop silently ignored every texture smaller than 8 bytes.
+        for(;k<n;++k)h=(h^p[k])*1099511628211ull;
 	};
 	if (bytes <= kWhole) {
 		std::vector<uint8_t> all(bytes);
@@ -4048,62 +4363,12 @@ static constexpr uint64_t kZeroTexRefreshBinds = 512;
 static uint64_t s_guest_tex_serial = 0;
 static void MarkGuestTexComputeWritten(uint64_t addr) {
 	const auto it = s_guest_textures.find(addr);
-	if (it != s_guest_textures.end()) it->second.cs_written = true;
+	if (it != s_guest_textures.end()) {
+        if(it->second.immutable_sample)s_guest_textures.erase(it);
+        else it->second.cs_written = true;
+    }
 }
-static const auto StandardOffset = [](uint32_t x, uint32_t y, uint32_t element_bytes) {
-	switch (element_bytes) {
-		case 1: return ((y << 4) & 0x1f0u) ^ ((y << 5) & 0x400u) ^ (x & 0x00fu) ^
-		                ((x << 5) & 0x200u) ^ ((x << 6) & 0x800u);
-		case 2: return ((y << 4) & 0x070u) ^ ((y << 5) & 0x100u) ^ ((y << 6) & 0x400u) ^
-		                ((x << 1) & 0x00eu) ^ ((x << 4) & 0x080u) ^
-		                ((x << 5) & 0x200u) ^ ((x << 6) & 0x800u);
-		case 4: return ((y << 4) & 0x070u) ^ ((y << 5) & 0x100u) ^ ((y << 6) & 0x400u) ^
-		                ((x << 2) & 0x00cu) ^ ((x << 5) & 0x080u) ^
-		                ((x << 6) & 0x200u) ^ ((x << 7) & 0x800u);
-		case 8: return ((y << 4) & 0x030u) ^ ((y << 6) & 0x100u) ^ ((y << 7) & 0x400u) ^
-		                ((x << 3) & 0x008u) ^ ((x << 5) & 0x0c0u) ^
-		                ((x << 6) & 0x200u) ^ ((x << 7) & 0x800u);
-		default: return ((y << 4) & 0x030u) ^ ((y << 6) & 0x100u) ^ ((y << 7) & 0x400u) ^
-		                 ((x << 6) & 0x0c0u) ^ ((x << 7) & 0x200u) ^ ((x << 8) & 0x800u);
-	}
-};
-static const auto Standard64Offset = [](uint32_t x, uint32_t y, uint32_t element_bytes) {
-	uint32_t offset = 0;
-	switch (element_bytes) {
-		case 1: offset = 0; break;
-		default: break;
-	}
-	// Base 2 KB swizzle first.
-	switch (element_bytes) {
-		case 1: offset = ((y << 4) & 0x1f0u) ^ ((y << 5) & 0x400u) ^ (x & 0x00fu) ^
-		                 ((x << 5) & 0x200u) ^ ((x << 6) & 0x800u); break;
-		case 2: offset = ((y << 4) & 0x070u) ^ ((y << 5) & 0x100u) ^ ((y << 6) & 0x400u) ^
-		                 ((x << 1) & 0x00eu) ^ ((x << 4) & 0x080u) ^
-		                 ((x << 5) & 0x200u) ^ ((x << 6) & 0x800u); break;
-		case 4: offset = ((y << 4) & 0x070u) ^ ((y << 5) & 0x100u) ^ ((y << 6) & 0x400u) ^
-		                 ((x << 2) & 0x00cu) ^ ((x << 5) & 0x080u) ^
-		                 ((x << 6) & 0x200u) ^ ((x << 7) & 0x800u); break;
-		case 8: offset = ((y << 4) & 0x030u) ^ ((y << 6) & 0x100u) ^ ((y << 7) & 0x400u) ^
-		                 ((x << 3) & 0x008u) ^ ((x << 5) & 0x0c0u) ^
-		                 ((x << 6) & 0x200u) ^ ((x << 7) & 0x800u); break;
-		default: offset = ((y << 4) & 0x030u) ^ ((y << 6) & 0x100u) ^ ((y << 7) & 0x400u) ^
-		                  ((x << 6) & 0x0c0u) ^ ((x << 7) & 0x200u) ^ ((x << 8) & 0x800u); break;
-	}
-	switch (element_bytes) {
-		case 1: return offset ^ ((x << 7) & 0x2000u) ^ ((x << 8) & 0x8000u) ^
-		                       ((y << 6) & 0x1000u) ^ ((y << 7) & 0x4000u);
-		case 2: return offset ^ ((x << 7) & 0x2000u) ^ ((x << 8) & 0x8000u) ^
-		                       ((y << 7) & 0x1000u) ^ ((y << 8) & 0x4000u);
-		case 4: return offset ^ ((x << 8) & 0x2000u) ^ ((x << 9) & 0x8000u) ^
-		                       ((y << 7) & 0x1000u) ^ ((y << 8) & 0x4000u);
-		case 8: return offset ^ ((x << 8) & 0x2000u) ^ ((x << 9) & 0x8000u) ^
-		                       ((y << 8) & 0x1000u) ^ ((y << 9) & 0x4000u);
-		default: return offset ^ ((x << 9) & 0x2000u) ^ ((x << 10) & 0x8000u) ^
-		                        ((y << 8) & 0x1000u) ^ ((y << 9) & 0x4000u);
-	}
-};
-
-static auto DetileToLinear(const uint8_t* src, uint32_t width, uint32_t height,
+static auto DetileToLinear(std::span<const uint8_t> src, uint32_t width, uint32_t height,
                                 Prospero::BufferFormat format, Prospero::TileMode tile,
                                 std::vector<uint8_t>& out, uint32_t& pitch) -> bool {
 	uint32_t element_bytes = Prospero::NumBytesPerElement(format);
@@ -4121,13 +4386,13 @@ static auto DetileToLinear(const uint8_t* src, uint32_t width, uint32_t height,
 	}
 	const uint32_t w_elems = (width + block_w - 1) / block_w;
 	const uint32_t h_elems = (height + block_h - 1) / block_h;
-	pitch = w_elems * element_bytes;
-	out.assign(static_cast<size_t>(pitch) * h_elems, 0);
-	if (tile == Prospero::TileMode::kLinear) {
-		std::memcpy(out.data(), src, std::min<size_t>(out.size(),
-		                                             static_cast<size_t>(pitch) * h_elems));
-		return true;
-	}
+    if(!w_elems || !h_elems || uint64_t(w_elems)*element_bytes*h_elems>MaxCpuTextureSnapshotBytes)return false;
+    pitch=w_elems*element_bytes;
+    if(tile==Prospero::TileMode::kLinear) {
+        const size_t bytes=size_t(pitch)*h_elems;
+        if(src.size()<bytes)return false;
+        out.assign(src.begin(),src.begin()+bytes);return true;
+    }
 	uint32_t block_bytes = 0;
 	uint32_t block_width = 0;
 	uint32_t block_height = 0;
@@ -4151,6 +4416,26 @@ static auto DetileToLinear(const uint8_t* src, uint32_t width, uint32_t height,
 	if (block_height == 0) {
 		return false;
 	}
+    const auto needed=LegacyDetileSourceSize(w_elems,h_elems,element_bytes,block_bytes,block_width,block_height);
+    if(!needed || src.size()<needed)return false;
+    out.assign(size_t(pitch)*h_elems,0);
+	// Common element sizes use fixed-size copies and precomputed tile offsets.
+	// Keep the reference path for unusual element sizes and A/B diagnostics.
+	static const bool legacy_scalar = KYTY_ENV("KYTY_LEGACY_CPU_DETILE") != nullptr;
+	if (!legacy_scalar) {
+		const auto copy = [&]<uint32_t Bytes>() {
+			return LegacyDetileRows<Bytes>(src, out, w_elems, h_elems, block_bytes,
+			                       block_width, block_height, standard64);
+		};
+		switch (element_bytes) {
+			case 1: return copy.operator()<1>();
+			case 2: return copy.operator()<2>();
+			case 4: return copy.operator()<4>();
+			case 8: return copy.operator()<8>();
+			case 16: return copy.operator()<16>();
+			default: break;
+		}
+	}
 	const uint32_t blocks_per_row = (w_elems + block_width - 1) / block_width;
 	for (uint32_t y = 0; y < h_elems; ++y) {
 		for (uint32_t x = 0; x < w_elems; ++x) {
@@ -4163,7 +4448,9 @@ static auto DetileToLinear(const uint8_t* src, uint32_t width, uint32_t height,
 			                        (standard64 ? Standard64Offset(sx, sy, element_bytes)
 			                                    : StandardOffset(sx, sy, element_bytes));
 			uint8_t* dst = out.data() + static_cast<size_t>(y) * pitch + x * element_bytes;
-			std::memcpy(dst, src + offset, element_bytes);
+			if(offset>src.size() || element_bytes>src.size()-offset ||
+               (offset%block_bytes)>block_bytes-element_bytes)return false;
+            std::memcpy(dst,src.data()+offset,element_bytes);
 		}
 	}
 	return true;
@@ -4178,13 +4465,16 @@ static uint64_t DetileSourceBytes(uint32_t width, uint32_t height, Prospero::Buf
 	}
 	const uint64_t w_elems = (width + block - 1) / block, h_elems = (height + block - 1) / block;
 	if (tile == Prospero::TileMode::kLinear) return w_elems * h_elems * element_bytes;
-	const bool     small = tile == Prospero::TileMode::kStandard4KB;
+	if(tile!=Prospero::TileMode::kStandard4KB && tile!=Prospero::TileMode::kStandard64KB &&
+       tile!=Prospero::TileMode::kPrt && tile!=Prospero::TileMode::kDepth && tile!=Prospero::TileMode::kRenderTarget)return 0;
+    const bool     small = tile == Prospero::TileMode::kStandard4KB;
 	const uint64_t tile_bytes = small ? 4096u : 65536u;
 	const uint64_t tile_w = small ? (element_bytes <= 2 ? 64u : element_bytes <= 8 ? 32u : 16u)
 	                              : (element_bytes <= 2 ? 256u : element_bytes <= 8 ? 128u : 64u);
 	const uint64_t tile_h = tile_bytes / (tile_w * element_bytes);
 	if (tile_h == 0) return 0;
-	return ((w_elems + tile_w - 1) / tile_w) * ((h_elems + tile_h - 1) / tile_h) * tile_bytes;
+	return LegacyDetileSourceSize(static_cast<uint32_t>(w_elems),static_cast<uint32_t>(h_elems),
+        element_bytes,static_cast<uint32_t>(tile_bytes),static_cast<uint32_t>(tile_w),static_cast<uint32_t>(tile_h));
 }
 
 
@@ -4253,9 +4543,130 @@ std::string MetalCacheReport() {
 	return s_cache_report;
 }
 
+static bool SnapshotTextureUpload(uint64_t addr,uint64_t bytes,uint32_t w,uint32_t h,
+        Prospero::BufferFormat fmt,Prospero::TileMode tile,const char* path,std::vector<uint8_t>& out) {
+    if(ReadCpuTextureSnapshot(addr,bytes,out,Libs::LibKernel::Memory::TryReadBacking))return true;
+    static std::set<std::tuple<uint64_t,uint32_t,uint32_t,uint32_t,uint32_t>> seen;
+    if(seen.size()<128 && seen.insert({addr,w,h,unsigned(fmt),unsigned(tile)}).second)
+        std::fprintf(stderr,"[TexBackingMissing] path=%s addr=0x%llx %ux%u fmt=%u tile=%u bytes=%llu flip=%llu\n",
+            path,(unsigned long long)addr,w,h,unsigned(fmt),unsigned(tile),(unsigned long long)bytes,
+            (unsigned long long)Libs::Graphics::TraceWindow::g_flip.load());
+    return false;
+}
+// Owner-thread texture census: count cache decisions, actual successful
+// texture creation/upload, and elapsed miss-path time. No refresh or
+// synchronization policy changes. The 25-flip report is a bounded sample.
+struct GuestTextureCensus {
+    enum Reason : unsigned {NewAddress,Layout,ZeroRefresh,Changed,Reasons};
+    struct Entry {uint64_t addr=0,calls=0,bytes=0,ns=0;uint32_t w=0,h=0,fmt=0,tile=0;};
+    uint64_t first_flip=0,calls=0,rt=0,hit=0,invalid=0,miss=0,created=0,copy=0,view=0,bytes=0,ns=0,evicted_ns=0;
+    uint64_t reasons[Reasons]{},reason_ns[Reasons]{};
+    std::array<Entry,512> entries{};
+    static bool Enabled(){static const bool on=[] {const char* v=std::getenv("KYTY_TEXTURE_CENSUS");return v&&v[0]=='1';}();return on;}
+    void Begin(uint64_t flip){
+        if(!first_flip)first_flip=flip;
+        if(flip>=first_flip+25){
+            std::fprintf(stderr,"[TextureCensus] flip_lo=%llu flip_hi=%llu calls=%llu rt_hits=%llu cache_hits=%llu invalid=%llu misses=%llu created=%llu copies=%llu views=%llu bytes=%llu miss_ms=%.3f new=%llu layout=%llu zero=%llu changed=%llu new_ms=%.3f layout_ms=%.3f zero_ms=%.3f changed_ms=%.3f evicted_ms=%.3f\n",
+                (unsigned long long)first_flip,(unsigned long long)flip,(unsigned long long)calls,(unsigned long long)rt,
+                (unsigned long long)hit,(unsigned long long)invalid,(unsigned long long)miss,(unsigned long long)created,
+                (unsigned long long)copy,(unsigned long long)view,(unsigned long long)bytes,ns/1e6,
+                (unsigned long long)reasons[0],(unsigned long long)reasons[1],(unsigned long long)reasons[2],(unsigned long long)reasons[3],
+                reason_ns[0]/1e6,reason_ns[1]/1e6,reason_ns[2]/1e6,reason_ns[3]/1e6,evicted_ns/1e6);
+            auto sorted=entries;
+            std::sort(sorted.begin(),sorted.end(),[](const Entry& a,const Entry& b){return a.ns>b.ns;});
+            for(unsigned i=0;i<8 && sorted[i].calls;++i){
+                const auto& e=sorted[i];
+                std::fprintf(stderr,"[TextureCensusAddr] addr=%llx w=%u h=%u fmt=%u tile=%u misses=%llu bytes=%llu ms=%.3f\n",
+                    (unsigned long long)e.addr,e.w,e.h,e.fmt,e.tile,(unsigned long long)e.calls,(unsigned long long)e.bytes,e.ns/1e6);
+            }
+            *this={};first_flip=flip;
+        }
+        ++calls;
+    }
+    void Record(uint64_t addr,uint32_t w,uint32_t h,uint32_t fmt,uint32_t tile,Reason r,uint64_t elapsed,bool made,uint64_t size){
+        ++miss;ns+=elapsed;++reasons[r];reason_ns[r]+=elapsed;
+        if(made){++created;if(size){++copy;bytes+=size;}else ++view;}
+        const uint64_t hash=(addr>>8)^(addr>>22)^(uint64_t(w)<<5)^h^(uint64_t(fmt)<<3)^tile;
+        auto& e=entries[hash&(entries.size()-1)];
+        if(e.calls&&(e.addr!=addr||e.w!=w||e.h!=h||e.fmt!=fmt||e.tile!=tile)){evicted_ns+=e.ns;e={};}
+        if(!e.calls){e.addr=addr;e.w=w;e.h=h;e.fmt=fmt;e.tile=tile;}
+        ++e.calls;e.bytes+=size;e.ns+=elapsed;
+    }
+};
+// Tiny readonly sampled images can share immutable CPU-authored copies
+// only by exact contents and exact format. No address-only cache alias,
+// no live GPU producer, no storage-image write, no eviction/object reuse.
+static id<MTLTexture> ExactTinySample(uint64_t addr,Prospero::BufferFormat format,MTLPixelFormat mtl){
+    static const bool enabled=[] {const char* v=KYTY_ENV("KYTY_METAL_EXACT_TINY_SAMPLE");return v&&v[0]=='1';}();
+    if(!enabled || mtl==MTLPixelFormatInvalid || IsCompressedFormat(mtl) ||
+       format==Prospero::BufferFormat::k10_11_11Float)return nil;
+    const auto bytes=BytesPerPixel(mtl);
+    if(!bytes || bytes>4)return nil;
+    // This function is now reached ONLY at the old CPU-copy miss path,
+    // after actual render/compute-writer lookup and ordinary cache hit.
+    // Read the exact same bytes as the legacy copy, not a guessed value.
+    // An unrelated tracked writer of the surrounding page does not imply
+    // the selected legacy CPU-copy image is that writer's storage.
+    uint32_t value=0;uint64_t physical=0;
+    if(!LibKernel::Memory::TryGetGuestBackingOffset(addr,bytes,&physical) ||
+       !LibKernel::Memory::TryReadBacking(addr,&value,bytes))return nil;
+    using Key=std::tuple<uint32_t,uint32_t,uint32_t,uint32_t>;
+    static std::map<Key,id<MTLTexture>> objects;
+    static uint64_t hits=0,created=0;
+    const Key key{uint32_t(format),uint32_t(mtl),uint32_t(bytes),value};
+    if(auto it=objects.find(key);it!=objects.end()){
+        ++hits;
+        if(hits%32768==0)std::fprintf(stderr,"[ExactTinySample] hits=%llu created=%llu\n",(unsigned long long)hits,(unsigned long long)created);
+        return it->second;
+    }
+    if(objects.size()>=256)return nil;
+    auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:mtl width:1 height:1 mipmapped:NO];
+    td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageShaderRead|MTLTextureUsagePixelFormatView;
+    auto texture=KytyNewTexture(MetalContext::Instance().GetDevice(),td,__LINE__);
+    if(!texture)return nil;
+    [texture replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&value bytesPerRow:bytes];
+    objects.emplace(key,texture);++created;
+    std::fprintf(stderr,"[ExactTinySample] hits=%llu created=%llu fmt=%u bytes=%u\n",(unsigned long long)hits,(unsigned long long)created,unsigned(format),unsigned(bytes));
+    return texture;
+}
+// Retain bounded full raw snapshots of large zero-refresh copies. Never
+// replace the periodic refresh by a sampled hash or first-page heuristic.
+struct ZeroRefreshCopy {uint64_t addr=0,serial=0;std::vector<uint8_t> raw;};
+static std::array<ZeroRefreshCopy,4> s_zero_refresh_copies;
+static bool ExactZeroRefreshEnabled(){
+    static const bool enabled=[] {const char* v=KYTY_ENV("KYTY_METAL_EXACT_ZERO_REFRESH");return v&&v[0]=='1';}();
+    return enabled;
+}
+static void RememberZeroRefresh(uint64_t addr,uint64_t serial,bool nonzero,const std::vector<uint8_t>& source){
+    if(!ExactZeroRefreshEnabled() || nonzero || source.empty() || source.size()>(24ull<<20) || source.size()<(1ull<<20))return;
+    auto slot=std::find_if(s_zero_refresh_copies.begin(),s_zero_refresh_copies.end(),[&](const auto& e){return e.addr==addr;});
+    if(slot==s_zero_refresh_copies.end())slot=std::min_element(s_zero_refresh_copies.begin(),s_zero_refresh_copies.end(),[](const auto& a,const auto& b){return a.serial<b.serial;});
+    *slot={addr,serial,source};
+}
+static bool ExactZeroRefresh(uint64_t addr,CachedGuestTex& e,uint64_t serial){
+    if(!ExactZeroRefreshEnabled() || !e.src_bytes || e.cs_written || LastGpuWriterTexture(addr) ||
+       GetComputeWrittenImageForAddress(addr) || GpuWrittenOverlaps(addr,e.src_bytes))return false;
+    for(auto& snapshot:s_zero_refresh_copies){
+        if(snapshot.addr!=addr || snapshot.serial!=e.serial || snapshot.raw.size()!=e.src_bytes)continue;
+        const auto start=std::chrono::steady_clock::now();
+        static std::vector<uint8_t> raw;
+        raw.resize(snapshot.raw.size());
+        if(!LibKernel::Memory::TryReadGpuCleanBacking(addr,raw.data(),raw.size()) || raw!=snapshot.raw)return false;
+        snapshot.serial=e.serial=serial;
+        e.checked_flip=Libs::Graphics::TraceWindow::g_flip.load(std::memory_order_relaxed);
+        static uint64_t hits=0,bytes=0,ns=0;
+        ++hits;bytes+=raw.size();ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count();
+        if(hits<=4 || hits%50==0)std::fprintf(stderr,"[ExactZeroRefresh] hits=%llu verified_bytes=%llu compare_ms=%.3f\n",(unsigned long long)hits,(unsigned long long)bytes,double(ns)/1e6);
+        return true;
+    }
+    return false;
+}
 static id<MTLTexture> GuestTexture(uint64_t addr, uint32_t width, uint32_t height,
                                    Prospero::BufferFormat format,
-                                   Prospero::TileMode tile, uint32_t levels) {
+                                   Prospero::TileMode tile, uint32_t levels,bool sampled_readonly) {
+    static thread_local GuestTextureCensus census;
+    const bool census_on=GuestTextureCensus::Enabled();
+    if(census_on)census.Begin(Libs::Graphics::TraceWindow::g_flip.load(std::memory_order_relaxed));
 	// Opt-in, bounded CPU-side evidence for small UI image uploads. Do not change
 	// texture/cache contents: compare the guest bytes with the trace's blank icon.
 	if (const char* dump_dir = KYTY_ENV("KYTY_SMALL_TEX_DIR");
@@ -4323,6 +4734,7 @@ static id<MTLTexture> GuestTexture(uint64_t addr, uint32_t width, uint32_t heigh
 		}
 	}
 	if (addr == 0 || width == 0 || height == 0 || width > 8192 || height > 8192) {
+        if(census_on)++census.invalid;
 		return nil;
 	}
 	TraceFlipOverlap("bind_tex", addr, static_cast<uint64_t>(width) * height * 4);
@@ -4351,6 +4763,7 @@ static id<MTLTexture> GuestTexture(uint64_t addr, uint32_t width, uint32_t heigh
 				}
 			}
 			if (best != nullptr) {
+                if(census_on)++census.rt;
 				return ReinterpretFormat(best->tex, want_rt);
 			}
 			NoteFallback("sampled address has only render targets of another texel size", static_cast<uint32_t>(format),
@@ -4373,17 +4786,49 @@ static id<MTLTexture> GuestTexture(uint64_t addr, uint32_t width, uint32_t heigh
 	const uint32_t expected_h = upload_mips ? height : (height + block - 1u) & ~(block - 1u);
 	// Transient guest allocations are reused for unrelated images. Equal byte
 	// counts do not make RGBA8 and BC1 compatible texture views.
-	const bool cache_layout_matches = it != s_guest_textures.end() && it->second.tile == tile &&
+	const bool cache_layout_matches = it != s_guest_textures.end() && !it->second.immutable_sample && it->second.tile == tile &&
 	    it->second.tex.width == expected_w && it->second.tex.height == expected_h &&
 	    it->second.tex.mipmapLevelCount == (upload_mips ? levels : 1u) &&
 	    (it->second.tex.pixelFormat == want ||
 	     (!IsCompressedFormat(want) && !IsCompressedFormat(it->second.tex.pixelFormat) &&
 	      BytesPerPixel(want) == BytesPerPixel(it->second.tex.pixelFormat)));
-	if (cache_layout_matches &&
-	    (it->second.had_nz || it->second.cs_written || now - it->second.serial < kZeroTexRefreshBinds) &&
-	    GuestTexStillCurrent(it->second, addr)) {
-		return ReinterpretFormat(it->second.tex, want);
-	}
+    const bool refresh_allowed=cache_layout_matches &&
+        (it->second.had_nz || it->second.cs_written || now-it->second.serial<kZeroTexRefreshBinds);
+    if(cache_layout_matches && !refresh_allowed && ExactZeroRefresh(addr,it->second,now)){
+        if(census_on)++census.hit;
+        return ReinterpretFormat(it->second.tex,want);
+    }
+    if(refresh_allowed && GuestTexStillCurrent(it->second,addr)){
+        if(census_on)++census.hit;
+        return ReinterpretFormat(it->second.tex,want);
+    }
+    if(sampled_readonly && width==1 && height==1 && levels==1 && tile==Prospero::TileMode::kLinear){
+        if(auto tiny=ExactTinySample(addr,format,MetalFormatFromBufferFormat(format))){
+            // Keep the address cache's latest identity consistent with a
+            // normal copy. A potentially writable/unknown future caller
+            // cannot hit immutable_sample and must materialize its own object.
+            CachedGuestTex entry{};
+            entry.tex=tiny;entry.had_nz=true;entry.serial=now;entry.tile=tile;
+            entry.used_flip=bind_flip;entry.checked_flip=bind_flip;entry.immutable_sample=true;
+            s_guest_textures[addr]=entry;
+            if(census_on)++census.hit;
+            return tiny;
+        }
+    }
+    const auto reason=it==s_guest_textures.end()?GuestTextureCensus::NewAddress:
+        !cache_layout_matches?GuestTextureCensus::Layout:
+        !refresh_allowed?GuestTextureCensus::ZeroRefresh:GuestTextureCensus::Changed;
+    struct MissScope {
+        GuestTextureCensus* c; uint64_t addr,serial;uint32_t w,h,fmt,tile;GuestTextureCensus::Reason reason;
+        std::chrono::steady_clock::time_point start;
+        ~MissScope(){
+            if(!c)return;
+            const auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count();
+            auto it=s_guest_textures.find(addr);const bool made=it!=s_guest_textures.end() && it->second.serial==serial && it->second.tex;
+            c->Record(addr,w,h,fmt,tile,reason,elapsed,made,made?it->second.src_bytes:0);
+        }
+    } profile{census_on?&census:nullptr,addr,now,width,height,uint32_t(format),uint32_t(tile),reason,
+        census_on?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{}};
 	if (upload_mips) {
 		// Unlike a single-level image, a small mip chain may place even level 0
 		// inside a shared mip tail. Decode the full descriptor layout, not (0,0)
@@ -4424,8 +4869,10 @@ static id<MTLTexture> GuestTexture(uint64_t addr, uint32_t width, uint32_t heigh
 	if (tile != Prospero::TileMode::kLinear && !IsLinearRenderTargetAddress(addr)) {
 		std::vector<uint8_t> linear;
 		uint32_t             pitch = 0;
-		if (DetileToLinear(reinterpret_cast<const uint8_t*>(addr), width, height, format,
-		                   tile, linear, pitch)) {
+		const uint64_t source_bytes=DetileSourceBytes(width,height,format,tile);
+        std::vector<uint8_t> source;
+        if(!SnapshotTextureUpload(addr,source_bytes,width,height,format,tile,"legacy-detile",source))return nil;
+        if (DetileToLinear(source,width,height,format,tile,linear,pitch)) {
 			MTLPixelFormat mtl = MetalFormatFromBufferFormat(format);
 			if (mtl == MTLPixelFormatInvalid) {
 				NoteFallback("detiled guest texture", static_cast<uint32_t>(format));
@@ -4465,7 +4912,8 @@ static id<MTLTexture> GuestTexture(uint64_t addr, uint32_t width, uint32_t heigh
 					}
 				}
 				s_guest_textures[addr] = {tex, has_nz, now, false, tile};
-				NoteGuestTexSource(addr, DetileSourceBytes(width, height, format, tile));
+				NoteGuestTexSource(addr,source_bytes);
+                RememberZeroRefresh(addr,now,has_nz,source);
 				static std::atomic<uint32_t> s_detile_log {0};
 				if (s_detile_log.fetch_add(1) < 16) {
 					std::fprintf(stderr, "[Detile] addr=0x%llx %ux%u (alloc %ux%u) fmt=%u mtl=%u tile=%u pitch=%u nz=%d\n",
@@ -4477,6 +4925,7 @@ static id<MTLTexture> GuestTexture(uint64_t addr, uint32_t width, uint32_t heigh
 				return tex;
 			}
 		}
+        return nil; // failed tiled upload is not a linear surface
 	}
 	// Metal aborts the process when a texture view fails stride validation
 	// (_mtlValidateStrideTextureParameters), so keep the known-good linear view
@@ -4498,15 +4947,8 @@ static id<MTLTexture> GuestTexture(uint64_t addr, uint32_t width, uint32_t heigh
 		if (alloc_h == 0) alloc_h = 4;
 		const size_t pitch = (static_cast<size_t>(alloc_w) / 4u) * block_bytes;
 		const size_t total_bytes = pitch * (alloc_h / 4u);
-		MetalBuffer buffer;
-		if (!buffer.WrapHostMemory(reinterpret_cast<void*>(addr), total_bytes, "GuestTexBC")) {
-			static std::atomic<uint32_t> s_wrap_fail {0};
-			if (s_wrap_fail.fetch_add(1) < 5) {
-				std::fprintf(stderr, "[TexData] wrap FAILED addr=0x%llx %ux%u bc\n",
-				             static_cast<unsigned long long>(addr), width, height);
-			}
-			return nil;
-		}
+        std::vector<uint8_t> source;
+        if(!SnapshotTextureUpload(addr,total_bytes,width,height,format,tile,"linear-bc",source))return nil;
 		MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:mtl_format
 		                                                                              width:alloc_w
 		                                                                             height:alloc_h
@@ -4518,7 +4960,7 @@ static id<MTLTexture> GuestTexture(uint64_t addr, uint32_t width, uint32_t heigh
 		if (texture) {
 			[texture replaceRegion:MTLRegionMake2D(0, 0, alloc_w, alloc_h)
 			           mipmapLevel:0
-			             withBytes:reinterpret_cast<const void*>(addr)
+			             withBytes:source.data()
 			           bytesPerRow:pitch];
 		}
 		if (texture) {
@@ -4571,15 +5013,29 @@ static id<MTLTexture> GuestTexture(uint64_t addr, uint32_t width, uint32_t heigh
 	}
 	if (align < 64) align = 64;
 	id<MTLTexture> texture = nil;
-	const bool     copied = row_bytes < 64 || (row_stride % align) != 0;
+	const bool repack = format == Prospero::BufferFormat::k10_11_11Float && tile == Prospero::TileMode::kLinear;
+    const bool copied = repack || row_bytes < 64 || (row_stride % align) != 0;
 	if (copied) {
 		td.usage       = GuestTextureUsage(td.pixelFormat);
 		td.storageMode = MTLStorageModeShared;
 		texture = KytyNewTexture(device, td, __LINE__);
-		if (texture) {
-			[texture replaceRegion:MTLRegionMake2D(0, 0, width, height)
-			           mipmapLevel:0
-			             withBytes:reinterpret_cast<const void*>(addr)
+        if (texture && repack) {
+            std::vector<uint32_t> pixels(static_cast<size_t>(width)*height);
+            for (uint32_t y=0;y<height;++y) {
+                uint32_t* row=pixels.data()+static_cast<size_t>(y)*width;
+                if (!Libs::LibKernel::Memory::TryReadBacking(addr + y*row_stride,row,row_bytes)) return nil;
+                for (uint32_t x=0;x<width;++x) {
+                    const uint32_t word=row[x];
+                    row[x]=(word>>21) | (((word>>10)&0x7ffu)<<11) | ((word&0x3ffu)<<22);
+                }
+            }
+            [texture replaceRegion:MTLRegionMake2D(0,0,width,height) mipmapLevel:0 withBytes:pixels.data() bytesPerRow:row_bytes];
+        } else if (texture) {
+            std::vector<uint8_t> source;
+            if(!SnapshotTextureUpload(addr,total_bytes,width,height,format,tile,"linear-copy",source))return nil;
+            [texture replaceRegion:MTLRegionMake2D(0, 0, width, height)
+                       mipmapLevel:0
+                         withBytes:source.data()
 			           bytesPerRow:row_stride];
 		}
 	} else {
@@ -4618,13 +5074,14 @@ static id<MTLTexture> GuestTexture3D(uint64_t addr, uint32_t width, uint32_t hei
 		const MTLPixelFormat src_mtl = MetalFormatFromBufferFormat(format);
 		// RG11B10Float volumes are stored as RGBA32Float (Metal cannot write the packed format): the voxels are widened on upload.
 		const bool widen = src_mtl == MTLPixelFormatRG11B10Float && mtl == MTLPixelFormatRGBA32Float;
+		const bool bc4 = src_mtl == MTLPixelFormatBC4_RUnorm && mtl == MTLPixelFormatR8Unorm;
 		if (vol.tex == nil || vol.gpu_written || tile == Prospero::TileMode::kLinear || src_mtl == MTLPixelFormatInvalid ||
-		    (mtl != src_mtl && !widen)) return;
+		    (mtl != src_mtl && !widen && !bc4)) return;
 		TileSurfaceLayout            layout {};
 		// The whole mip chain is described: level 0 sits after the smaller levels in guest memory (tile.h), only level 0 is uploaded.
 		const TileSurfaceDescription desc {format, tile, TileSurfaceDimension::Dim3D, width, height, depth, std::clamp(levels, 1u, 16u), 1};
 		if (!TileGetTiledTextureLayout(desc, layout) || layout.total_size > (64ull << 20)) return;
-		const size_t bpp = BytesPerPixel(src_mtl);
+		const size_t bpp = bc4 ? 8 : BytesPerPixel(src_mtl);
 		if (bpp == 0 || bpp != layout.texture.block.bytes_per_element) return;
 		std::vector<uint8_t> source(layout.total_size);
 		if (!Libs::LibKernel::Memory::TryReadBacking(addr, source.data(), source.size())) return;
@@ -4647,9 +5104,13 @@ static id<MTLTexture> GuestTexture3D(uint64_t addr, uint32_t width, uint32_t hei
 		}
 		std::vector<uint8_t> linear;
 		if (!DecodeTiledVolume(source, layout, linear)) return;
+		if (bc4) {
+			linear = DecodeBc4Volume(linear, width, height, depth);
+			if (linear.empty()) return;
+		}
 		std::vector<float> widened;
 		const void*        upload_bytes = linear.data();
-		size_t             upload_bpp   = bpp;
+		size_t             upload_bpp   = bc4 ? 1 : bpp;
 		if (widen) {
 			widened.resize(static_cast<size_t>(width) * height * depth * 4);
 			for (size_t v = 0; v < static_cast<size_t>(width) * height * depth; ++v) {
@@ -4667,12 +5128,27 @@ static id<MTLTexture> GuestTexture3D(uint64_t addr, uint32_t width, uint32_t hei
 		           bytesPerRow:static_cast<NSUInteger>(width) * upload_bpp bytesPerImage:static_cast<NSUInteger>(width) * height * upload_bpp];
 		vol.hash = hash;
 		static std::atomic<uint32_t> s_up_log {0};
-		if (s_up_log.fetch_add(1) < 12)
+		if (s_up_log.fetch_add(1) < 12) {
+			uint8_t first[4] {};
+			std::memcpy(first, linear.data(), std::min(sizeof(first), linear.size()));
 			std::fprintf(stderr, "[Tex3D] upload addr=0x%llx %ux%ux%u fmt=%lu tile=%u levels=%u hash=%016llx first=%02x%02x%02x%02x\n", (unsigned long long)addr, width,
-			             height, depth, (unsigned long)mtl, (unsigned)tile, levels, (unsigned long long)hash, linear[0], linear[1], linear[2], linear[3]);
+			             height, depth, (unsigned long)mtl, (unsigned)tile, levels, (unsigned long long)hash, first[0], first[1], first[2], first[3]);
+		}
 	};
 	auto it = s_tex3d.find(addr);
 	if (it != s_tex3d.end()) {
+        if(TypedVolumeBindings() && it->second.tex && !VolumeShapeMatches(it->second.tex,width,height,depth)) {
+            // Incompatible view: report rather than treating an existing
+            // volume as another shape. Ownership/alias migration requires
+            // separate provenance; do not erase a GPU-written allocation.
+            static std::set<std::tuple<uint64_t,uint32_t,uint32_t,uint32_t>> seen;
+            if(seen.size()<64 && seen.insert({addr,width,height,depth}).second)
+                std::fprintf(stderr,"[VolumeShapeMismatch] addr=%llx requested=%ux%ux%u actual=%lux%lux%lu gpu_written=%u\n",
+                    (unsigned long long)addr,width,height,depth,(unsigned long)it->second.tex.width,
+                    (unsigned long)it->second.tex.height,(unsigned long)it->second.tex.depth,unsigned(it->second.gpu_written));
+            // Keep legacy ownership behavior for this distinct issue until
+            // a real conflicting descriptor can be captured and resolved.
+        }
 		if (storage) it->second.gpu_written = true;
 		else if (it->second.tex != nil && static_cast<uint64_t>(width) * height * depth <= (1u << 18)) {
 			// Re-read and hash the guest volume once per flip, not on every bind (it was ~5% of the GPU thread with colour LUTs).
@@ -4700,6 +5176,7 @@ static id<MTLTexture> GuestTexture3D(uint64_t addr, uint32_t width, uint32_t hei
 	}
 	// Metal rejects writes to formats outside the storage-writable set (e.g. RG11B10Float): writes
 	// would be dropped silently. Use a writable float format for such 3D storage images.
+	if (mtl == MTLPixelFormatBC4_RUnorm) mtl = MTLPixelFormatR8Unorm;
 	if ((GuestTextureUsage(mtl) & MTLTextureUsageShaderWrite) == 0) {
 		std::fprintf(stderr, "[Tex3D] fmt=%lu not storage-writable -> RGBA32Float\n", (unsigned long)mtl);
 		mtl = MTLPixelFormatRGBA32Float;
@@ -4718,7 +5195,7 @@ static id<MTLTexture> GuestTexture3D(uint64_t addr, uint32_t width, uint32_t hei
 	GuestVolume& vol = s_tex3d[addr];
 	vol.tex = tex;
 	vol.gpu_written = storage;
-	if (!storage && voxels <= (1u << 18)) upload(vol, mtl);
+	if (!storage && (voxels <= (1u << 18) || format == Prospero::BufferFormat::kBc4UNorm)) upload(vol, mtl);
 	std::fprintf(stderr, "[Tex3D] addr=0x%llx %ux%ux%u fmt=%lu\n", (unsigned long long)addr, width, height,
 	             depth, (unsigned long)mtl);
 	return tex;
@@ -4728,14 +5205,20 @@ static id<MTLTexture> GuestTexture3D(uint64_t addr, uint32_t width, uint32_t hei
 // Each guest array slice contains the full reversed mip chain, including its
 // shared mip tail. Preserve BC formats so Metal decodes the actual blocks.
 static id<MTLTexture> GuestTextureCube(const ShaderTextureResource& guest, uint64_t addr,
-                                      uint32_t width, uint32_t height) {
+                                      uint32_t width, uint32_t height, bool strict_array=false) {
 	using Key = std::tuple<uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
 	static std::map<Key, id<MTLTexture>> cache;
+    struct ArrayCopy {id<MTLTexture> texture=nil;std::vector<uint8_t> bytes;uint64_t flip=0;};
+    static std::map<Key,ArrayCopy> array_cache;
+    if(strict_array && (guest.Type()!=Prospero::ImageType::kColor2DArray ||
+       guest.BaseArray5()!=0 || guest.BaseLevel()>guest.LastLevel()))return nil;
 	const uint32_t levels = std::max<uint32_t>(guest.LastLevel(), guest.MaxMip()) + 1u;
 	const uint32_t layers = uint32_t(guest.Depth()) + 1u;
 	const Key key {addr, width, height, guest.fields[1] & 0x1ff00000u,
 	               guest.fields[3] & 0x01fff000u, guest.fields[4], levels};
-	if (const auto it = cache.find(key); it != cache.end()) return it->second;
+	if (!strict_array) {
+        if (const auto it = cache.find(key); it != cache.end()) return it->second;
+    }
 	if (addr == 0 || width == 0 || height == 0 || width > 8192 || height > 8192 ||
 	    layers > 2048 || levels > std::bit_width(std::max(width, height))) return nil;
 	const auto format = guest.Format();
@@ -4744,7 +5227,21 @@ static id<MTLTexture> GuestTextureCube(const ShaderTextureResource& guest, uint6
 	TileSurfaceLayout layout {};
 	const TileSurfaceDescription desc {format, guest.TileMode(), TileSurfaceDimension::Dim2D,
 	                                   width, height, 1u, levels, layers};
-	if (!TileGetTiledTextureLayout(desc, layout) || layout.total_size > (256ull << 20)) return nil;
+    if (!TileGetTiledTextureLayout(desc, layout) || layout.total_size > (strict_array?(64ull<<20):(256ull<<20))) return nil;
+    std::vector<uint8_t> source;
+    const uint64_t flip=Libs::Graphics::TraceWindow::g_flip.load(std::memory_order_relaxed);
+    if(strict_array) {
+        // Prefer a matching GPU writer in the caller. Never reinterpret
+        // unrelated render/compute writes as CPU-authored array data.
+        if(LastGpuWriterTexture(addr) || GpuWrittenOverlaps(addr,layout.total_size))return nil;
+        const auto it=array_cache.find(key);
+        if(it!=array_cache.end() && it->second.flip==flip)return it->second.texture;
+        source.resize(layout.total_size);
+        if(!LibKernel::Memory::TryReadGpuCleanBacking(addr,source.data(),source.size()))return nil;
+        if(it!=array_cache.end() && it->second.bytes==source) {
+            it->second.flip=flip;return it->second.texture;
+        }
+    }
 	MTLTextureDescriptor* td = [[MTLTextureDescriptor alloc] init];
 	td.textureType = MTLTextureType2DArray;
 	td.pixelFormat = mtl;
@@ -4757,8 +5254,11 @@ static id<MTLTexture> GuestTextureCube(const ShaderTextureResource& guest, uint6
 	td.allowGPUOptimizedContents = NO;
 	id<MTLTexture> texture = KytyNewTexture(MetalContext::Instance().GetDevice(), td, __LINE__);
 	if (texture == nil) return nil;
-	std::vector<uint8_t> source(layout.total_size);
-	const bool readable = LibKernel::Memory::TryReadBacking(addr, source.data(), source.size());
+    bool readable=true;
+    if(!strict_array) {
+        source.resize(layout.total_size);
+        readable=LibKernel::Memory::TryReadBacking(addr,source.data(),source.size());
+    }
 	uint64_t nonzero = 0;
 	{
 		const auto& block = layout.texture.block;
@@ -4788,14 +5288,25 @@ static id<MTLTexture> GuestTextureCube(const ShaderTextureResource& guest, uint6
 			}
 		}
 	}
-	cache[key] = texture;
+    if(strict_array) {
+        array_cache.erase(key);
+        // Bound CPU snapshots and retained textures; no unbounded streaming cache.
+        size_t bytes=source.size();
+        for(const auto& [k,v]:array_cache)bytes+=v.bytes.size();
+        while(!array_cache.empty() && (array_cache.size()>=8 || bytes>(128ull<<20))) {
+            const auto oldest=std::min_element(array_cache.begin(),array_cache.end(),
+                [](const auto& x,const auto& y){return x.second.flip<y.second.flip;});
+            bytes-=oldest->second.bytes.size();array_cache.erase(oldest);
+        }
+        array_cache.emplace(key,ArrayCopy{texture,std::move(source),flip});
+    } else cache[key]=texture;
 	std::fprintf(stderr, "[TexCube] addr=0x%llx %ux%u layers=%u levels=%u fmt=%lu tile=%u readable=%d nonzero=%llu\n",
 	             (unsigned long long)addr, width, height, layers, levels, (unsigned long)mtl,
 	             (unsigned)guest.TileMode(), readable, (unsigned long long)nonzero);
 	return texture;
 }
 
-static id<MTLTexture> ComputeGuestImage(const ShaderTextureResource& tex, uint32_t w, uint32_t h, uint64_t addr) {
+static id<MTLTexture> ComputeGuestImage(const ShaderTextureResource& tex, uint32_t w, uint32_t h, uint64_t addr,bool sampled_readonly) {
 	if (tex.Type() == Prospero::ImageType::kCube) {
 		return GuestTextureCube(tex, addr, w, h);
 	}
@@ -4812,7 +5323,16 @@ static id<MTLTexture> ComputeGuestImage(const ShaderTextureResource& tex, uint32
 			             (unsigned)tex.MaxMip(), levels, tex.fields[0], tex.fields[1], tex.fields[2], tex.fields[3],
 			             tex.fields[4], tex.fields[5], tex.fields[6], tex.fields[7]);
 	}
-	return GuestTexture(addr, w, h, tex.Format(), tex.TileMode(), levels);
+	auto image=GuestTexture(addr,w,h,tex.Format(),tex.TileMode(),levels,sampled_readonly && tex.BaseLevel()==0);
+    if(!image && addr) {
+        static std::set<std::array<uint32_t,8>> seen;
+        std::array<uint32_t,8> words;
+        std::copy_n(tex.fields,8,words.begin());
+        if(seen.size()<128 && seen.insert(words).second)
+            std::fprintf(stderr,"[TexUnavailable] addr=0x%llx %ux%u T#=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+                (unsigned long long)addr,w,h,words[0],words[1],words[2],words[3],words[4],words[5],words[6],words[7]);
+    }
+    return image;
 }
 
 // Compute image creation: the program's declared dimension decides 3D, not the T# type field (the LUT
@@ -4840,7 +5360,9 @@ static id<MTLTexture> ComputeGuestImageFor(const ShaderRecompiler::IR::CompiledS
                                            const ShaderTextureResource& tex, uint32_t w, uint32_t h, uint64_t addr,
                                            bool storage = false) {
 	static const bool s_snap = KYTY_ENV("KYTY_SNAPSHOT_LINEAR") != nullptr;
-	if (s_snap && !storage && tex.TileMode() == Prospero::TileMode::kLinear && tex.Type() != Prospero::ImageType::kCube &&
+	if (s_snap && !storage && (!TypedVolumeBindings() ||
+        !DeclaresVolume(res<prog.info.images.size()?&prog.info.images[res]:nullptr)) &&
+        tex.TileMode() == Prospero::TileMode::kLinear && tex.Type() != Prospero::ImageType::kCube &&
 	    tex.Type() != Prospero::ImageType::kColor3D) {
 		if (id<MTLTexture> snap = LinearSourceSnapshot(tex, w, h, addr)) return snap;
 	}
@@ -4851,7 +5373,10 @@ static id<MTLTexture> ComputeGuestImageFor(const ShaderRecompiler::IR::CompiledS
 		                      std::max<uint32_t>(tex.LastLevel(), tex.MaxMip()) + 1u);
 	}
 	s_guest_tex_check_each = !storage;
-	id<MTLTexture> image = ComputeGuestImage(tex, w, h, addr);
+    const auto* resource=res<prog.info.images.size()?&prog.info.images[res]:nullptr;
+    const bool readonly=!storage && resource && resource->resource_class==ShaderRecompiler::IR::ImageResourceClass::Sampled &&
+        !resource->written && !resource->atomic && !resource->atomic64;
+	id<MTLTexture> image = ComputeGuestImage(tex, w, h, addr,readonly);
 	s_guest_tex_check_each = false;
 	return image;
 }
@@ -4884,10 +5409,255 @@ static MetalBufferAllocation GuestGpuAllocation(uint64_t vaddr, size_t size) {
 	return alloc;
 }
 
+// Direct MSL indexes user data relative to the stage's first user SGPR.
+static bool BindNativeUserData(const ShaderStageRuntime& stage, ShaderRecompiler::IR::PushData& out) {
+	if (!stage.program || !stage.program->native_msl) return false;
+	if (stage.resources) {
+		const auto& words = stage.resources->user_data;
+		std::copy_n(words.begin(), std::min(words.size(), out.dwords.size()), out.dwords.begin());
+	}
+	return true;
+}
+
+// Prewarm only exact wrappers of actual descriptors. This does not
+// snapshot mutable guest bytes or resolve GPU-written textures on workers.
+static bool ParallelGuestResourcesEnabled() {
+    static const bool enabled=[] {const char* v=KYTY_ENV("KYTY_METAL_PARALLEL_RESOURCES");return v&&v[0]=='1';}();
+    return enabled;
+}
+static void PrepareGraphicsBufferRanges(const ShaderVertexInputInfo& vs,const ShaderPixelInputInfo& ps,
+                                       bool pixel_active,bool strict_quad_vertex) {
+    if(!ParallelGuestResourcesEnabled())return;
+    std::array<MetalBufferManager::GuestRange,155> requests{};
+    size_t count=0;
+    const auto stage=[&](const ShaderStageRuntime& st){
+        if(!st || !st.program->native_msl)return;
+        for(size_t b=0;b<st.resources->buffers.size() && b<64;++b){
+            const auto& d=st.resources->buffers[b].dwords;
+            const uint64_t addr=(uint64_t(d[1]&0xffffu)<<32)|d[0];
+            const size_t extent=b<st.program->info.buffers.size()?st.program->info.buffers[b].max_byte_extent:0;
+            const size_t bytes=std::max<size_t>(extent,std::min<size_t>(VsharpBytes(d),256u<<20));
+            if(addr)requests[count++]={addr,bytes?bytes:4096};
+        }
+    };
+    if(!strict_quad_vertex){
+        stage(vs.stage);
+        if(vs.stage && vs.stage.program->native_msl && vs.stage.program->info.buffers.size()<=32)
+            for(int i=0;i<vs.resources_num && i<27;++i){
+                const auto& d=vs.resources[i];
+                const auto bytes=static_cast<size_t>(d.VertexFetchSize(Prospero::NumBytesPerElement(d.Format())));
+                if(d.Base48() && bytes)requests[count++]={d.Base48(),bytes};
+            }
+    }
+    if(pixel_active)stage(ps.stage);
+    MetalBufferManager::Instance().PrepareStableRanges({requests.data(),count});
+}
+
+// One draw-local resource, prepared BEFORE setting pipeline/viewport/binds.
+// A copy is a real GPU-ordered read of the entire stable guest range, never
+// a CPU read of potentially GPU-dirty bytes or an invented extra slice.
+struct PreparedLinearArray {
+    const ShaderRecompiler::IR::ResourceSnapshot* snapshot=nullptr;
+    uint64_t hash=0,sequence=0;
+    size_t slot=0;
+    std::array<uint32_t,8> descriptor{};
+    id<MTLTexture> image=nil;
+};
+static thread_local PreparedLinearArray s_prepared_linear_array;
+static bool SelectedLinearArray(const ShaderStageRuntime& stage,size_t slot,const ShaderTextureResource& tex){
+    // Initial compatibility experiment: exact verified native PS/slot.
+    if(!TypedArrayViewEnabled() || !stage || !stage.program->native_msl ||
+       stage.program->shader_hash!=0xbf0758e17f12cc90ull || slot!=12 ||
+       slot>=stage.program->info.images.size())return false;
+    const auto& r=stage.program->info.images[slot];
+    return r.dimension==ShaderRecompiler::Decoder::ImageDimension::Dim2DArray &&
+        r.resource_class==ShaderRecompiler::IR::ImageResourceClass::Sampled &&
+        r.numeric_class==Prospero::TextureNumericClass::Uint && !r.cube && !r.written && !r.atomic && !r.atomic64 &&
+        !r.depth_compare && r.indirect_root==ShaderRecompiler::IR::ImageResource::NoIndirectImage &&
+        tex.Type()==Prospero::ImageType::kColor2DArray && tex.TileMode()==Prospero::TileMode::kLinear &&
+        tex.Depth()>0 && !tex.BaseArray5() && !tex.BaseLevel() && !tex.LastLevel() && !tex.MaxMip();
+}
+static id<MTLTexture> PreparedLinearArrayFor(const ShaderStageRuntime& stage,size_t slot,
+    const ShaderTextureResource& tex,uint64_t sequence,bool consume){
+    auto& a=s_prepared_linear_array;
+    if(!a.image || !stage || a.snapshot!=stage.resources || a.hash!=stage.program->shader_hash ||
+       a.slot!=slot || a.sequence!=sequence || !std::equal(a.descriptor.begin(),a.descriptor.end(),tex.fields))return nil;
+    auto image=a.image;
+    if(consume)a={};
+    return image;
+}
+static void CapturePreparedLightArray(id<MTLCommandBuffer> cb,id<MTLTexture> image,const ShaderStageRuntime& stage,
+    const ShaderTextureResource& tex,const LinearArrayCopyPlan& layout){
+    static const bool on=KYTY_ENV("KYTY_METAL_LIGHT_LIST_PROBE")!=nullptr;
+    if(!on || stage.resources->buffers.size()<=2)return;
+    static unsigned captures=0;static uint64_t last_flip=UINT64_MAX;
+    const uint64_t flip=TraceWindow::g_flip.load(std::memory_order_relaxed);
+    static const uint64_t min_flip=[] {const char* v=KYTY_ENV("KYTY_METAL_LIGHT_ARRAY_MIN_FLIP");return v?std::strtoull(v,nullptr,10):0ull;}();
+    if(captures>=8 || flip<min_flip || flip==last_flip)return;
+    auto view=ApplyDstSel(image,tex);
+    LightListProbePlan plan{};
+    if(!view || !MakeLightListProbePlan(view.width,view.height,view.arrayLength,plan))return;
+    auto dev=MetalContext::Instance().GetDevice();
+    static auto pipeline=MakeLightListProbePipeline(dev);
+    auto output=[dev newBufferWithLength:size_t(plan.count)*sizeof(LightListSample) options:MTLResourceStorageModeShared];
+    if(!pipeline || !output)return;
+    auto enc=[cb computeCommandEncoder];
+    if(!enc)return;
+    OrderBegin(enc);
+    const bool ok=EncodeLightListProbe(enc,pipeline,view,output,plan);
+    OrderEnd(enc);[enc endEncoding];
+    if(!ok)return;
+    const unsigned capture=++captures;last_flip=flip;
+    const uint64_t list_words=VsharpBytes(stage.resources->buffers[2].dwords)/4u;
+    const uint64_t address=tex.Base40(),row=layout.row_bytes,slice=layout.slice_bytes;
+    MetalContext::Instance().RequireHostCompletionForLabelTail();
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done){
+        if(done.status!=MTLCommandBufferStatusCompleted){
+            std::fprintf(stderr,"[LightArrayData] capture=%u failed GPU completion\n",capture);return;
+        }
+        const auto* data=static_cast<const LightListSample*>(output.contents);
+        const auto stats=AnalyzeLightList({data,plan.count},list_words);
+        uint32_t nonempty_layers=0;
+        for(uint32_t z=0;z<plan.layers;++z){
+            bool nonempty=false;
+            if(plan.count==plan.total)
+                for(uint32_t i=0;i<plan.width*plan.height;++i)nonempty|=data[z*plan.width*plan.height+i].packed!=0;
+            nonempty_layers+=nonempty;
+        }
+        std::fprintf(stderr,"[LightArrayData] capture=%u flip=%llu addr=%llx dim=%ux%ux%u row=%llu slice=%llu samples=%u/%u list_words=%llu nonempty=%u nonempty_layers=%u max_counts=%u/%u/%u max_total=%u outside=%u above8192=%u worst=%08x:%08x\n",
+            capture,(unsigned long long)flip,(unsigned long long)address,plan.width,plan.height,plan.layers,
+            (unsigned long long)row,(unsigned long long)slice,plan.count,plan.total,(unsigned long long)list_words,
+            stats.nonempty,nonempty_layers,stats.maximum[0],stats.maximum[1],stats.maximum[2],stats.max_total,
+            stats.outside_list,stats.above_guard,stats.worst.first,stats.worst.packed);
+    }];
+}
+static bool PrepareLinearArray(const ShaderStageRuntime& stage,size_t slot,const ShaderTextureResource& tex){
+    if(!SelectedLinearArray(stage,slot,tex))return false;
+    s_prepared_linear_array={};
+    auto& ctx=MetalContext::Instance();auto& exec=MetalDrawExecutor::Instance();
+    if(!PrefixCompletionEnabled() || PreparedRender::Enabled() || PassTimerEnabled() || PassTraceActive() ||
+       ctx.HasPendingEncoderFills() || !ctx.HasEncodedGuestWorkForCompile())return false;
+    const auto w=uint32_t(tex.Width5())+1u,h=uint32_t(tex.Height5())+1u,layers=uint32_t(tex.Depth())+1u;
+    const auto fmt=MetalFormatFromBufferFormat(tex.Format());
+    if(!LightListProbeFormat(fmt) || w>512 || h>512 || layers>64)return false;
+    const uint32_t bpp=BytesPerPixel(fmt);
+    TileSizeAlign size{};TileSizeOffset mip{};TilePaddedSize padded{};
+    TileGetTextureSize(tex.Format(),w,h,1,tex.TileMode(),&size,&mip,&padded);
+    LinearArrayCopyPlan p{};
+    if(mip.offset || padded.height!=h || !MakeLinearArrayCopyPlan(w,h,layers,bpp,uint64_t(padded.width)*bpp,size.size,p) ||
+       p.total_bytes>(2ull<<20) || tex.Base40()>UINT64_MAX-p.total_bytes)return false;
+    // A separate texture producer may not have written its data back to the
+    // guest buffer. Never replace it with stale backing. Existing exact
+    // array-writer resolution remains the normal path in that case.
+    if(LastGpuWriterTexture(tex.Base40()) || GpuWrittenOverlaps(tex.Base40(),p.total_bytes))return false;
+    auto alloc=MetalBufferManager::Instance().GetBufferForGuestRange(tex.Base40(),p.total_bytes);
+    auto physical=PhysicalBufferAccess(alloc.buffer,alloc.offset,p.total_bytes,false);
+    uint64_t guest_offset=0;
+    if(!alloc.IsValid() || alloc.size<p.total_bytes || !physical.Valid() ||
+       !LibKernel::Memory::TryGetGuestBackingOffset(tex.Base40(),p.total_bytes,&guest_offset) ||
+       guest_offset!=physical.begin)return false;
+    // Distinct Metal wrappers of the same physical pages can have stale
+    // GPU caches even after a signal/wait. Real prefix completion is the
+    // admission boundary for the CPU snapshot. Do not relax it based on
+    // an address, the current flip, or an unproven write history.
+    const unsigned mode=TypedArrayViewMode();
+    auto dev=ctx.GetDevice();
+    using Key=std::tuple<uint32_t,uint32_t,uint32_t,uint32_t>;
+    struct Entry {id<MTLTexture> texture=nil;ExactLinearArraySnapshot content;};
+    static std::map<Key,Entry> pool;
+    const Key key{w,h,layers,uint32_t(fmt)};
+    auto it=pool.find(key);
+    if(it==pool.end()){
+        auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
+        td.textureType=MTLTextureType2DArray;td.arrayLength=layers;
+        td.storageMode=MTLStorageModePrivate;td.usage=MTLTextureUsageShaderRead|MTLTextureUsagePixelFormatView;
+        if(fmt==MTLPixelFormatRG32Uint)td.usage|=MTLTextureUsageShaderWrite;
+        auto made=KytyNewTexture(dev,td,__LINE__);if(!made)return false;
+        if(pool.size()>=8)pool.erase(pool.begin());
+        it=pool.emplace(key,Entry{made,{}}).first;
+    }
+    auto& entry=it->second;
+    auto texture=entry.texture;
+    static id<MTLComputePipelineState> copy_pipeline=nil;
+    static bool attempted=false;
+    if(mode==2 && fmt==MTLPixelFormatRG32Uint && !attempted){
+        attempted=true;copy_pipeline=MakeLinearRG32ArrayCopyPipeline(dev);
+    }
+    MetalRenderPassDesc resume{};bool reopen=false;
+    const auto before=std::chrono::steady_clock::now();
+    if(!exec.SubmitBeforeCompile(resume,reopen,nil,true))return false;
+    const auto wait_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-before).count();
+    const auto restore=[&] {if(reopen)EXIT_IF(!exec.BeginRenderPass(resume));};
+    // The physical mapping may change while the host waited. A failed
+    // revalidation restores the original pass and takes the legacy path.
+    uint64_t after_offset=0;
+    if(!LibKernel::Memory::TryGetGuestBackingOffset(tex.Base40(),p.total_bytes,&after_offset) ||
+       after_offset!=guest_offset){restore();return false;}
+    static thread_local std::vector<uint8_t> snapshot;
+    snapshot.resize(p.total_bytes);
+    if(!LibKernel::Memory::TryReadBacking(tex.Base40(),snapshot.data(),snapshot.size())){
+        restore();return false;
+    }
+    // Take a second mapping check so a remap across the read cannot seed
+    // the cache. An immutable snapshot avoids a subsequent live GPU write
+    // racing this draw's source copy. CPU writes follow guest synchronization.
+    if(!LibKernel::Memory::TryGetGuestBackingOffset(tex.Base40(),p.total_bytes,&after_offset) ||
+       after_offset!=guest_offset){restore();return false;}
+    const bool reuse=mode==2 && entry.content.Matches(snapshot);
+    bool kernel=false;
+    if(!reuse){
+        auto staging=MetalBufferManager::Instance().AllocateDynamic(p.total_bytes,256);
+        if(!staging.IsValid()||!staging.cpu_addr){restore();return false;}
+        std::memcpy(staging.cpu_addr,snapshot.data(),snapshot.size());
+        auto cb=ctx.GetCurrentCommandBuffer();EXIT_IF(!cb);
+        if(mode==2 && fmt==MTLPixelFormatRG32Uint && copy_pipeline){
+            auto enc=[cb computeCommandEncoder];EXIT_IF(!enc);OrderBegin(enc);
+            kernel=EncodeLinearRG32ArrayCopy(enc,copy_pipeline,staging.buffer,staging.offset,texture,p);
+            OrderEnd(enc);[enc endEncoding];
+        }
+        if(!kernel){
+            auto blit=[cb blitCommandEncoder];EXIT_IF(!blit);OrderBegin(blit);
+            EXIT_IF(!EncodeLinearArrayCopy(blit,staging.buffer,staging.offset,texture,p));
+            OrderEnd(blit);[blit endEncoding];
+        }
+        KytyFaultOpSet("typed_linear_array_copy");
+        if(mode==2)EXIT_IF(!entry.content.Remember(snapshot));
+        else entry.content.Invalidate();
+    }
+    // On a hit, all previous uses and the materializing writer have
+    // really completed; the texture itself has not been exposed as a
+    // guest writable image. No upload, copy or dispatch on the hit.
+    auto cb=ctx.GetCurrentCommandBuffer();EXIT_IF(!cb);
+    CapturePreparedLightArray(cb,texture,stage,tex,p);
+    restore();
+    static uint64_t offered=0,hits=0,kernels=0,blits=0,wait_total=0;
+    ++offered;hits+=reuse;kernels+=kernel;blits+=!reuse&&!kernel;wait_total+=wait_ns;
+    if(offered<=8 || offered%250==0)std::fprintf(stderr,
+        "[LinearArrayReuse] mode=%u offered=%llu hits=%llu kernels=%llu blits=%llu wait_ms=%.3f flip=%llu\n",
+        mode,(unsigned long long)offered,(unsigned long long)hits,(unsigned long long)kernels,(unsigned long long)blits,
+        double(wait_total)/1e6,(unsigned long long)TraceWindow::g_flip.load());
+    auto& prepared=s_prepared_linear_array;
+    prepared.snapshot=stage.resources;prepared.hash=stage.program->shader_hash;
+    prepared.slot=slot;prepared.sequence=s_draw_seq.load(std::memory_order_relaxed)+1;
+    std::copy_n(tex.fields,8,prepared.descriptor.begin());prepared.image=texture;
+    static uint64_t copies=0;if(!reuse)++copies;
+    if(!reuse && (copies<=8 || copies%500==0))std::fprintf(stderr,"[LinearArrayCopy] copies=%llu flip=%llu addr=%llx dim=%ux%ux%u row=%llu slice=%llu bytes=%llu\n",
+        (unsigned long long)copies,(unsigned long long)TraceWindow::g_flip.load(),(unsigned long long)tex.Base40(),w,h,layers,
+        (unsigned long long)p.row_bytes,(unsigned long long)p.slice_bytes,(unsigned long long)p.total_bytes);
+    return true;
+}
+
 static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
                                      const ShaderPixelInputInfo& ps_info,
                                      bool pixel_active,
-                                     std::span<const uint32_t> mesh_draw = {}) {
+                                     std::span<const uint32_t> mesh_draw = {},
+                                     bool strict_quad_vertex = false) {
+    // The caller supplies and binds the complete strict TES ABI immediately
+    // after this call. Generic VS argument bytes, SRT copies and V# snapshots
+    // would all be discarded. Never apply this to ordinary/mesh vertices.
+    EXIT_IF(strict_quad_vertex && (!mesh_draw.empty() || !vs_info.stage.program ||
+        !vs_info.stage.program->native_msl || !vs_info.stage.program->metal_tessellation));
+    if(mesh_draw.empty())PrepareGraphicsBufferRanges(vs_info,ps_info,pixel_active,strict_quad_vertex);
 	s_draw_seq.fetch_add(1, std::memory_order_relaxed);
 	s_trace_draw_inputs.clear();
 	s_trace_draw_bufs.clear();
@@ -4897,12 +5667,20 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 	// Guest hashes (the Metal function keys above differ) so the lines can be matched with the Vulkan reference trace.
 	s_trace_gps_hash = (pixel_active && ps_info.stage.program != nullptr) ? ps_info.stage.program->guest_hash : 0ull;
 	if (PassTimerEnabled()) {
-		char label[64];
-		std::snprintf(label, sizeof(label), "ps=%016llx", static_cast<unsigned long long>(s_trace_ps_hash));
+		char label[128];
+        if(s_profile_target_rt)
+            std::snprintf(label,sizeof(label),"target=%llx vs=%016llx ps=%016llx",
+                (unsigned long long)s_profile_target_rt,(unsigned long long)s_trace_vs_hash,(unsigned long long)s_trace_ps_hash);
+        else
+            std::snprintf(label, sizeof(label), "vs=%016llx ps=%016llx", static_cast<unsigned long long>(s_trace_vs_hash),static_cast<unsigned long long>(s_trace_ps_hash));
 		PassTimerNote(label);
 	}
 	s_ps_caps.clear();
 	s_vs_caps.clear();
+    static const bool fast_bind=KYTY_ENV("KYTY_METAL_FAST_BIND")!=nullptr;
+    static const bool object_capture=KYTY_ENV("KYTY_ARGENC_GFX")!=nullptr || KYTY_ENV("KYTY_ARGENC_CHECK")!=nullptr;
+    const bool raw_vs=fast_bind && !object_capture && mesh_draw.empty() && vs_info.stage.program && vs_info.stage.program->native_msl;
+    const bool raw_ps=fast_bind && !object_capture && ps_info.stage.program && ps_info.stage.program->native_msl;
 	// KYTY_BIND_TRACE=1: one BIND line per draw (hashes, first user dwords, buffers, images).
 	const bool bind_trace = KYTY_ENV("KYTY_BIND_TRACE") != nullptr && TraceWindow::Active();
 	std::string bt;
@@ -4920,7 +5698,7 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 	// 1. Buffer 1: Push constants / user data registers. Each stage gets its own block: the VS and
 	// PS user-data layouts are independent and must not overwrite each other.
 	const auto fill_push_data = [](const ShaderStageRuntime& si, ShaderRecompiler::IR::PushData& out) {
-		if (!si.program || !si.resources) {
+		if (BindNativeUserData(si, out) || !si.program || !si.resources) {
 			return;
 		}
 		const auto& prog = *si.program;
@@ -4938,7 +5716,8 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 		}
 		// Per-buffer byte adjustment (offset within the 256-byte aligned binding), packed 4 per dword
 		// starting at memory_offset_dword. Mirrors pack_memory_offset in the Vulkan path.
-		if (prog.bindings.memory_offset_count != 0 && !prog.bindings.descriptors.empty() &&
+		// The Metal mesh argument encoder binds the exact V# offset, so its adjustment stays zero.
+		if (prog.stage != ShaderType::Mesh && prog.bindings.memory_offset_count != 0 && !prog.bindings.descriptors.empty() &&
 		    prog.bindings.memory_offset_dword != ShaderRecompiler::IR::PushData::NoStart) {
 			const auto& resources = prog.bindings.descriptors.front().resources;
 			for (uint32_t i = 0; i < prog.bindings.memory_offset_count && i < resources.size(); ++i) {
@@ -4963,7 +5742,7 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 	};
 	ShaderRecompiler::IR::PushData vs_push_data {};
 	ShaderRecompiler::IR::PushData ps_push_data {};
-	fill_push_data(vs_info.stage, vs_push_data);
+	if(!strict_quad_vertex)fill_push_data(vs_info.stage, vs_push_data);
 	fill_push_data(ps_info.stage, ps_push_data);
 	{
 		static const bool s_log_push = KYTY_ENV("KYTY_LOG_PUSH") != nullptr;
@@ -4991,10 +5770,12 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 		}
 	}
 	if (mesh_draw.empty()) {
-		MetalDrawExecutor::Instance().SetVertexBytes(&vs_push_data, sizeof(vs_push_data), 1);
+		if(!strict_quad_vertex)MetalDrawExecutor::Instance().SetVertexBytes(&vs_push_data, sizeof(vs_push_data), 1);
 	} else {
 		std::copy(mesh_draw.begin(), mesh_draw.end(), vs_push_data.dwords.begin());
-		std::copy(mesh_draw.begin(), mesh_draw.end(), ps_push_data.dwords.begin());
+		if (ps_info.stage.program && !ps_info.stage.program->native_msl) {
+			std::copy(mesh_draw.begin(), mesh_draw.end(), ps_push_data.dwords.begin());
+		}
 		[MetalContext::Instance().GetActiveRenderEncoder() setMeshBytes:&vs_push_data
 		                                                        length:sizeof(vs_push_data) atIndex:1];
 	}
@@ -5003,8 +5784,12 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 	// 2. Buffer 25: spvBufferSizeConstants (buffer bounds)
 	// Separate vertex and fragment stage buffer size arrays so vertex buffer extents
 	// do not truncate pixel shader uniform buffer bounds checks.
-	uint32_t vs_sizes[64];
-	uint32_t ps_sizes[64];
+	uint32_t vs_sizes[ShaderRecompiler::Msl::StageMetadataWords] {};
+    std::copy(vs_info.metal_fixed_clip_words.begin(), vs_info.metal_fixed_clip_words.end(),
+              vs_sizes + ShaderRecompiler::Msl::FixedClipPlaneBase);
+	uint32_t ps_sizes[ShaderRecompiler::Msl::StageMetadataWords] {};
+	FillSamplerComparisons(vs_info.stage, vs_sizes + ShaderRecompiler::Msl::SamplerCompareBase);
+	if (pixel_active) FillSamplerComparisons(ps_info.stage, ps_sizes + ShaderRecompiler::Msl::SamplerCompareBase);
 	for (size_t i = 0; i < 64; ++i) {
 		vs_sizes[i] = 65536;
 		ps_sizes[i] = 65536;
@@ -5162,6 +5947,7 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 	// (vertex base 0, pixel base 55).
 	uint64_t vs_args[256] = {0};
 	uint64_t ps_args[256] = {0};
+    const auto capture=[&](const uint64_t* args) {return args==ps_args?!raw_ps:!raw_vs;};
 
 	// 4. Default texture, sampler and zero buffer used to fill unused slots.
 	static id<MTLTexture> s_default_tex = nil;
@@ -5278,7 +6064,8 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 			}
 			if (alloc.gpu_addr != 0) {
 				auto* stage_sizes = args == ps_args ? ps_sizes : vs_sizes;
-				const size_t available = alloc.offset < alloc.buffer.length ? alloc.buffer.length - alloc.offset : 0;
+				size_t available = alloc.offset < alloc.buffer.length ? alloc.buffer.length - alloc.offset : 0;
+                if(CanonicalGuestBackingEnabled())available=std::min<size_t>(available,alloc.size);
 				const size_t valid = snapshot_bytes != 0 ? std::min(available, snapshot_bytes) : available;
 				stage_sizes[resource] = static_cast<uint32_t>(std::min<size_t>(stage_sizes[resource], valid));
 				// The raw GPU pointer is stored in the argument buffer, so Metal does not see this
@@ -5301,7 +6088,7 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 						             (unsigned long long)(stage.program ? stage.program->shader_hash : 0));
 					}
 				}
-				(args == ps_args ? s_ps_caps : s_vs_caps).push_back({resource, alloc.buffer, alloc.offset, nil, nil});
+				if(capture(args)) (args == ps_args ? s_ps_caps : s_vs_caps).push_back({resource, alloc.buffer, alloc.offset, nil, nil});
 				if (args == ps_args && PassTraceActive() && s_trace_draw_bufs.size() < 16) s_trace_draw_bufs.push_back({resource, alloc.buffer, alloc.offset, stage_sizes[resource]});
 				if (args == vs_args && PassTraceActive() && s_trace_vs_bufs.size() < 16) s_trace_vs_bufs.push_back({resource, alloc.buffer, alloc.offset, stage_sizes[resource]});				if (KYTY_ENV("KYTY_TRACE_VB") != nullptr && args == vs_args && alloc.buffer != nil &&
 				    Libs::Graphics::TraceWindow::Active()) {
@@ -5338,7 +6125,7 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 		    stage.program->info.buffers.size() <= 32) {
 			for (int i = 0; i < vs_info.resources_num && i < 27; ++i) {
 				const auto& resource = vs_info.resources[i];
-				const auto bytes = static_cast<size_t>(resource.GetSize());
+				const auto bytes = static_cast<size_t>(resource.VertexFetchSize(Prospero::NumBytesPerElement(resource.Format())));
 				const auto slot = 32u + static_cast<uint32_t>(i);
 				vs_sizes[slot] = static_cast<uint32_t>(std::min<size_t>(bytes, UINT32_MAX));
 				if (bytes != 0) BindGuestBuffer(slot, resource.Base48(), bytes, bytes);
@@ -5437,8 +6224,10 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 				const bool constant_cube = image && image->cube &&
 				    image->resource_class == ShaderRecompiler::IR::ImageResourceClass::Sampled &&
 				    IsConstantUnitCube(tex);
-				id<MTLTexture> base_image = constant_cube ? NullImageFor(*image, false, true) :
-				    GraphicsImageFor(tex, w, h, addr);
+				auto constant_volume=ConstantSampledVolume(image,tex);
+                auto prepared_array=PreparedLinearArrayFor(stage,i,tex,s_draw_seq.load(std::memory_order_relaxed),true);
+                id<MTLTexture> base_image = prepared_array ? prepared_array : constant_volume ? constant_volume :
+                    constant_cube ? NullImageFor(*image,false,true) : GraphicsImageFor(tex,w,h,addr, image && image->resource_class==ShaderRecompiler::IR::ImageResourceClass::Sampled && !image->written && !image->atomic && !image->atomic64);
 				// KYTY_LOG_TEX_UNIQ=<lo>,<hi>: every distinct sampled image in that flip range, with the non-zero ratio of the
 				// bound Metal object (finds images the game samples that nobody filled).
 				if (const char* uq = KYTY_ENV("KYTY_LOG_TEX_UNIQ"); uq != nullptr && base_image != nil) {
@@ -5519,7 +6308,10 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 					    kind < static_cast<uint32_t>(ShaderRecompiler::IR::DescriptorBindingKind::Samplers) &&
 					    std::find(binding.resources.begin(), binding.resources.end(), i) != binding.resources.end()) storage_image = true;
 				}
-				if (id<MTLTexture> texture = storage_image ? base_image : ApplyDstSel(base_image, tex)) {
+                id<MTLTexture> sampled_base=base_image;
+                if(!storage_image && !constant_volume && !constant_cube)
+                    sampled_base=TypedGraphicsArrayView(stage,i,tex,base_image,true);
+				if (id<MTLTexture> texture = (storage_image || constant_volume) ? base_image : ApplyDstSel(sampled_base, tex)) {
 					static const char* watch = KYTY_ENV("KYTY_LOG_BOUND_IMAGE");
 					if (watch && args == ps_args && stage.program && addr == std::strtoull(watch, nullptr, 16)) {
 						const uint64_t flip = Libs::Graphics::TraceWindow::g_flip.load();
@@ -5537,13 +6329,13 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 						}
 					}
 					args[64 + i] = [texture gpuResourceID]._impl;
-					(args == ps_args ? s_ps_caps : s_vs_caps).push_back({static_cast<uint32_t>(64 + i), nil, 0, texture, nil});
+					if(capture(args)) (args == ps_args ? s_ps_caps : s_vs_caps).push_back({static_cast<uint32_t>(64 + i), nil, 0, texture, nil});
 					if (args == ps_args && PassTraceActive() && s_trace_draw_inputs.size() < 64) s_trace_draw_inputs.push_back({texture, static_cast<uint32_t>(64 + i), addr, w, h, static_cast<uint32_t>(tex.Format()), static_cast<uint32_t>(tex.TileMode())});
 					MetalDrawExecutor::Instance().UseResource(texture, storage_image ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead);
 					if (storage_image) RecordComputeStorage(addr, base_image, tex.TileMode(), true);
 					// Presenter lookup by guest address (the flip buffer is bound as an image by its writer). The image
 					// itself, not its DST_SEL view: compute later binds the registered object as a writable storage image.
-					if (!constant_cube && (base_image.textureType != MTLTextureType2DArray || !GpuWritableArraysEnabled())) {
+					if (!prepared_array && !constant_cube && !constant_volume && (base_image.textureType != MTLTextureType2DArray || !GpuWritableArraysEnabled())) {
 						RegisterComputeWrittenImage(addr, (__bridge void*)base_image);
 					}
 				}
@@ -5557,15 +6349,21 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 					if (image.resource_class == ShaderRecompiler::IR::ImageResourceClass::Sampled) {
 						if (auto zero = NullImageFor(image, false)) {
 							args[64 + i] = [zero gpuResourceID]._impl;
-							(args == ps_args ? s_ps_caps : s_vs_caps).push_back({64u + i, nil, 0, zero, nil});
+							if(capture(args)) (args == ps_args ? s_ps_caps : s_vs_caps).push_back({64u + i, nil, 0, zero, nil});
 							MetalDrawExecutor::Instance().UseResource(zero, MTLResourceUsageRead);
 						}
 					}
-					NoteFallback("unbound image slot", static_cast<uint32_t>(stage.program->shader_hash),
-					             static_cast<uint32_t>(stage.program->shader_hash >> 32), i);
+                    ShaderTextureResource missing{};
+                    const bool descriptor_present=stage.resources && i<stage.resources->images.size();
+                    if(descriptor_present)std::copy_n(stage.resources->images[i].dwords.begin(),8,missing.fields);
+                    // An actual null sampled descriptor backed by a compatible
+                    // zero image is the specified resource result, not a missing
+                    // texture. Keep diagnostics/fatal checks for every other case.
+                    if(!descriptor_present || !missing.IsNull() || args[64+i]==0)
+                        NoteFallback("unbound image slot",static_cast<uint32_t>(stage.program->shader_hash),static_cast<uint32_t>(stage.program->shader_hash>>32),i);
 					// KYTY_LOG_UNBOUND=1: what the guest descriptor of such a slot holds (null T#, an unsupported type or format, or an
 					// address with nothing behind it), once per shader slot.
-					static const bool s_log_unbound = KYTY_ENV("KYTY_LOG_UNBOUND") != nullptr;
+					static const bool s_log_unbound = KYTY_ENV("KYTY_LOG_UNBOUND") != nullptr || KYTY_ENV("KYTY_RESOURCE_BIND_DIAG") != nullptr;
 					if (s_log_unbound) {
 						static std::mutex s_ub_mutex;
 						static std::set<std::tuple<uint64_t, uint32_t, bool, bool>> s_ub_seen;
@@ -5573,7 +6371,7 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 						ShaderTextureResource tex {};
 						const bool has_desc = stage.resources != nullptr && i < stage.resources->images.size();
 						if (has_desc) std::copy_n(stage.resources->images[i].dwords.begin(), 8, tex.fields);
-						if (s_ub_seen.emplace(stage.program->shader_hash, i, has_desc, tex.IsNull()).second) {
+						if (s_ub_seen.size()<4096 && s_ub_seen.emplace(stage.program->shader_hash, i, has_desc, tex.IsNull()).second) {
 							std::fprintf(stderr, "[Unbound] %c hash=%016llx guest=%016llx slot=%u source=%u pc=0x%x desc=%d null=%d dim=%d addr=0x%llx %ux%u fmt=%u type=%u tile=%u lvls=%u-%u dst_sel=%u%u%u%u d=%08x %08x %08x %08x\n",
 							             args == ps_args ? 'P' : 'V', (unsigned long long)stage.program->shader_hash, (unsigned long long)stage.program->guest_hash, i, image.source, image.first_use_pc, has_desc ? 1 : 0,
 							             tex.IsNull() ? 1 : 0,
@@ -5587,11 +6385,17 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 				if (args[64 + i] == 0) args[64 + i] = def_tex_id;
 			}
 		}
-		for (uint32_t i = 0; i < 32; ++i) {
+        if(!capture(args)) {
+            // Same 32 IDs; the default and actual samplers have long-lived ownership.
+            std::fill_n(args+128,32,def_samp_id);
+            const auto count=stage.program && stage.resources?std::min<size_t>(32,stage.program->info.samplers.size()):0;
+            for(uint32_t i=0;i<count;++i)
+                if(auto sampler=StageSampler(stage,i))args[128+i]=[sampler gpuResourceID]._impl;
+        } else for (uint32_t i = 0; i < 32; ++i) {
 			id<MTLSamplerState> sampler = StageSampler(stage, i);
 			if (sampler == nil) sampler = s_default_sampler;
 			args[128 + i] = sampler ? [sampler gpuResourceID]._impl : def_samp_id;
-			(args == ps_args ? s_ps_caps : s_vs_caps).push_back({128u + i, nil, 0, nil, sampler});
+			if(capture(args)) (args == ps_args ? s_ps_caps : s_vs_caps).push_back({128u + i, nil, 0, nil, sampler});
 		}
 	};
 
@@ -5693,7 +6497,7 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 				}
 				if (abi_buf + i >= 256u) continue;
 				args[abi_buf + i] = ga.gpu_addr;
-				(args == ps_args ? s_ps_caps : s_vs_caps).push_back({abi_buf + i, ga.buffer, ga.offset, nil, nil});
+				if(capture(args)) (args == ps_args ? s_ps_caps : s_vs_caps).push_back({abi_buf + i, ga.buffer, ga.offset, nil, nil});
 			}
 		}
 		if (stage.resources) {
@@ -5709,7 +6513,20 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 				if (stage.program && b < stage.program->info.buffers.size()) {
 					size = stage.program->info.buffers[b].max_byte_extent;
 				}
-				const auto ga = GuestGpuAllocation(addr, size);
+				const size_t descriptor_bytes = mesh_stage ? VsharpBytes(desc.dwords) : 0;
+				// Dynamic mesh indices can reach every record described by the V#.
+				const size_t view_bytes = std::max(size, std::min<size_t>(descriptor_bytes, 256u << 20));
+				auto ga = GuestGpuAllocation(addr, view_bytes);
+				if (!ga.IsValid() && view_bytes != size) ga = GuestGpuAllocation(addr, size);
+				if (mesh_stage && KYTY_ENV("KYTY_LOG_DESC") != nullptr) {
+					static const uint64_t filter = KYTY_ENV("KYTY_PROBE_HASH") ? std::strtoull(KYTY_ENV("KYTY_PROBE_HASH"), nullptr, 0) : 0;
+					static uint32_t logged = 0;
+					if ((filter == 0 || filter == s_trace_vs_hash || filter == s_trace_ps_hash) && logged < 16) {
+						++logged;
+						std::fprintf(stderr, "[MeshBuffer] hash=%016llx slot=%zu static=%zu descriptor=%zu bound=%zu\n",
+						             (unsigned long long)s_trace_vs_hash, b, size, descriptor_bytes, static_cast<size_t>(ga.size));
+					}
+				}
 				if (KYTY_ENV("KYTY_TRACE_VB") != nullptr && args == vs_args && ga.buffer != nil &&
 				    Libs::Graphics::TraceWindow::Active()) {
 					static std::atomic<uint32_t> s_vb3 {0};
@@ -5731,8 +6548,8 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 					if (abi_buf + b < 256u) args[abi_buf + b] = ga.gpu_addr;
 					if (abi_buf + b < 256u) {
 						const auto offset = mesh_stage ? ga.offset : ga.offset & ~static_cast<NSUInteger>(255);
-						(args == ps_args ? s_ps_caps : s_vs_caps).push_back({static_cast<uint32_t>(abi_buf + b), ga.buffer, offset, nil, nil});
-						if (mesh_stage) vs_sizes[b] = static_cast<uint32_t>(std::min<uint64_t>(ga.size, UINT32_MAX));
+						if(capture(args)) (args == ps_args ? s_ps_caps : s_vs_caps).push_back({static_cast<uint32_t>(abi_buf + b), ga.buffer, offset, nil, nil});
+						if (mesh_stage) vs_sizes[b] = static_cast<uint32_t>(std::min<uint64_t>(ga.size, descriptor_bytes));
 					}
 				}
 			}
@@ -5770,7 +6587,7 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 					std::memset(static_cast<uint8_t*>(alloc.cpu_addr) + bytes, 0, 1024);
 					std::memcpy(alloc.cpu_addr, snap.flattened_srt.data(), bytes);
 					if (abi_srt < 256u) args[abi_srt] = alloc.gpu_addr;
-					if (abi_srt < 256u) (args == ps_args ? s_ps_caps : s_vs_caps).push_back({abi_srt, alloc.buffer, alloc.offset, nil, nil});
+					if (abi_srt < 256u) if(capture(args)) (args == ps_args ? s_ps_caps : s_vs_caps).push_back({abi_srt, alloc.buffer, alloc.offset, nil, nil});
 					MetalDrawExecutor::Instance().UseResource(alloc.buffer, MTLResourceUsageRead);
 				}
 			}
@@ -5804,7 +6621,7 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 				}
 				if (id<MTLTexture> texture = ApplyDstSel(GraphicsImageFor(tex, w, h, addr), tex)) {
 					args[image_slot] = [texture gpuResourceID]._impl;
-					(args == ps_args ? s_ps_caps : s_vs_caps).push_back({image_slot, nil, 0, texture, nil});
+					if(capture(args)) (args == ps_args ? s_ps_caps : s_vs_caps).push_back({image_slot, nil, 0, texture, nil});
 					if (image_slot == 58 && stage.program != nullptr && KYTY_ENV("KYTY_READBACK_TEX") != nullptr) {
 						static const uint64_t s_rb_hash = [] {
 							const char* v = KYTY_ENV("KYTY_PROBE_HASH");
@@ -5885,29 +6702,29 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 					if (id >= 256 || args[id] != 0) continue;
 					if (is_sampler) {
 						args[id] = def_samp_id;
-						(args == ps_args ? s_ps_caps : s_vs_caps).push_back({id, nil, 0, nil, s_default_sampler});
+						if(capture(args)) (args == ps_args ? s_ps_caps : s_vs_caps).push_back({id, nil, 0, nil, s_default_sampler});
 					} else {
 						args[id] = def_tex_id;
-						(args == ps_args ? s_ps_caps : s_vs_caps).push_back({id, nil, 0, s_default_tex, nil});
+						if(capture(args)) (args == ps_args ? s_ps_caps : s_vs_caps).push_back({id, nil, 0, s_default_tex, nil});
 					}
 				}
 			}
 		} else {
 		for (uint32_t i = 1; i <= 48; ++i) {
-			if (args[base + i] == 0) { args[base + i] = def_tex_id; (args == ps_args ? s_ps_caps : s_vs_caps).push_back({base + i, nil, 0, s_default_tex, nil}); }
+			if (args[base + i] == 0) { args[base + i] = def_tex_id; if(capture(args)) (args == ps_args ? s_ps_caps : s_vs_caps).push_back({base + i, nil, 0, s_default_tex, nil}); }
 		}
-		if (args[abi_samp] == 0) { args[abi_samp] = def_samp_id; (args == ps_args ? s_ps_caps : s_vs_caps).push_back({abi_samp, nil, 0, nil, s_default_sampler}); }
+		if (args[abi_samp] == 0) { args[abi_samp] = def_samp_id; if(capture(args)) (args == ps_args ? s_ps_caps : s_vs_caps).push_back({abi_samp, nil, 0, nil, s_default_sampler}); }
 		for (uint32_t i = 56; i <= 103 && base + i < 256; ++i) {
-			if (args[base + i] == 0) { args[base + i] = def_tex_id; (args == ps_args ? s_ps_caps : s_vs_caps).push_back({base + i, nil, 0, s_default_tex, nil}); }
+			if (args[base + i] == 0) { args[base + i] = def_tex_id; if(capture(args)) (args == ps_args ? s_ps_caps : s_vs_caps).push_back({base + i, nil, 0, s_default_tex, nil}); }
 		}
-		if (base + 104 < 256 && args[base + 104] == 0) { args[base + 104] = def_samp_id; (args == ps_args ? s_ps_caps : s_vs_caps).push_back({base + 104, nil, 0, nil, s_default_sampler}); }
+		if (base + 104 < 256 && args[base + 104] == 0) { args[base + 104] = def_samp_id; if(capture(args)) (args == ps_args ? s_ps_caps : s_vs_caps).push_back({base + 104, nil, 0, nil, s_default_sampler}); }
 		}
 	};
 
 	const bool vs_msl = vs_info.stage.program != nullptr && vs_info.stage.program->native_msl;
 	const bool ps_msl = ps_info.stage.program != nullptr && ps_info.stage.program->native_msl;
 	stage_tag = 'V';
-	if (!vs_msl) {
+	if (!strict_quad_vertex && !vs_msl) {
 		BindLegacyStage(vs_args, 0, 1, vs_info.stage, vs_info.buffers, vs_info.buffers_num);
 	}
 	stage_tag = 'P';
@@ -5915,7 +6732,7 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 		BindLegacyStage(ps_args, 55, 56, ps_info.stage, nullptr, 0);
 	}
 	stage_tag = 'V';
-	if (vs_info.stage.program == nullptr || vs_msl) {
+	if (!strict_quad_vertex && (vs_info.stage.program == nullptr || vs_msl)) {
 		BindMslStage(vs_args, vs_info.stage, vs_msl ? nullptr : vs_info.buffers,
 		             vs_msl ? 0 : vs_info.buffers_num);
 	}
@@ -5948,7 +6765,7 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 	// draws take another branch, but still require a valid default binding.
 	MetalDrawExecutor::Instance().SetVertexBuffer(s_default_buf, 0, 26);
 	// Binding can return a shorter allocation or snapshot than the guest descriptor.
-	MetalDrawExecutor::Instance().SetVertexBytes(vs_sizes, sizeof(vs_sizes), 25);
+	if(!strict_quad_vertex)MetalDrawExecutor::Instance().SetVertexBytes(vs_sizes, sizeof(vs_sizes), 25);
 	MetalDrawExecutor::Instance().SetFragmentBytes(ps_sizes, sizeof(ps_sizes), 25);
 
 	if (bind_trace) {
@@ -6039,7 +6856,8 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
 		MetalDrawExecutor::Instance().SetVertexBuffer(s_vsdbg_buf, 0, 27);
 	}
 	// Vertex stage through the argument encoder (KYTY_ARGENC_GFX=1), with the same per-index check.
-	if (!mesh_draw.empty()) {
+    if(strict_quad_vertex) { /* QuadStageBinding::Bind supplies buffer 0. */ }
+	else if (!mesh_draw.empty()) {
 		auto encoder = MetalContext::Instance().GetActiveRenderEncoder();
 		[encoder setMeshBytes:vs_sizes length:sizeof(vs_sizes) atIndex:25];
 		if (ShaderHasArgumentBuffer0(vs_info.stage.program->shader_hash)) {
@@ -6149,8 +6967,113 @@ static void PrepareGraphicsImages(const ShaderStageRuntime& stage) {
 		ShaderTextureResource tex {};
 		std::copy_n(images[i].dwords.begin(), 8, tex.fields);
 		if (tex.Base40() == 0) continue;
-		(void)GraphicsImageFor(tex, tex.Width5() + 1u, tex.Height5() + 1u, tex.Base40());
+        if(stage.program && i<stage.program->info.images.size() && ConstantSampledVolume(&stage.program->info.images[i],tex))continue;
+		const auto* image=stage.program && i<stage.program->info.images.size()?&stage.program->info.images[i]:nullptr;
+        const bool sampled=image && image->resource_class==ShaderRecompiler::IR::ImageResourceClass::Sampled && !image->written && !image->atomic && !image->atomic64;
+        if(sampled && PrepareLinearArray(stage,i,tex))continue;
+        if(!GraphicsImageFor(tex,tex.Width5()+1u,tex.Height5()+1u,tex.Base40(),sampled) && stage.program) {
+            static std::set<std::tuple<uint64_t,size_t,uint64_t>> seen;
+            if(seen.size()<128 && seen.insert({stage.program->shader_hash,i,tex.Base40()}).second)
+                std::fprintf(stderr,"[TexUnavailableStage] stage=%u guest=%016llx native=%016llx slot=%zu addr=0x%llx\n",
+                    unsigned(stage.program->stage),(unsigned long long)stage.program->guest_hash,
+                    (unsigned long long)stage.program->shader_hash,i,(unsigned long long)tex.Base40());
+        }
 	}
+}
+
+// Optional, bounded probe for exact native PS hash:resource-slot pairs
+// whose cached source was independently verified to decode packed counts.
+// Capture the same swizzled integer view as the pixel shader, before its
+// argument allocation; no synchronous CPU readback and no guest mutations.
+static void ProbePackedLightLists(const ShaderStageRuntime& stage,uint64_t rt) {
+    static const char* spec=KYTY_ENV("KYTY_METAL_LIGHT_LIST_PROBE");
+    if(!spec || !stage || !rt || !PrefixCompletionEnabled() || PassTimerEnabled() || PassTraceActive())return;
+    static const auto selected=[&] {
+        std::map<uint64_t,std::pair<uint32_t,uint32_t>> slots;
+        for(const char* p=spec;*p;) {
+            char* e=nullptr;const auto hash=std::strtoull(p,&e,16);
+            if(e==p || *e!=':')break;
+            p=e+1;const auto slot=std::strtoul(p,&e,10);
+            if(e==p || slot>=64 || (*e && *e!=',' && *e!=':'))break;
+            uint32_t list=0;
+            if(*e==':'){
+                p=e+1;const auto n=std::strtoul(p,&e,10);
+                if(e==p || n>=64 || (*e && *e!=','))break;
+                list=uint32_t(n);
+            }
+            slots.emplace(hash,std::pair{uint32_t(slot),list});if(!*e)break;p=e+1;
+        }
+        return slots;
+    }();
+    const auto it=selected.find(stage.program->shader_hash);
+    if(it==selected.end())return;
+    static unsigned captures=0;
+    static uint64_t last_flip=UINT64_MAX;
+    const auto flip=TraceWindow::g_flip.load();
+    if(captures>=8 || flip==last_flip)return;
+    const uint32_t slot=it->second.first,list_slot=it->second.second;
+    const auto& snap=*stage.resources;
+    static std::array<unsigned,8> rejects{};
+    const auto reject=[&](unsigned reason){
+        if(rejects[reason]++<4)std::fprintf(stderr,"[LightListProbeReject] ps=%016llx image=%u buffer=%u reason=%u flip=%llu\n",
+            (unsigned long long)stage.program->shader_hash,slot,list_slot,reason,(unsigned long long)flip);
+    };
+    if(slot>=snap.images.size() || slot>=stage.program->info.images.size() || list_slot>=snap.buffers.size() ||
+        stage.program->info.images[slot].resource_class!=ShaderRecompiler::IR::ImageResourceClass::Sampled){reject(0);return;}
+    auto& ctx=MetalContext::Instance();auto& exec=MetalDrawExecutor::Instance();
+    if(!ctx.HasEncodedGuestWorkForCompile()){reject(1);return;}
+    ShaderTextureResource desc{};
+    std::copy_n(snap.images[slot].dwords.begin(),8,desc.fields);
+    if(!desc.Base40()){reject(2);return;}
+    const auto& image=stage.program->info.images[slot];
+    if(image.written || image.atomic || image.atomic64){reject(0);return;}
+    if(PreparedLinearArrayFor(stage,slot,desc,s_draw_seq.load(std::memory_order_relaxed)+1,false))return;
+    auto base=GraphicsImageFor(desc,desc.Width5()+1u,desc.Height5()+1u,desc.Base40(),true);
+    auto texture=ApplyDstSel(TypedGraphicsArrayView(stage,slot,desc,base,false),desc);
+    LightListProbePlan plan{};
+    if(!texture || texture.textureType!=MTLTextureType2DArray || !LightListProbeFormat(texture.pixelFormat) ||
+        !MakeLightListProbePlan(texture.width,texture.height,texture.arrayLength,plan)){
+        if(rejects[3]<4)std::fprintf(stderr,"[LightListProbeView] type=%lu fmt=%lu dim=%lux%lux%lu guest_type=%u guest_fmt=%u\n",
+            (unsigned long)texture.textureType,(unsigned long)texture.pixelFormat,(unsigned long)texture.width,(unsigned long)texture.height,(unsigned long)texture.arrayLength,
+            unsigned(desc.Type()),unsigned(desc.Format()));
+        reject(3);return;
+    }
+    static auto pipeline=MakeLightListProbePipeline(ctx.GetDevice());
+    if(!pipeline){reject(4);return;}
+    auto output=[ctx.GetDevice() newBufferWithLength:size_t(plan.count)*sizeof(LightListSample) options:MTLResourceStorageModeShared];
+    if(!output){reject(5);return;}
+    MetalRenderPassDesc resume{};bool reopen=false;
+    // The earlier prefix is submitted with the original ordering/budget.
+    // Resume only STORE attachments, with LOAD; pending labels and
+    // visibility/discard/memoryless passes are rejected by the helper.
+    if(!exec.SubmitBeforeCompile(resume,reopen)){reject(6);return;}
+    const uint64_t hash=stage.program->shader_hash,addr=desc.Base40();
+    const uint64_t list_words=VsharpBytes(snap.buffers[list_slot].dwords)/4u;
+    const uint32_t swizzle=desc.DstSelXYZW(),fmt=uint32_t(texture.pixelFormat);
+    const unsigned capture=++captures;last_flip=flip;
+    if(exec.BeginComputePass()) {
+        auto cb=ctx.GetCurrentCommandBuffer();auto enc=ctx.GetActiveComputeEncoder();
+        if(EncodeLightListProbe(enc,pipeline,texture,output,plan)) {
+            enc.label=@"Packed light list probe";
+            KytyFaultOpSet("packed_light_list_probe");
+            MetalContext::Instance().RequireHostCompletionForLabelTail();
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                if(completed.status!=MTLCommandBufferStatusCompleted) {
+                    std::fprintf(stderr,"[LightListProbe] capture=%u invalid GPU completion\n",capture);return;
+                }
+                const auto stats=AnalyzeLightList({static_cast<const LightListSample*>(output.contents),plan.count},list_words);
+                std::fprintf(stderr,"[LightListProbe] capture=%u flip=%llu ps=%016llx slot=%u addr=%llx fmt=%u swizzle=%03x dim=%ux%ux%u samples=%u/%u list_words=%llu nonempty=%u max_counts=%u/%u/%u max_total=%u sum_counts=%llu/%llu/%llu outside_list=%u above8192=%u worst=%08x:%08x\n",
+                    capture,(unsigned long long)flip,(unsigned long long)hash,slot,(unsigned long long)addr,fmt,swizzle,
+                    plan.width,plan.height,plan.layers,plan.count,plan.total,(unsigned long long)list_words,stats.nonempty,
+                    stats.maximum[0],stats.maximum[1],stats.maximum[2],stats.max_total,
+                    (unsigned long long)stats.sum[0],(unsigned long long)stats.sum[1],(unsigned long long)stats.sum[2],
+                    stats.outside_list,stats.above_guard,stats.worst.first,stats.worst.packed);
+            }];
+        }
+        exec.EndComputePass();
+        ctx.CommitCommandBuffer(false);
+    }
+    if(reopen)EXIT_IF(!exec.BeginRenderPass(resume));
 }
 
 static uint32_t FragmentColorExportMask(const ShaderPixelInputInfo& pixel) {
@@ -6164,46 +7087,109 @@ static uint32_t FragmentColorExportMask(const ShaderPixelInputInfo& pixel) {
 	return mask;
 }
 
+static void DumpVolumeColumn(id<MTLTexture> image) {
+	std::fprintf(stderr, " center column:");
+	for (NSUInteger z = 0; z < image.depth; ++z) {
+		uint32_t word = 0;
+		[image getBytes:&word bytesPerRow:4 bytesPerImage:4
+		     fromRegion:MTLRegionMake3D(image.width / 2, image.height / 2, z, 1, 1, 1) mipmapLevel:0 slice:0];
+		std::fprintf(stderr, " %08x", word);
+	}
+	std::fputc('\n', stderr);
+}
+
 // One-shot RT bisection for both indexed and automatic draws. Sample before
 // pipeline/viewport setup: waiting closes the encoder, so the caller must reopen it.
-static bool DumpRtBeforeDraw(const HW::Context& context, uint64_t ps_hash,
-                             const ShaderPixelInputInfo& pixel_info) {
-	const char* spec = KYTY_ENV("KYTY_DUMP_RT_DRAW");
-	if (spec == nullptr) return false;
+static bool DumpRtBeforeDrawImpl(const HW::Context& context, uint64_t ps_hash,
+                                 const ShaderPixelInputInfo& pixel_info,unsigned sky) {
+    const char* sky_dir=sky==2?KYTY_ENV("KYTY_DUMP_SKY_HDR_DIR"):sky?KYTY_ENV("KYTY_DUMP_SKY_DIR"):nullptr;
+    const char* spec=sky?(sky_dir?"auto,3f273b821bf901f4,0,1":nullptr):KYTY_ENV("KYTY_DUMP_RT_DRAW");
+    if(spec==nullptr)return false;
+    struct CaptureState {
+        uint64_t selected_addr=0,flip0=0;
+        bool started=false;
+        uint32_t count=0;
+        unsigned epochs=0;
+    };
+    static CaptureState states[3];
+    auto& state=states[sky];
+    auto& [selected_addr,flip0,started,count,epochs]=state;
 	char* end = nullptr;
-	const uint64_t want_addr = std::strtoull(spec, &end, 16);
+	const bool automatic=std::strncmp(spec,"auto,",5)==0;
+    if(automatic)end=const_cast<char*>(spec+4);
+    const uint64_t fixed_addr=automatic?0:std::strtoull(spec,&end,16);
 	const uint64_t want_ps = (end && *end == ',') ? std::strtoull(end + 1, &end, 16) : 0;
-	static bool started = false;
-	static uint32_t count = 0;
-	static uint64_t flip0 = 0;
-	if (want_addr == 0) return false;
-	const auto mask = context.GetRenderTargetMask();
-	unsigned slot = 0;
-	for (; slot < RENDER_COLOR_ATTACHMENTS_MAX; ++slot) {
-		if (((mask >> (4u * slot)) & 0xfu) != 0 && context.GetRenderTarget(slot).base.addr == want_addr) break;
-	}
-	if (slot == RENDER_COLOR_ATTACHMENTS_MAX) return false;
-	const auto& rt = context.GetRenderTarget(slot);
-	const auto fmt = MetalFormatFromRenderTarget(rt.info.format, rt.info.channel_type, rt.info.channel_order);
-	if (const char* filter = KYTY_ENV("KYTY_DUMP_RT_FORMAT");
-	    filter && (uint32_t)fmt != std::strtoul(filter, nullptr, 10)) return false;
-	const uint64_t flip = Libs::Graphics::TraceWindow::g_flip.load();
-	const char* min_env = KYTY_ENV("KYTY_DUMP_RT_MIN_FLIP");
-	const uint64_t min_flip = min_env ? std::strtoull(min_env, nullptr, 10) : 0;
-	if (!started && (want_ps == 0 || ps_hash == want_ps) && flip >= min_flip) {
-		started = true; count = 0; flip0 = flip;
-	}
-	if (!started || flip != flip0) return false;
-	const uint32_t k = count++;
+    // Diagnostic only; the default remains a one-shot capture.
+    static const uint64_t interval=[] {
+        const char* v=KYTY_ENV("KYTY_DUMP_RT_REPEAT");
+        return v?std::max<uint64_t>(25,std::strtoull(v,nullptr,10)):0ull;
+    }();
+    static const unsigned max_epochs=[] {
+        const char* v=KYTY_ENV("KYTY_DUMP_RT_MAX_EPOCHS");
+        return v?unsigned(std::clamp<uint64_t>(std::strtoull(v,nullptr,10),1,12)):1u;
+    }();
+    const uint64_t capture_interval=sky?500:interval;
+    const unsigned capture_max=sky?8:max_epochs;
+	    if (!automatic && fixed_addr==0) return false;
+    const auto mask=context.GetRenderTargetMask();
+    const uint64_t flip=Libs::Graphics::TraceWindow::g_flip.load();
+    const char* min_env=KYTY_ENV("KYTY_DUMP_RT_MIN_FLIP");
+    const uint64_t min_flip=min_env?std::strtoull(min_env,nullptr,10):0;
+    const auto* program=pixel_info.stage.program;
+    const uint64_t guest_hash=program?program->guest_hash:0;
+    const bool match=want_ps==0 || ps_hash==want_ps || guest_hash==want_ps;
+    const bool due=!started || (capture_interval && flip>flip0 && flip-flip0>=capture_interval);
+    const bool begin=due && epochs<capture_max && match && flip>=min_flip;
+    if(!begin && (!started || flip!=flip0))return false;
+    uint64_t want_addr=automatic?selected_addr:fixed_addr;
+    unsigned slot=RENDER_COLOR_ATTACHMENTS_MAX;
+    if(automatic && begin) {
+        // This known composition writes its atmospheric color to MRT1.
+        // Resolve the actual bound address, not an address from an old run.
+        const unsigned atmospheric_slot=sky?0:1;
+        if(((mask>>(4u*atmospheric_slot))&0xfu)!=0 &&
+           context.GetRenderTarget(atmospheric_slot).base.addr!=0) {
+            slot=atmospheric_slot;
+            want_addr=context.GetRenderTarget(slot).base.addr;
+        } else {
+            static unsigned rejected=0;
+            if(rejected++<4)std::fprintf(stderr,"[%s] matching shader flip=%llu mask=%x but MRT%u unavailable\n",sky?"SkyCapture":"AtmosCapture",(unsigned long long)flip,mask,atmospheric_slot);
+            return false;
+        }
+    } else {
+        for(unsigned i=0;i<RENDER_COLOR_ATTACHMENTS_MAX;++i)
+            if(((mask>>(4u*i))&0xfu)!=0 && context.GetRenderTarget(i).base.addr==want_addr){slot=i;break;}
+    }
+    if(slot==RENDER_COLOR_ATTACHMENTS_MAX)return false;
+    const auto& rt=context.GetRenderTarget(slot);
+    const auto fmt=MetalFormatFromRenderTarget(rt.info.format,rt.info.channel_type,rt.info.channel_order);
+    if(sky==2 && fmt!=MTLPixelFormatRG11B10Float)return false;
+    if(sky==1 && KYTY_ENV("KYTY_DUMP_SKY_HDR_DIR") && fmt==MTLPixelFormatRG11B10Float)return false;
+    if(const char* filter=KYTY_ENV("KYTY_DUMP_RT_FORMAT");
+        !sky && filter && uint32_t(fmt)!=std::strtoul(filter,nullptr,10))return false;
+    if(begin) {
+        selected_addr=want_addr;started=true;count=0;flip0=flip;++epochs;
+        if(automatic)std::fprintf(stderr,"[%s] epoch=%u flip=%llu guest=%016llx native=%016llx addr=%llx slot=%u mask=%x fmt=%u\n",
+            sky?"SkyCapture":"AtmosCapture",epochs,(unsigned long long)flip,(unsigned long long)guest_hash,(unsigned long long)ps_hash,(unsigned long long)want_addr,slot,mask,unsigned(fmt));
+    }
+    if(!started || flip!=flip0)return false;
+    const uint32_t k = count++;
 	bool dumped = false;
 	for (const char* q = end; q && *q == ',';) {
 		const uint32_t kk = static_cast<uint32_t>(std::strtoul(q + 1, const_cast<char**>(&q), 10));
 		if (kk != k) continue;
 		MetalRenderer::Instance().WaitIdle();
 		void* texture = MetalRenderer::Instance().GetRenderTextureForAddressFormat(want_addr, (uint32_t)fmt);
-		char path[256];
-		const char* dir = KYTY_ENV("KYTY_DUMP_RT_DIR");
-		if (!dir) dir = "/tmp/fix6";
+		char path[1024];
+        const char* dir = sky?sky_dir:KYTY_ENV("KYTY_DUMP_RT_DIR");
+        if (!dir) dir = "/tmp/fix6";
+        std::string epoch_dir;
+        if(capture_interval) {
+            epoch_dir=(std::filesystem::path(dir)/("flip-"+std::to_string(flip0))).string();
+            std::error_code ec;std::filesystem::create_directories(epoch_dir,ec);
+            if(ec || epoch_dir.size()>900){std::fprintf(stderr,"[AtmosCapture] output directory unavailable\n");return true;}
+            dir=epoch_dir.c_str();
+        }
 		std::snprintf(path, sizeof(path), "%s/rt_%u.ppm", dir, k);
 		if (texture) MetalPresenter::Instance().DumpTextureToPpm(texture, path);
 		const auto& bc = context.GetBlendControl(slot);
@@ -6212,6 +7198,7 @@ static bool DumpRtBeforeDraw(const HW::Context& context, uint64_t ps_hash,
 		             mask, context.GetShaderRegisters().m_cbShaderMask,
 		             bc.enable ? 1 : 0, (unsigned)bc.color_srcblend, (unsigned)bc.color_destblend, path);
 		if (k == 0 && pixel_info.stage.resources) {
+			std::fprintf(stderr, "[RtGuestShader] %016llx\n", static_cast<unsigned long long>(guest_hash));
 			const auto& snap = *pixel_info.stage.resources;
 			if (!snap.buffers.empty()) {
 				const auto& desc = snap.buffers.front().dwords;
@@ -6229,7 +7216,36 @@ static bool DumpRtBeforeDraw(const HW::Context& context, uint64_t ps_hash,
 				std::copy_n(snap.images[i].dwords.begin(), 8, t.fields);
 				const uint32_t w = t.Width5()+1u, h = t.Height5()+1u;
 				id<MTLTexture> image = GraphicsImageFor(t,w,h,t.Base40());
-				if (image == nil) continue;
+				if(capture_interval) {
+                    std::fprintf(stderr,"[%s] flip=%llu native=%016llx slot=%zu addr=%llx guest_dim=%ux%ux%u guest_type=%u fmt=%u tile=%u swz=%03x host_type=%lu host_dim=%lux%lux%lu host_fmt=%lu host_storage=%lu\n",
+                        sky?"SkyInput":"AtmosInput",(unsigned long long)flip0,(unsigned long long)ps_hash,i,(unsigned long long)t.Base40(),w,h,unsigned(t.Depth())+1u,
+                        unsigned(t.Type()),unsigned(t.Format()),unsigned(t.TileMode()),t.DstSelXYZW(),(unsigned long)(image?image.textureType:0),
+                        (unsigned long)(image?image.width:0),(unsigned long)(image?image.height:0),(unsigned long)(image?image.depth:0),
+                        (unsigned long)(image?image.pixelFormat:0),(unsigned long)(image?image.storageMode:0));
+                }
+                if (image == nil) continue;
+                // For a selected array, capture the sampled channels on each cube face.
+				const char* array_address = KYTY_ENV("KYTY_DUMP_RT_ARRAY_ADDRESS");
+				if (image.textureType == MTLTextureType2DArray &&
+                    ((sky && i==0 && image.arrayLength>=6 && image.width<=1024 && image.height<=1024) ||
+                     (!sky && array_address && t.Base40()==std::strtoull(array_address,nullptr,16)))) {
+                    if(sky) {
+                        auto writer=GpuWrittenArrayFor(t,w,h);
+                        std::fprintf(stderr,"[SkyCube] flip=%llu addr=%llx layers=%lu mips=%lu base=%u last=%u writer=%p bound=%p\n",
+                            (unsigned long long)flip0,(unsigned long long)t.Base40(),(unsigned long)image.arrayLength,
+                            (unsigned long)image.mipmapLevelCount,unsigned(t.BaseLevel()),unsigned(t.LastLevel()),
+                            (__bridge void*)writer,(__bridge void*)image);
+                    }
+					for (NSUInteger layer = 0; layer < std::min<NSUInteger>(image.arrayLength, 6); ++layer) {
+						id<MTLTexture> face = [image newTextureViewWithPixelFormat:image.pixelFormat textureType:MTLTextureType2D
+						                                             levels:NSMakeRange(0, 1) slices:NSMakeRange(layer, 1)];
+						std::snprintf(path, sizeof(path), "%s/input_%zu_layer_%lu.ppm", dir, i, (unsigned long)layer);
+						if (MetalPresenter::Instance().DumpTextureToPpm((__bridge void*)ApplyDstSel(face, t), path)) {
+							std::fprintf(stderr, "[RtInputArray] slot=%zu addr=%llx layer=%lu -> %s\n",
+							             i, (unsigned long long)t.Base40(), (unsigned long)layer, path);
+						}
+					}
+				}
 				const bool packed_float = image.pixelFormat == MTLPixelFormatRG11B10Float;
 				if (image.textureType == MTLTextureType3D && image.storageMode == MTLStorageModeShared &&
 				    (image.pixelFormat == MTLPixelFormatRGBA16Float || packed_float)) {
@@ -6253,6 +7269,25 @@ static bool DumpRtBeforeDraw(const HW::Context& context, uint64_t ps_hash,
 						}
 					}
 					std::fputc('\n', stderr);
+					if(interval && packed_float) {
+                        // Fixed stratified raw samples of completed volume data.
+                        // Resource observation, not the shader's exact coordinates.
+                        for(unsigned z=0;z<=8;++z) {
+                            const auto iz=(image.depth-1)*z/8u;
+                            std::fprintf(stderr,"[AtmosVolume] flip=%llu slot=%zu z=%lu dim=%lux%lux%lu raw:",
+                                (unsigned long long)flip0,i,(unsigned long)iz,(unsigned long)image.width,(unsigned long)image.height,(unsigned long)image.depth);
+                            for(unsigned y=0;y<=4;++y)for(unsigned x=0;x<=4;++x) {
+                                uint32_t word=0;
+                                [image getBytes:&word bytesPerRow:4 bytesPerImage:4 fromRegion:MTLRegionMake3D((image.width-1)*x/4u,(image.height-1)*y/4u,iz,1,1,1) mipmapLevel:0 slice:0];
+                                std::fprintf(stderr," %08x",word);
+                            }
+                            std::fputc('\n',stderr);
+                        }
+                    }
+                    if (packed_float && KYTY_ENV("KYTY_DUMP_VOLUME_PROFILE") != nullptr) {
+						std::fprintf(stderr, "[VolumeDepth] slot=%zu", i);
+						DumpVolumeColumn(image);
+					}
 				}
 				if (image.textureType != MTLTextureType2D) continue;
 				MetalRenderer::Instance().WaitIdle();
@@ -6266,6 +7301,13 @@ static bool DumpRtBeforeDraw(const HW::Context& context, uint64_t ps_hash,
 		dumped = true;
 	}
 	return dumped;
+}
+
+static bool DumpRtBeforeDraw(const HW::Context& context,uint64_t ps_hash,const ShaderPixelInputInfo& pixel_info) {
+    const bool atmosphere=DumpRtBeforeDrawImpl(context,ps_hash,pixel_info,0);
+    const bool sky=DumpRtBeforeDrawImpl(context,ps_hash,pixel_info,1);
+    const bool hdr=DumpRtBeforeDrawImpl(context,ps_hash,pixel_info,2);
+    return atmosphere||sky||hdr;
 }
 
 // Trace all render-target slots. Some lighting passes put the HDR image in
@@ -6318,6 +7360,61 @@ static uint32_t MeshThreadCount(const ShaderMeshInputInfo& mesh) {
 	       std::min(mesh.host_subgroup_size, mesh.wave_size);
 }
 
+static void BindMeshCapture(const ShaderStageRuntime& stage, uint32_t first_vertex, uint32_t first_instance) {
+	const uint64_t hash = stage.program->shader_hash;
+	static const char* setting = KYTY_ENV("KYTY_MESH_CAPTURE_HASH");
+	if (setting == nullptr || std::strtoull(setting, nullptr, 16) != hash) return;
+	static const char* min_flip_setting = KYTY_ENV("KYTY_MESH_CAPTURE_FLIP");
+	static const uint64_t min_flip = min_flip_setting ? std::strtoull(min_flip_setting, nullptr, 10) : 0;
+	const auto flip = TraceWindow::g_flip.load();
+	static unsigned int captured = 0;
+	const bool capture = flip >= min_flip && captured < 8;
+	constexpr size_t bytes = 36 * sizeof(uint32_t);
+	static id<MTLBuffer> inactive = [] {
+		id<MTLBuffer> buffer = [MetalContext::Instance().GetDevice() newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+		if (buffer) std::memset(buffer.contents, 0, bytes);
+		return buffer;
+	}();
+	id<MTLBuffer> buffer = inactive;
+	if (capture) {
+		buffer = [MetalContext::Instance().GetDevice() newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+		if (buffer) {
+			++captured;
+			if (stage.resources && captured <= 2) {
+				for (const auto& desc: stage.resources->buffers) {
+					const uint64_t addr = (uint64_t(desc.dwords[1] & 0xffffu) << 32u) | desc.dwords[0];
+					std::array<uint32_t, 64> words {};
+					const size_t input_bytes = std::min<size_t>(sizeof(words), VsharpBytes(desc.dwords));
+					if (input_bytes && LibKernel::Memory::TryReadBacking(addr, words.data(), input_bytes)) {
+						std::fprintf(stderr, "[MeshInput] first_vertex=%u addr=%llx stride=%u words:", first_vertex,
+						             (unsigned long long)addr, (desc.dwords[1] >> 16) & 0x3fffu);
+						for (size_t w = 0; w < input_bytes / sizeof(uint32_t); ++w) std::fprintf(stderr, " %08x", words[w]);
+						std::fputc('\n', stderr);
+					}
+				}
+			}
+			std::memset(buffer.contents, 0, bytes);
+			static_cast<uint32_t*>(buffer.contents)[0] = 1;
+			MetalContext::Instance().RequireHostCompletionForLabelTail();
+			[MetalContext::Instance().GetCurrentCommandBuffer() addCompletedHandler:^(id<MTLCommandBuffer> command) {
+				if (command.status != MTLCommandBufferStatusCompleted) return;
+				const auto* data = static_cast<const uint32_t*>(buffer.contents);
+				std::fprintf(stderr, "[MeshCapture] hash=%016llx flip=%llu first_vertex=%u first_instance=%u vertices=%u primitives=%u\n",
+				             (unsigned long long)hash, (unsigned long long)flip, first_vertex, first_instance, data[1], data[2]);
+				for (uint32_t i = 0; i < std::min(data[1], 4u); ++i) {
+					float coord[6] {};
+					std::memcpy(coord, data + 4 + i * 8, sizeof(coord));
+					std::fprintf(stderr, "[MeshVertex] %u clip=(%g,%g,%g,%g) uv=(%g,%g)\n",
+					             i, coord[0], coord[1], coord[2], coord[3], coord[4], coord[5]);
+				}
+			}];
+		} else {
+			buffer = inactive;
+		}
+	}
+	[MetalContext::Instance().GetActiveRenderEncoder() setMeshBuffer:buffer offset:0 atIndex:27];
+}
+
 static bool DrawMesh(const ShaderVertexInputInfo& front, const ShaderPixelInputInfo& pixel,
                      bool pixel_active, uint32_t count, uint32_t instance_count, uint32_t first_vertex,
                      uint32_t first_instance, uint32_t element_size, uint64_t index_guest_address) {
@@ -6333,6 +7430,7 @@ static bool DrawMesh(const ShaderVertexInputInfo& front, const ShaderPixelInputI
 	};
 	static_assert(std::size(draw_data) == ShaderRecompiler::IR::PushData::MeshDrawDwordCount);
 	BindMetalShaderResources(front, pixel, pixel_active, draw_data);
+	BindMeshCapture(front.stage, first_vertex, first_instance);
 	const auto threads = MeshThreadCount(mesh);
 	if (!MetalDrawExecutor::Instance().DrawMesh(groups, instance_count, threads)) {
 		return false;
@@ -6345,13 +7443,647 @@ static bool DrawMesh(const ShaderVertexInputInfo& front, const ShaderPixelInputI
 	return true;
 }
 
+// The initial native quad path deliberately accepts only the ABI that passed
+// the captured LS/HS/TES GPU replay. Unlike the ordinary graphics binder,
+// nonempty required resources never fall back to a zero buffer or truncated view.
+static thread_local QuadArgumentEncoderCache s_quad_arg_encoders;
+struct QuadStageBinding {
+    id<MTLFunction> function=nil;
+    id<MTLBuffer> arguments=nil, srt=nil, empty_buffer=nil;
+    std::vector<MetalBufferAllocation> buffers;
+    std::shared_ptr<const GuestAddressSpaceBinding> bda;
+    std::vector<id<MTLTexture>> images;
+    std::vector<id<MTLSamplerState>> samplers;
+    std::array<uint32_t,ShaderRecompiler::Msl::TessStageMetadataWords> sizes{};
+    ShaderRecompiler::IR::PushData push{};
+
+    void Prepare(const ShaderVertexInputInfo& input,QuadScratchLease* lease=nullptr) {
+        using namespace ShaderRecompiler::IR;
+        std::copy(input.metal_fixed_clip_words.begin(), input.metal_fixed_clip_words.end(),
+                  sizes.begin() + ShaderRecompiler::Msl::FixedClipPlaneBase);
+        const auto& stage=input.stage;
+        EXIT_IF(!stage || !stage.program->metal_tessellation);
+        const auto& prog=*stage.program;
+        const auto& snap=*stage.resources;
+        EXIT_IF(snap.buffers.size()!=prog.info.buffers.size() || snap.buffers.size()>64 ||
+                snap.images.size()!=prog.info.images.size() || snap.images.size()>64 ||
+                prog.info.samplers.size()>32 || prog.has_address_writes ||
+                input.resources_num<0 || input.resources_num>ShaderVertexInputInfo::RES_MAX);
+        const bool pulls_vertices=std::ranges::any_of(prog.info.vertex_fetch_components,[](uint8_t n){return n!=0;});
+        if(pulls_vertices && (prog.stage!=ShaderType::Local || !input.fetch_embedded ||
+                             snap.buffers.size()>32 || input.resources_num>27))
+            EXIT("unsupported patch vertex pulling layout\n");
+        bool has_srt=false,has_buffers=false,has_samplers=false,has_bda=false;
+        for(const auto& desc:prog.bindings.descriptors) {
+            if(desc.kind==DescriptorBindingKind::Buffers) has_buffers=true;
+            else if(desc.kind==DescriptorBindingKind::FlattenedSrt) has_srt=true;
+            else if(desc.kind==DescriptorBindingKind::Samplers) has_samplers=true;
+            else if(desc.kind==DescriptorBindingKind::BdaPagetable) has_bda=true;
+            else if(uint32_t(desc.kind)>=FirstImageBinding &&
+                    uint32_t(desc.kind)<FirstStorageImageBinding) {}
+            else EXIT("native patch stage has unsupported descriptor kind %u\n",unsigned(desc.kind));
+        }
+        EXIT_IF(has_buffers!=!snap.buffers.empty() || (has_srt && snap.flattened_srt.empty()));
+        function=MetalShaderManager::Instance().GetFunction(prog.shader_hash);
+        EXIT_IF(function==nil);
+        auto dev=MetalContext::Instance().GetDevice();
+        auto encoder=lease?s_quad_arg_encoders.Get(function):[function newArgumentEncoderWithBufferIndex:0];
+        EXIT_IF(encoder==nil);
+        const auto allocate_owned=[&](size_t size) {
+            const auto allocate=[&]{return KytyNewBuffer(dev,size,MTLResourceStorageModeShared,__LINE__);};
+            return lease?lease->Acquire(size,allocate):allocate();
+        };
+        arguments=allocate_owned(encoder.encodedLength);
+        EXIT_IF(arguments==nil);
+        std::memset(arguments.contents,0,arguments.length);
+        [encoder setArgumentBuffer:arguments offset:0];
+        // Shared strict binding for storage V# and embedded vertex V#.
+        // Empty descriptors keep a zero logical size, and never expose the
+        // inert argument as guest storage.
+        const auto bind_range=[&](uint32_t slot,const QuadBufferRange& range) {
+            if(range.kind==QuadBufferKind::Invalid)
+                EXIT("invalid native patch resource: stage=%u slot=%u\n",unsigned(prog.stage),slot);
+            if(range.kind==QuadBufferKind::Empty) {
+                if(!empty_buffer) {
+                    empty_buffer=allocate_owned(4);
+                    EXIT_IF(!empty_buffer);
+                    std::memset(empty_buffer.contents,0,4);
+                }
+                [encoder setBuffer:empty_buffer offset:0 atIndex:slot];
+                sizes[slot]=0;
+                return;
+            }
+            const uint64_t address=range.address;
+            const uint32_t bytes=range.bytes;
+            auto view=MetalBufferManager::Instance().GetBufferForGuestRange(address,bytes);
+            if(!view.IsValid() || view.offset>view.buffer.length || bytes>view.buffer.length-view.offset)
+                EXIT("native patch resource unavailable: stage=%u slot=%u addr=%llx bytes=%u\n",unsigned(prog.stage),slot,(unsigned long long)address,bytes);
+            view=SnapshotBytes(view,address,bytes,true);
+            if(!view.IsValid() || view.offset>view.buffer.length || bytes>view.buffer.length-view.offset)
+                EXIT("native patch resource snapshot incomplete\n");
+            [encoder setBuffer:view.buffer offset:view.offset atIndex:slot];
+            buffers.push_back(view);
+            sizes[slot]=bytes;
+        };
+        for(size_t i=0;i<snap.buffers.size();++i) {
+            const auto& r=prog.info.buffers[i];
+            const auto& d=snap.buffers[i].dwords;
+            const auto range=PlanQuadBuffer(std::span(d).first<4>(),r.written,r.atomic);
+            if(range.kind==QuadBufferKind::Invalid)
+                EXIT("native patch resource unsupported: stage=%u slot=%zu V#=%08x %08x %08x %08x written=%u atomic=%u\n",unsigned(prog.stage),i,d[0],d[1],d[2],d[3],r.written,r.atomic);
+            bind_range(static_cast<uint32_t>(i),range);
+        }
+        if(pulls_vertices) {
+            for(uint32_t i=0;i<prog.info.vertex_fetch_components.size();++i) {
+                if(!prog.info.vertex_fetch_components[i])continue;
+                if(i>=static_cast<uint32_t>(input.resources_num) || i>=27u)
+                    EXIT("native patch vertex attribute missing: %u\n",i);
+                const auto& resource=input.resources[i];
+                const auto& dst=input.resources_dst[i];
+                if(dst.buffer_index<0 || dst.buffer_index>=input.buffers_num ||
+                   input.buffers[dst.buffer_index].stride!=resource.Stride())
+                    EXIT("native patch vertex attribute grouping mismatch: %u\n",i);
+                auto range=PlanQuadVertexBuffer(std::span(resource.fields),Prospero::NumBytesPerElement(resource.Format()));
+                if(range.kind==QuadBufferKind::Invalid)
+                    EXIT("native patch vertex descriptor invalid: attr=%u V#=%08x %08x %08x %08x\n",i,resource.fields[0],resource.fields[1],resource.fields[2],resource.fields[3]);
+                bind_range(32u+i,range);
+            }
+        }
+        if(has_bda) {
+            // Read-only address accesses only: has_address_writes was
+            // rejected above. Capture once; never rewrite arguments after
+            // LS/HS/TES have been encoded.
+            bda=AcquireGuestAddressSpace();
+            if(!bda || !bda->root)EXIT("native patch guest address table unavailable: stage=%u\n",unsigned(prog.stage));
+            [encoder setBuffer:bda->root offset:0 atIndex:162];
+            static std::set<uint64_t> seen_bda;
+            if(seen_bda.size()<128 && seen_bda.insert(prog.shader_hash).second)
+                std::fprintf(stderr,"[MetalTessBda] stage=%u shader=%016llx resources=%zu\n",unsigned(prog.stage),(unsigned long long)prog.shader_hash,bda->resources.size());
+        }
+        if(has_srt) {
+            const size_t bytes=snap.flattened_srt.size()*4u;
+            srt=allocate_owned(bytes);
+            EXIT_IF(srt==nil);
+            std::memcpy(srt.contents,snap.flattened_srt.data(),bytes);
+            [encoder setBuffer:srt offset:0 atIndex:160];
+        }
+        for(size_t i=0;i<snap.images.size();++i) {
+            const auto& r=prog.info.images[i];
+            using D=ShaderRecompiler::Decoder::ImageDimension;
+            if(r.resource_class!=ImageResourceClass::Sampled || r.numeric_class==Prospero::TextureNumericClass::Unsupported ||
+               r.written || r.atomic || r.depth_compare || r.cube ||
+               r.indirect_root!=ImageResource::NoIndirectImage ||
+               (r.dimension!=D::Dim2D && r.dimension!=D::Dim3D && r.dimension!=D::Dim2DArray))
+                EXIT("native patch image type unsupported: stage=%u slot=%zu dim=%u\n",unsigned(prog.stage),i,unsigned(r.dimension));
+            ShaderTextureResource tex{};
+            std::copy_n(snap.images[i].dwords.begin(),8,tex.fields);
+            id<MTLTexture> image=nil;
+            if(tex.IsNull()) {
+                image=NullImageFor(r,false);
+                sizes[ShaderRecompiler::Msl::TessNullImageMaskBase+i/32u]|=1u<<(i%32u);
+            } else {
+                id<MTLTexture> base=nil;
+                if(r.dimension==D::Dim2DArray) {
+                    base=GpuWrittenArrayFor(tex,tex.Width5()+1u,tex.Height5()+1u);
+                    if(!base)base=GuestTextureCube(tex,tex.Base40(),tex.Width5()+1u,tex.Height5()+1u,true);
+                    if(base && (tex.BaseLevel()!=0 || tex.LastLevel()+1u!=base.mipmapLevelCount))
+                        base=MipRangeView(base,tex.BaseLevel(),tex.LastLevel()+1u-tex.BaseLevel());
+                } else base=GraphicsImageFor(tex,tex.Width5()+1u,tex.Height5()+1u,tex.Base40());
+                image=base?ApplyDstSel(base,tex):nil;
+            }
+            const auto expected=r.dimension==D::Dim2D?MTLTextureType2D:
+                r.dimension==D::Dim2DArray?MTLTextureType2DArray:MTLTextureType3D;
+            const auto numeric=r.numeric_class==Prospero::TextureNumericClass::Uint?PatchSampleNumeric::Uint:
+                r.numeric_class==Prospero::TextureNumericClass::Sint?PatchSampleNumeric::Sint:PatchSampleNumeric::Float;
+            if(!image || image.textureType!=expected || PatchTextureNumeric(image.pixelFormat)!=numeric)
+                EXIT("native patch texture unavailable or incompatible: stage=%u slot=%zu addr=%llx dim=%u numeric=%u mtl=%lu\n",unsigned(prog.stage),i,(unsigned long long)tex.Base40(),unsigned(r.dimension),unsigned(r.numeric_class),(unsigned long)(image?image.pixelFormat:MTLPixelFormatInvalid));
+            [encoder setTexture:image atIndex:64u+i];
+            images.push_back(image);
+        }
+        if(has_samplers) {
+            for(size_t i=0;i<prog.info.samplers.size();++i) {
+                auto sampler=StageSampler(stage,static_cast<uint32_t>(i));
+                if(!sampler) EXIT("native patch sampler unavailable: stage=%u slot=%zu\n",unsigned(prog.stage),i);
+                [encoder setSamplerState:sampler atIndex:128u+i];
+                samplers.push_back(sampler);
+            }
+            FillSamplerComparisons(stage,sizes.data()+ShaderRecompiler::Msl::SamplerCompareBase);
+        }
+        BindNativeUserData(stage,push);
+    }
+    void Bind(id<MTLComputeCommandEncoder> enc,NSUInteger arg_slot=0,NSUInteger push_slot=1,NSUInteger size_slot=25) const {
+        [enc setBuffer:arguments offset:0 atIndex:arg_slot];
+        [enc setBytes:&push length:sizeof(push) atIndex:push_slot];
+        [enc setBytes:sizes.data() length:sizeof(sizes) atIndex:size_slot];
+        for(const auto& view:buffers) [enc useResource:view.buffer usage:MTLResourceUsageRead];
+        if(srt) [enc useResource:srt usage:MTLResourceUsageRead];
+        if(bda)bda->Declare(enc);
+        if(empty_buffer) [enc useResource:empty_buffer usage:MTLResourceUsageRead];
+        for(auto image:images) [enc useResource:image usage:MTLResourceUsageRead|MTLResourceUsageSample];
+    }
+    void Bind(id<MTLRenderCommandEncoder> enc) const {
+        [enc setVertexBuffer:arguments offset:0 atIndex:0];
+        [enc setVertexBytes:&push length:sizeof(push) atIndex:1];
+        [enc setVertexBytes:sizes.data() length:sizeof(sizes) atIndex:25];
+        for(const auto& view:buffers) [enc useResource:view.buffer usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        if(srt) [enc useResource:srt usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        if(bda)bda->Declare(enc,MTLRenderStageVertex);
+        if(empty_buffer) [enc useResource:empty_buffer usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        for(auto image:images) [enc useResource:image usage:MTLResourceUsageRead|MTLResourceUsageSample stages:MTLRenderStageVertex];
+    }
+};
+
+// Bounded, completion-ordered sampling of real patch records. These are
+// diagnostic data only: no shader replacement, no extra GPU waits, and no
+// reads of live guest backing. Scratch stays leased until both callbacks.
+struct NativePatchProbe {
+    std::filesystem::path path;
+    std::array<id<MTLBuffer>,7> buffers{};
+    std::array<size_t,7> patch_bytes{};
+    std::array<ShaderRecompiler::IR::PushData,3> pushes{};
+    uint32_t patches=0;
+    void Save() const {
+        if(!patches)return;
+        // Capture at most first/middle/last patch, with exact record strides.
+        const std::array<uint32_t,3> samples{0,patches/2,patches-1};
+        std::error_code ec;std::filesystem::create_directories(path,ec);if(ec)return;
+        static constexpr const char* names[]={"invocations","local","control","aux","raw-factors","packed-factors","fault"};
+        for(size_t j=0;j<buffers.size();++j){
+            const auto b=buffers[j];const auto n=patch_bytes[j];if(!n)continue;
+            if(!b || uint64_t(n)*patches>b.length)return;
+            auto dst=path/(std::string(names[j])+".bin");
+            if(auto* f=std::fopen(dst.c_str(),"wb")){
+                for(auto i:samples)std::fwrite(static_cast<const uint8_t*>(b.contents)+size_t(i)*n,1,n,f);
+                std::fclose(f);
+            }
+        }
+        if(auto* f=std::fopen((path/"push.bin").c_str(),"wb")){std::fwrite(pushes.data(),1,sizeof(pushes),f);std::fclose(f);}
+        if(auto* f=std::fopen((path/"complete.txt").c_str(),"w")){
+            std::fprintf(f,"patches=%u samples=%u,%u,%u\n",patches,samples[0],samples[1],samples[2]);
+            for(size_t j=0;j<patch_bytes.size();++j)std::fprintf(f,"%s bytes_per_patch=%zu\n",names[j],patch_bytes[j]);
+            std::fclose(f);
+        }
+        std::fprintf(stderr,"[NativePatchProbe] completed %s\n",path.c_str());
+    }
+};
+
+// Feed already encoded work to the GPU before a required guest shader
+// translation. Only the ordered renderer installs this hook, before any
+// current-draw resource binds or indirect argument preparation. The native
+// shader batch may then compile while the submitted queue prefix executes.
+class ShaderCompileFeed {
+public:
+    ShaderProgramMissHook Hook() {
+        static const bool enabled=KYTY_ENV("KYTY_METAL_FEED_BEFORE_COMPILE")!=nullptr;
+        if(!enabled || !PrefixCompletionEnabled() || PassTimerEnabled() || PassTraceActive())return {};
+        return {this,[](void* self){static_cast<ShaderCompileFeed*>(self)->Pause();}};
+    }
+    void Resume() {
+        if(!submitted)return;
+        if(reopen)EXIT_IF(!MetalDrawExecutor::Instance().BeginRenderPass(*pass));
+        static uint64_t submits=0;
+        const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+        if(++submits<=16 || submits%100==0)
+            std::fprintf(stderr,"[CompileFeed] submitted=%llu reopened=%u overlap_window_ms=%.3f\n",
+                (unsigned long long)submits,unsigned(reopen),ms);
+        submitted=false;pass.reset();
+    }
+private:
+    void Pause() {
+        if(submitted)return;
+        pass.emplace();
+        if(!MetalDrawExecutor::Instance().SubmitBeforeCompile(*pass,reopen)){pass.reset();return;}
+        submitted=true;begin=std::chrono::steady_clock::now();
+    }
+    std::optional<MetalRenderPassDesc> pass;
+    bool submitted=false,reopen=false;
+    std::chrono::steady_clock::time_point begin{};
+};
+
+static void DrawNativeQuadPatches(const HW::Context& context,
+        const std::array<ShaderVertexInputInfo,3>& vertex, const ShaderPixelInputInfo& pixel,
+        bool pixel_active,uint32_t count,uint32_t instances,int64_t first_vertex,uint32_t first_instance,
+        uint32_t index_bytes,const void* index_addr,bool indirect) {
+    if(!count) return;
+    const auto& t=vertex[0].tess;
+    if(indirect || instances>1 || count>MaxQuadInvocations || (index_bytes && !index_addr) ||
+        (index_bytes!=0 && index_bytes!=1 && index_bytes!=2 && index_bytes!=4))
+        EXIT("native patch draw unsupported: count=%u input_cp=%u instances=%u index_bytes=%u indirect=%d\n",count,t.input_control_points,instances,index_bytes,indirect);
+    const bool triangle=t.domain==1;
+    EXIT_IF(!NativeTessellationShape(t.input_control_points,t.output_control_points,t.domain,t.partitioning,t.output_topology) || !vertex[1].stage || !vertex[2].stage);
+    uint32_t patches=0;
+    if(!QuadPatchCount(count,t.input_control_points,patches,t.output_control_points))EXIT("invalid patch vertex count: %u input_cp=%u\n",count,t.input_control_points);
+    QuadScratchSizes scratch;
+    if(!GetQuadScratchSizes(patches,t.ls_stride,t.hs_stride,vertex[1].stage.program->metal_tess_patch_bytes,scratch,t.input_control_points,t.output_control_points,t.domain))
+        EXIT("native patch scratch exceeds budget: vertices=%u patches=%u input_cp=%u\n",count,patches,t.input_control_points);
+    const size_t factor_bytes=patches*(triangle?sizeof(MTLTriangleTessellationFactorsHalf):sizeof(MTLQuadTessellationFactorsHalf));
+    // Resolve every potentially blocking PSO before materializing current
+    // draw buffers, argument encoders, texture views or scratch leases.
+    auto& ctx=MetalContext::Instance();
+    auto& exec=MetalDrawExecutor::Instance();
+    auto dev=ctx.GetDevice();
+    auto& pm=MetalPipelineManager::Instance();
+    auto& sm=MetalShaderManager::Instance();
+    ShaderCompileFeed feed;
+    std::array<id<MTLFunction>,3> functions{};
+    for(size_t i=0;i<3;++i) {
+        EXIT_IF(!vertex[i].stage);
+        functions[i]=sm.GetFunction(vertex[i].stage.program->shader_hash);
+        EXIT_IF(!functions[i]);
+    }
+
+    MetalRenderPipelineKey key{};
+    key.primitive_type=static_cast<uint32_t>(Prospero::PrimitiveType::kPatch);
+    key.tess_topology=t.output_topology;
+    key.tess_partitioning=t.partitioning;
+    key.vs_hash=vertex[2].stage.program->shader_hash;
+    key.fs_hash=pixel_active && pixel.stage.program?pixel.stage.program->shader_hash:0;
+    id<MTLFunction> ps=key.fs_hash?MetalShaderManager::Instance().GetFunction(key.fs_hash):nil;
+    if(pixel_active && !ps) EXIT("native patch missing pixel function\n");
+    ConfigureNativeColorTargets(key,context,pixel);
+    const auto& dt=context.GetDepthRenderTarget();
+    if(dt.z_read_base_addr!=0 && dt.z_info.format!=Prospero::DepthFormat::kInvalid) {
+        key.depth_format=MetalFormatFromDepthFormat(dt.z_info.format,false);
+        if(GuestPassHasStencil(context)) key.stencil_format=MTLPixelFormatStencil8;
+    }
+    MaskUnwrittenColorAttachments(key,FragmentColorExportMask(pixel));
+    const auto pipelines=pm.GetOrCreatePatchPipelines(
+        vertex[0].stage.program->shader_hash,functions[0],
+        vertex[1].stage.program->shader_hash,functions[1],key,functions[2],ps,feed.Hook());
+    auto ls=pipelines.ls,hs=pipelines.hs;
+    auto render=pipelines.render;
+    EXIT_IF(!ls || !hs || !render || hs.maxTotalThreadsPerThreadgroup<64);
+
+    static const bool batch_enabled=KYTY_ENV("KYTY_METAL_TESS_BATCH_PHASES")!=nullptr;
+    const bool batch=batch_enabled && !PassTimerEnabled() && KYTY_ENV("KYTY_SYNC_ENCODERS")==nullptr;
+    const bool readback=vertex[1].stage.program->metal_tess_control_readback;
+    const bool fused=vertex[1].stage.program->metal_tess_fused_factors;
+    id<MTLComputePipelineState> phase_fusion=nil;
+    if(batch && fused && vertex[0].stage.program->metal_tess_phase_fusable && vertex[1].stage.program->metal_tess_phase_fusable)
+        phase_fusion=sm.LoadFusedPatchPipeline(vertex[0].stage.program->shader_hash,vertex[1].stage.program->shader_hash,vertex[0].stage.program->guest_hash,vertex[1].stage.program->guest_hash,t.input_control_points,readback,feed.Hook());
+    static id<MTLComputePipelineState> quad_factors=nil,triangle_factors=nil;
+    auto& factor_pipeline=triangle?triangle_factors:quad_factors;
+    if(!fused && !factor_pipeline) {
+        feed.Hook().Notify();
+        NSError* failure=nil;
+        factor_pipeline=NewPatchFactorPipeline(dev,&failure,triangle?4:6);
+        if(!factor_pipeline)EXIT("Metal patch factor pipeline: %s\n",failure.localizedDescription.UTF8String);
+    }
+    feed.Resume();
+    if(pixel_active)PrepareGraphicsImages(pixel.stage);
+    if(pixel_active)ProbePackedLightLists(pixel.stage,context.GetRenderTarget(0).base.addr);
+    static const bool binding_pool_enabled=KYTY_ENV("KYTY_METAL_TESS_BINDING_POOL")!=nullptr;
+    static auto binding_pool=std::make_shared<QuadScratchPool>(32ull<<20,4096);
+    auto binding_lease=binding_pool_enabled?std::make_shared<QuadScratchLease>(binding_pool):nullptr;
+    std::array<QuadStageBinding,3> bindings;
+    for(size_t i=0;i<3;++i)bindings[i].Prepare(vertex[i],binding_lease.get());
+
+    std::string error;
+    std::vector<uint8_t> indices;
+    // First implementation handles CPU-clean direct index lists only. Never
+    // read a GPU-dirty index list via stale guest CPU backing.
+    if(index_bytes) {
+        indices.resize(size_t(count)*index_bytes);
+        if(!Libs::LibKernel::Memory::TryReadGpuCleanBacking(reinterpret_cast<uint64_t>(index_addr),indices.data(),indices.size()))
+            EXIT("native patch indexed draw requires GPU-ordered index gather\n");
+    }
+    std::vector<QuadInvocation> invocations;
+    if(!BuildQuadInvocations(count,first_vertex,first_instance,index_bytes,indices,invocations,error))
+        EXIT("native patch invocation plan: %s\n",error.c_str());
+    if(count>MaxQuadPatches) {
+        static std::unordered_set<uint64_t> large_draws;
+        const auto id=(uint64_t(count)<<32u)|t.input_control_points;
+        if(large_draws.insert(id).second)
+            std::fprintf(stderr,"[MetalTessLarge] vertices=%u patches=%u input_cp=%u index_bytes=%u scratch_bytes=%zu\n",count,patches,t.input_control_points,index_bytes,
+                scratch.local+scratch.control+scratch.aux+scratch.raw_factors+scratch.faults+invocations.size()*sizeof(QuadInvocation)+factor_bytes);
+    }
+    static const bool pool_enabled=KYTY_ENV("KYTY_METAL_TESS_SCRATCH_POOL")!=nullptr;
+
+    // Patch shaders address logical records via the explicit patch count,
+    // independent of the backing capacity. Binding buffers remain exact.
+    static const bool near_fit=KYTY_ENV("KYTY_METAL_TESS_NEAR_FIT")!=nullptr;
+    static const bool replace_old=KYTY_ENV("KYTY_METAL_TESS_POOL_REPLACE_OLD")!=nullptr;
+    static auto pool=std::make_shared<QuadScratchPool>(64ull<<20,4096,near_fit,replace_old);
+    auto lease=pool_enabled?std::make_shared<QuadScratchLease>(pool):nullptr;
+    const auto make=[&](size_t n,const char* name,uint32_t fill=0u) {
+        const auto allocate=[&]{return KytyNewBuffer(dev,n,MTLResourceStorageModeShared,__LINE__);};
+        auto b=lease?lease->Acquire(n,allocate):allocate();
+        if(!b) EXIT("native patch scratch allocation failed: %s\n",name);
+        b.label=[NSString stringWithUTF8String:name];
+        auto* p=static_cast<uint32_t*>(b.contents);
+        std::fill_n(p,n/4u,fill);
+        return b;
+    };
+    auto inv=make(invocations.size()*sizeof(QuadInvocation),"PatchInvocations");
+    std::memcpy(inv.contents,invocations.data(),invocations.size()*sizeof(QuadInvocation));
+    auto local=make(scratch.local,"PatchLS");
+    auto control=make(scratch.control,"PatchHS");
+    auto aux=make(scratch.aux,"PatchAux");
+    // NaN sentinel detects missing required writes without substituting a
+    // valid factor. Guarded attribute writes report explicit bounds faults.
+    auto raw=make(scratch.raw_factors,"PatchRawFactors",0x7fc00000u);
+    auto fault=make(scratch.faults,"PatchFault");
+    auto factors=make(factor_bytes,"PatchFactors");
+
+
+    exec.EndRenderPass();
+    EXIT_IF(!exec.BeginComputePass());
+    auto cb=ctx.GetCurrentCommandBuffer();
+    auto enc=ctx.GetActiveComputeEncoder();
+    EXIT_IF(!enc || !cb);
+    const auto note_patch_stage=[&](const char* stage,uint64_t hash) {
+        if(!PassTimerEnabled()) return;
+        char label[128];
+        std::snprintf(label,sizeof(label),"Tess%s shader=%016llx TES=%016llx",stage,
+            (unsigned long long)hash,(unsigned long long)key.vs_hash);
+        PassTimerNote(label);
+        PassTimerItem();
+    };
+    if(!phase_fusion) {
+        enc.label=@"Patch LS";
+        note_patch_stage("LS",vertex[0].stage.program->shader_hash);
+        [enc setComputePipelineState:ls];bindings[0].Bind(enc);
+        [enc setBuffer:inv offset:0 atIndex:2];[enc setBuffer:local offset:0 atIndex:3];
+        [enc setBytes:&patches length:4 atIndex:7];[enc setBuffer:fault offset:0 atIndex:8];
+        [enc dispatchThreads:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(std::min(count,64u),1,1)];
+    }
+    const auto next_phase=[&]() -> id<MTLComputeCommandEncoder> {
+        if(batch) {
+            auto current=ctx.GetActiveComputeEncoder();EXIT_IF(!current);
+            QuadPhaseBarrier(current);return current;
+        }
+        exec.EndComputePass();
+        EXIT_IF(!exec.BeginComputePass() || cb!=ctx.GetCurrentCommandBuffer());
+        auto current=ctx.GetActiveComputeEncoder();EXIT_IF(!current);return current;
+    };
+    if(!phase_fusion)enc=next_phase();
+    // Preserve the original 64-lane entry ABI. On the readback variant,
+    // all control records must be complete before CP0 reads them.
+    const auto control_phase=[&](id<MTLComputeCommandEncoder> encoder,uint32_t phase) {
+        const bool combined=phase_fusion && phase==0;
+        encoder.label=combined?@"Patch LS+HS":phase?@"Patch HS readback":@"Patch HS";
+        note_patch_stage(combined?"LS_HS":phase?"HS_readback":"HS",vertex[1].stage.program->shader_hash);
+        [encoder setComputePipelineState:combined?phase_fusion:hs];bindings[1].Bind(encoder);
+        if(combined){bindings[0].Bind(encoder,11,12,26);[encoder setBuffer:inv offset:0 atIndex:2];}
+        [encoder setBuffer:local offset:0 atIndex:3];[encoder setBuffer:control offset:0 atIndex:4];
+        [encoder setBuffer:aux offset:0 atIndex:5];[encoder setBuffer:raw offset:0 atIndex:6];
+        [encoder setBytes:&patches length:4 atIndex:7];[encoder setBuffer:fault offset:0 atIndex:8];
+        if(readback)[encoder setBytes:&phase length:4 atIndex:9];
+        if(fused)[encoder setBuffer:factors offset:0 atIndex:10];
+        [encoder dispatchThreadgroups:MTLSizeMake(patches,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+    };
+    control_phase(enc,0);
+    if(readback)control_phase(next_phase(),1);
+    if(!fused) {
+        auto factor_encoder=next_phase();
+        note_patch_stage("Factors",0);
+        EncodeQuadFactors(factor_encoder,factor_pipeline,raw,factors,fault,patches);
+    }
+    exec.EndComputePass();
+    // A faulty patch has all factors zero before the tessellator sees it.
+    // Capture only immutable scalar draw identity and retained scratch.
+    // Never consult mutable guest context from the completion thread.
+    const auto fault_ls=vertex[0].stage.program->shader_hash;
+    const auto fault_hs=vertex[1].stage.program->shader_hash;
+    const auto fault_tes=key.vs_hash;
+    const auto fault_input_cp=t.input_control_points,fault_output_cp=t.output_control_points;
+    const auto fault_domain=t.domain,fault_partition=t.partitioning,fault_topology=t.output_topology;
+    const auto fault_factor_count=NativeTessellationFactorCount(t.domain);
+    const auto fault_min=context.GetShaderRegisters().m_vgtHosMinTessLevel;
+    const auto fault_max=context.GetShaderRegisters().m_vgtHosMaxTessLevel;
+    std::shared_ptr<NativePatchProbe> probe;
+    if(const char* root=KYTY_ENV("KYTY_TESS_PROBE_DIR")) {
+        static const uint64_t min_flip=[] {const char* v=KYTY_ENV("KYTY_TESS_PROBE_MIN_FLIP");return v?std::strtoull(v,nullptr,10):2225ull;}();
+        static std::set<std::pair<uint64_t,uint64_t>> seen;
+        const uint64_t flip=TraceWindow::g_flip.load(std::memory_order_relaxed);
+        if(flip>=min_flip && seen.size()<32 && seen.emplace(fault_hs,fault_tes).second) {
+            const std::array<size_t,7> stride{size_t(t.input_control_points)*sizeof(QuadInvocation),size_t(t.input_control_points)*t.ls_stride,size_t(t.output_control_points)*t.hs_stride,
+                vertex[1].stage.program->metal_tess_patch_bytes,size_t(fault_factor_count)*4u,size_t(fault_factor_count)*2u,4u};
+            size_t total=0;for(auto n:stride)total+=n;
+            if(total*3<=2u*1024u*1024u){
+                probe=std::make_shared<NativePatchProbe>();probe->patches=patches;probe->patch_bytes=stride;
+                probe->buffers={inv,local,control,aux,raw,factors,fault};for(size_t i=0;i<3;++i)probe->pushes[i]=bindings[i].push;
+                char tag[256];std::snprintf(tag,sizeof(tag),"flip-%llu_LS-%016llx_HS-%016llx_TES-%016llx_%u-%u_d%u_p%u_t%u",
+                    (unsigned long long)flip,(unsigned long long)fault_ls,(unsigned long long)fault_hs,(unsigned long long)fault_tes,fault_input_cp,fault_output_cp,fault_domain,fault_partition,fault_topology);
+                probe->path=std::filesystem::path(root)/tag;
+            }
+        }
+    }
+    // Retain its shared status and raw factor buffers until Metal has finished writing them.
+    MetalContext::Instance().RequireHostCompletionForLabelTail();
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        if (completed.status!=MTLCommandBufferStatusCompleted) EXIT("native patch GPU command failed\n");
+        if(probe)probe->Save();
+        const auto* flags=static_cast<const uint32_t*>(fault.contents);
+        for (uint32_t i=0; i<patches; ++i) if (flags[i]) {
+            const auto bits=flags[i];
+            const auto* words=static_cast<const uint32_t*>(raw.contents)+size_t(i)*fault_factor_count;
+            uint32_t factor_words[6]{};float values[6]{};
+            uint32_t sentinel=0,nonfinite=0,negative=0,overmax=0,underflow=0;
+            for(uint32_t f=0;f<fault_factor_count;++f) {
+                factor_words[f]=words[f];values[f]=std::bit_cast<float>(words[f]);const uint32_t mask=1u<<f;
+                if(words[f]==0x7fc00000u)sentinel|=mask;
+                if(!std::isfinite(values[f]))nonfinite|=mask;
+                else if(values[f]<0.f)negative|=mask;
+                else if(values[f]>64.f)overmax|=mask;
+                else if(values[f]>0.f && static_cast<_Float16>(values[f])==0)underflow|=mask;
+            }
+            std::fprintf(stderr,"[MetalTessFaultDetail] patch=%u/%u count=%u CP=%u/%u domain=%u partition=%u topology=%u flags=%08x LS=%016llx HS=%016llx TES=%016llx factor_fault=%u ls_loop=%u hs_loop=%u attr_faults=%08x readback=%u min=%08x(%g) max=%08x(%g) factors=%u raw=%08x,%08x,%08x,%08x,%08x,%08x values=%g,%g,%g,%g,%g,%g nan_sentinel_match=%02x nonfinite=%02x negative=%02x over64=%02x half_underflow=%02x\n",
+                i,patches,count,fault_input_cp,fault_output_cp,fault_domain,fault_partition,fault_topology,bits,
+                (unsigned long long)fault_ls,(unsigned long long)fault_hs,(unsigned long long)fault_tes,
+                unsigned(bool(bits&NativeTessellationFactorFault)),unsigned(bool(bits&NativeTessellationLocalLoopFault)),unsigned(bool(bits&NativeTessellationControlLoopFault)),bits&0x3fu,unsigned(readback),
+                fault_min,double(std::bit_cast<float>(fault_min)),fault_max,double(std::bit_cast<float>(fault_max)),fault_factor_count,
+                factor_words[0],factor_words[1],factor_words[2],factor_words[3],factor_words[4],factor_words[5],
+                double(values[0]),double(values[1]),double(values[2]),double(values[3]),double(values[4]),double(values[5]),sentinel,nonfinite,negative,overmax,underflow);
+            std::fflush(stderr);
+            EXIT("native patch validation fault: patch=%u flags=%08x\n",i,bits);
+        }
+        if(lease)lease->Complete();
+        if(binding_lease)binding_lease->Complete();
+    }];
+
+    EXIT_IF(!s_last_pass_valid);
+    auto reopen=s_last_pass_desc;
+    for(uint32_t i=0;i<reopen.color_attachment_count;++i) reopen.color_attachments[i].load_action=MTLLoadActionLoad;
+    if(reopen.has_depth) reopen.depth_attachment.load_action=MTLLoadActionLoad;
+    if(reopen.has_stencil) reopen.stencil_attachment.load_action=MTLLoadActionLoad;
+    EXIT_IF(!exec.BeginRenderPass(reopen));
+    exec.SetRenderPipeline(render);
+    NoteStencilUse(context,key.vs_hash,key.fs_hash);
+    const bool stencil=GuestPassHasStencil(context);
+    MetalStencilRefs refs{};
+    auto depth=pm.GetOrCreateDepthStencilState(context.GetDepthControl(),context.GetStencilControl(),
+        context.GetStencilMask(),stencil,context.GetRenderControl().stencil_clear_enable ||
+        context.GetDepthRenderTarget().depth_view.stencil_write_disable,&refs);
+    exec.SetDepthStencil(depth);
+    if(stencil) exec.SetStencilReferences(refs.front,refs.back);
+    auto raster=pm.TranslateRasterizerState(context.GetModeControl(),context.GetClipControl());
+    ApplyGuestDepthBiasAndBlendColor(context,raster);
+    exec.SetRasterizerState(raster);
+    const auto& vp=context.GetScreenViewport().viewports[0];
+    exec.SetViewport(vp.xoffset-vp.xscale,vp.yoffset-vp.yscale,vp.xscale*2.0,vp.yscale*2.0,
+        vp.zoffset-(context.GetClipControl().dx_clip_space?0.0:vp.zscale),vp.zscale+vp.zoffset);
+    const auto& sc=context.GetScreenViewport();
+    exec.SetScissor(sc.screen_scissor_left,sc.screen_scissor_top,
+        sc.screen_scissor_right>sc.screen_scissor_left?sc.screen_scissor_right-sc.screen_scissor_left:0,
+        sc.screen_scissor_bottom>sc.screen_scissor_top?sc.screen_scissor_bottom-sc.screen_scissor_top:0);
+    // Reuse the ordinary fragment resource binding, then replace the vertex
+    // binding with the strict TES resources validated above.
+    static const bool strict_tes_only=KYTY_ENV("KYTY_METAL_TESS_BIND_ONCE")!=nullptr &&
+        KYTY_ENV("KYTY_BIND_TRACE")==nullptr && KYTY_ENV("KYTY_TRACE_VB")==nullptr &&
+        KYTY_ENV("KYTY_LOG_VBUF")==nullptr && KYTY_ENV("KYTY_LOG_PUSH")==nullptr &&
+        KYTY_ENV("KYTY_VS_DBG")==nullptr && KYTY_ENV("KYTY_ARGENC_CHECK")==nullptr &&
+        KYTY_ENV("KYTY_UI_RED_PROBE_DIR")==nullptr && KYTY_ENV("KYTY_MTL_FAULT_INFO")==nullptr &&
+        KYTY_ENV("KYTY_LOG_TEX")==nullptr && KYTY_ENV("KYTY_LOG_TEX_UNIQ")==nullptr &&
+        KYTY_ENV("KYTY_LOG_DESC")==nullptr && KYTY_ENV("KYTY_LOG_UNBOUND")==nullptr;
+    const bool bind_once=strict_tes_only && !PassTraceActive();
+    BindMetalShaderResources(vertex[2],pixel,pixel_active,{},bind_once);
+    auto draw=ctx.GetActiveRenderEncoder();
+    EXIT_IF(!draw);
+    bindings[2].Bind(draw);
+    [draw setVertexBuffer:control offset:0 atIndex:4];
+    [draw setVertexBytes:&patches length:4 atIndex:7];
+    [draw setTessellationFactorBuffer:factors offset:0 instanceStride:0];
+    note_patch_stage("TES",key.vs_hash);
+    [draw drawPatches:t.output_control_points patchStart:0 patchCount:patches patchIndexBuffer:nil patchIndexBufferOffset:0 instanceCount:1 baseInstance:0];
+    if(lease || binding_lease) {
+        // Binding the fragment stage may have committed the compute CB.
+        // Attach to the *actual* render CB, not the earlier compute CB.
+        auto render_cb=ctx.GetCurrentCommandBuffer();EXIT_IF(!render_cb);
+        MetalContext::Instance().RequireHostCompletionForLabelTail();
+        [render_cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+            if(completed.status!=MTLCommandBufferStatusCompleted)EXIT("native patch render command failed\n");
+            if(lease)lease->Complete();
+            if(binding_lease)binding_lease->Complete();
+        }];
+    }
+    MslDrawStatExecuted();
+    RecordDrawForRT(context.GetRenderTarget(0).base.addr);
+    static uint64_t draws=0,phase_fused_draws=0;
+    if(phase_fusion)++phase_fused_draws;
+    static std::unordered_set<uint64_t> logged_tess_draws;
+    const bool new_tess_draw=logged_tess_draws.insert(key.vs_hash).second;
+    ++draws;
+    if((pool_enabled || batch) && (draws==1 || draws%1000==0)) {
+        auto stats=pool->GetStats();
+        std::fprintf(stderr,"[TessPerf] draws=%llu batch=%d pool=%d hits=%llu misses=%llu retained=%llu bytes=%llu fused=%u evictions=%llu phase_fused=%llu\n",
+            (unsigned long long)draws,int(batch),int(pool_enabled),(unsigned long long)stats.hits,
+            (unsigned long long)stats.misses,(unsigned long long)stats.count,(unsigned long long)stats.bytes,unsigned(fused),(unsigned long long)stats.evictions,(unsigned long long)phase_fused_draws);
+    }
+    if((binding_pool_enabled || bind_once) && (draws==1 || draws%1000==0)) {
+        auto stats=binding_pool->GetStats();
+        std::fprintf(stderr,"[TessBindingPerf] draws=%llu pool=%d bind_once=%d hits=%llu misses=%llu argenc_hits=%llu argenc_misses=%llu retained=%llu bytes=%llu\n",
+            (unsigned long long)draws,int(binding_pool_enabled),int(bind_once),(unsigned long long)stats.hits,
+            (unsigned long long)stats.misses,(unsigned long long)s_quad_arg_encoders.Hits(),(unsigned long long)s_quad_arg_encoders.Misses(),
+            (unsigned long long)stats.count,(unsigned long long)stats.bytes);
+    }
+    if(draws<=16 || draws%1000==0 || new_tess_draw)
+        std::fprintf(stderr,"[MetalTess] executed patch draw #%llu count=%u indexed=%u first=%lld instance=%u TES=%016llx patches=%u input_cp=%u output_cp=%u winding=%u\n",
+            (unsigned long long)draws,count,index_bytes!=0,(long long)first_vertex,first_instance,
+            (unsigned long long)key.vs_hash,patches,t.input_control_points,t.output_control_points,t.output_topology);
+    // All scratch/binding completion handlers are attached above. The
+    // native sequence is indivisible; charge each of its encoded stages
+    // before optionally ending the render pass and committing the CB.
+    exec.FinishDrawBatch(true,(readback?5u:4u)-uint32_t(fused)-uint32_t(phase_fusion!=nil));
+}
+
+// PSO descriptors depend on shader identity and guest registers, not on
+// the current draw's materialized images or indirect-argument scratch.
+// Resolve before those allocations so a compile-feed commit cannot retire
+// any transient current-draw resource. Set the state only after preparation.
+static id<MTLRenderPipelineState> PrepareNativeDrawPipeline(
+    const HW::Context& context, Prospero::PrimitiveType prim_type,
+    const ShaderVertexInputInfo& vertex, const ShaderPixelInputInfo& pixel,
+    uint64_t vs_hash,uint64_t ps_hash,id<MTLFunction> vs,id<MTLFunction> ps) {
+    if(!vs || (ps_hash && !ps))return nil;
+    MetalRenderPipelineKey key{};
+    key.primitive_type=static_cast<uint32_t>(prim_type);
+    if(vertex.logical_stage==ShaderType::Mesh)key.mesh_threads=MeshThreadCount(vertex.mesh);
+    key.vs_hash=vs_hash;key.fs_hash=ps_hash;
+    TracePsRt(context.GetRenderTarget(0).base.addr,ps_hash);
+    ConfigureNativeColorTargets(key,context,pixel);
+    const auto& dt=context.GetDepthRenderTarget();
+    if(dt.z_read_base_addr!=0 && dt.z_info.format!=Prospero::DepthFormat::kInvalid) {
+        key.depth_format=MetalFormatFromDepthFormat(dt.z_info.format,false);
+        if(GuestPassHasStencil(context))key.stencil_format=MTLPixelFormatStencil8;
+    }
+    MaskUnwrittenColorAttachments(key,FragmentColorExportMask(pixel));
+    ShaderCompileFeed feed;
+    auto result=MetalPipelineManager::Instance().GetOrCreateRenderPipeline(key,vs,ps,false,feed.Hook());
+    feed.Resume();
+    return result;
+}
+
+// Admit only ordinary native read-only stage programs. The owner still
+// resolves every descriptor, upload, conversion and last writer before
+// recording. Mesh/patch/indirect and writable shaders take the serial child.
+static bool CanPrepareRenderDraw(const ShaderStageRuntime& stage) {
+    if(!stage || !stage.program->native_msl || stage.program->metal_tessellation ||
+       stage.program->stage==ShaderType::Mesh || stage.program->has_address_writes)return false;
+    const auto& info=stage.program->info;
+    for(const auto& b:info.buffers)if(b.written)return false;
+    for(const auto& i:info.images)if(i.written || i.resource_class!=ShaderRecompiler::IR::ImageResourceClass::Sampled)return false;
+    for(const auto& b:stage.program->bindings.descriptors)
+        if(b.kind==ShaderRecompiler::IR::DescriptorBindingKind::BdaPagetable)return false;
+    return true;
+}
+static bool PrepareRenderEligible(const ShaderVertexInputInfo& vertex,const ShaderPixelInputInfo& pixel,
+                                  bool pixel_active,Prospero::PrimitiveType prim,bool indirect) {
+    if(!PreparedRender::Enabled() || indirect || prim==Prospero::PrimitiveType::kTriFan ||
+       PassTraceActive() || PassTimerEnabled() || KYTY_ENV("KYTY_ARGENC_GFX") ||
+       KYTY_ENV("KYTY_VS_DBG") || KYTY_ENV("KYTY_BIND_TRACE"))return false;
+    return CanPrepareRenderDraw(vertex.stage) && (!pixel_active || CanPrepareRenderDraw(pixel.stage));
+}
+
 void MetalRenderer::DrawIndex(uint64_t submit_id, const HW::Context& context, const HW::Shader& sh_ctx,
                               const HW::UserConfig& ucfg, PipelineCache& pipeline_cache,
                               Prospero::PrimitiveType prim_type,
                               uint32_t index_count, const void* index_addr, uint32_t instance_count,
                               uint32_t index_type_and_size, int32_t base_vertex,
-                              uint32_t first_instance) {
+                              uint32_t first_instance, bool use_draw_state_offsets) {
+	DrawHostTimer host_timer;
 	DrawPassTrace draw_pass_trace;
+    s_profile_target_rt=0;
 	const PendingIndirectDraw pending_index = TakePendingIndirectDraw();
 	if (SkipMeshForDiagnostics(context)) {
 		return;
@@ -6404,7 +8136,7 @@ void MetalRenderer::DrawIndex(uint64_t submit_id, const HW::Context& context, co
 		             (unsigned long long)didx, (uint32_t)prim_type, index_count, (unsigned long long)rt0.base.addr);
 	}
 
-	EnsureActiveRenderPass(context);
+	EnsureActiveRenderPass(context,prim_type==Prospero::PrimitiveType::kPatch && index_count!=0);
 	NoteDepthUse(context);
 	// A DEPTH_CLEAR_ENABLE draw only clears depth (done by the pass that EnsureActiveRenderPass just started).
 	if (context.GetRenderControl().depth_clear_enable && context.GetDepthRenderTarget().z_read_base_addr != 0) {
@@ -6423,17 +8155,27 @@ void MetalRenderer::DrawIndex(uint64_t submit_id, const HW::Context& context, co
 		}
 	}
 	const bool pixel_active = sh_ctx.GetPs().ps_regs.data_addr != 0;
+    ShaderCompileFeed compile_feed;
 	auto programs = pipeline_cache.GetGraphicsPrograms(
 	    sh_ctx.GetVs(), sh_ctx.GetPs(), context.GetShaderRegisters(),
-	    context, ucfg, target_export_mapping, pixel_active, vertex_info, pixel_info);
+	    context, ucfg, target_export_mapping, pixel_active, vertex_info, pixel_info,compile_feed.Hook());
+    compile_feed.Resume();
 
+    if(prim_type==Prospero::PrimitiveType::kPatch) {
+        PreparedRenderScope serial_patch(false);
+        if(index_type_and_size>1u) EXIT("unsupported native patch index type\n");
+        int64_t offset=base_vertex;
+        if(use_draw_state_offsets) {
+            const auto [v,i]=ResolveDrawOffsets(ucfg.GetIndexOffset(),vertex_info[0]);
+            offset+=v;first_instance=i;
+        }
+        DrawNativeQuadPatches(context,vertex_info,pixel_info,pixel_active,index_count,instance_count,
+            offset,first_instance,index_type_and_size==0?2u:4u,index_addr,pending_index.args_addr!=0);
+        return;
+    }
 	const bool mesh_active = vertex_info[0].logical_stage == ShaderType::Mesh;
 	uint64_t vs_hash = vertex_info[0].stage.program ? vertex_info[0].stage.program->shader_hash : 0;
 	uint64_t ps_hash = (pixel_active && pixel_info.stage.program) ? pixel_info.stage.program->shader_hash : 0;
-	PrepareGraphicsImages(vertex_info[0].stage);
-	if (pixel_active) PrepareGraphicsImages(pixel_info.stage);
-	TraceImageProducer(context, ps_hash, pixel_info);
-	if (DumpRtBeforeDraw(context, ps_hash, pixel_info)) EnsureActiveRenderPass(context);
 
 	id<MTLFunction> vs_func = MetalShaderManager::Instance().GetFunction(vs_hash);
 	id<MTLFunction> ps_func = ps_hash ? MetalShaderManager::Instance().GetFunction(ps_hash) : nil;
@@ -6459,6 +8201,12 @@ void MetalRenderer::DrawIndex(uint64_t submit_id, const HW::Context& context, co
 	if (s_diag_debug_ps && vs_func != nil && ps_hash != 0 && ps_func == nil) {
 		ps_func = DiagRedPixelFunction();
 	}
+    const auto prepared_pipeline=PrepareNativeDrawPipeline(context,prim_type,vertex_info[0],pixel_info,vs_hash,ps_hash,vs_func,ps_func);
+	PrepareGraphicsImages(vertex_info[0].stage);
+	if (pixel_active) PrepareGraphicsImages(pixel_info.stage);
+    if(pixel_active)ProbePackedLightLists(pixel_info.stage,context.GetRenderTarget(0).base.addr);
+	TraceImageProducer(context, ps_hash, pixel_info);
+	if (DumpRtBeforeDraw(context, ps_hash, pixel_info)) EnsureActiveRenderPass(context);
 	if (pending_index.multi && !PrepareMultiDrawArguments(pending_index, vs_hash)) return;
 	TraceDrawOp(vertex_info[0], context.GetRenderTarget(0).base.addr, vs_hash);
 	const bool msl_draw_ok = vs_func != nil && (ps_hash == 0 || ps_func != nil);
@@ -6467,44 +8215,13 @@ void MetalRenderer::DrawIndex(uint64_t submit_id, const HW::Context& context, co
 		MslDrawStatDropped(vs_func == nil ? 0 : 1);
 		return; // A previous draw's pipeline is not valid for these shaders.
 	}
-	if (msl_draw_ok) {
-		MetalRenderPipelineKey pipe_key {};
-		pipe_key.primitive_type = static_cast<uint32_t>(prim_type);
-		if (mesh_active) pipe_key.mesh_threads = MeshThreadCount(vertex_info[0].mesh);
-		pipe_key.vs_hash = vs_hash;
-		pipe_key.fs_hash = ps_hash;
-	TracePsRt(context.GetRenderTarget(0).base.addr, ps_hash);
-		ConfigureNativeColorTargets(pipe_key, context, pixel_info);
-		const auto& rt0 = context.GetRenderTarget(0);
-		const auto& dt = context.GetDepthRenderTarget();
-		if (dt.z_read_base_addr != 0 && dt.z_info.format != Prospero::DepthFormat::kInvalid) {
-			pipe_key.depth_format = MetalFormatFromDepthFormat(dt.z_info.format, false);
-			if (GuestPassHasStencil(context)) pipe_key.stencil_format = MTLPixelFormatStencil8;
-		}
-
-		MaskUnwrittenColorAttachments(pipe_key, FragmentColorExportMask(pixel_info));
-		id<MTLRenderPipelineState> pstate = MetalPipelineManager::Instance().GetOrCreateRenderPipeline(
-		    pipe_key, vs_func, ps_func);
-		if (pstate == nil) {
-			MslDrawStatDropped(2);
-			return;
-		}
-		if (pstate != nil) {
-			MetalDrawExecutor::Instance().SetRenderPipeline(pstate);
-		} else {
-			static std::atomic<uint32_t> s_nil_pipelines {0};
-			if (s_nil_pipelines.fetch_add(1) < 6) {
-				std::fprintf(stderr,
-				             "[DrawAuto] nil pipeline: rt_info=%u type=%u order=%u mtl=%u vs=0x%llx ps=0x%llx\n",
-				             static_cast<uint32_t>(rt0.info.format),
-				             static_cast<uint32_t>(rt0.info.channel_type),
-				             static_cast<uint32_t>(rt0.info.channel_order),
-				             static_cast<uint32_t>(pipe_key.color_targets[0].pixel_format),
-				             static_cast<unsigned long long>(vs_hash),
-				             static_cast<unsigned long long>(ps_hash));
-			}
-		}
-	}
+    if(!prepared_pipeline) {
+        MslDrawStatDropped(2);
+        return;
+    }
+    if(!mesh_active && !PassTraceActive())ProfileTargetDraw(context.GetRenderTarget(0).base.addr,ps_hash);
+    PreparedRenderScope prepared_scope(PrepareRenderEligible(vertex_info[0],pixel_info,pixel_active,prim_type,pending_index.args_addr!=0||pending_index.multi));
+    MetalDrawExecutor::Instance().SetRenderPipeline(prepared_pipeline);
 
 	// 3. Depth Stencil State
 	NoteStencilUse(context, vs_hash, ps_hash);
@@ -6541,21 +8258,50 @@ void MetalRenderer::DrawIndex(uint64_t submit_id, const HW::Context& context, co
 	MetalDrawExecutor::Instance().SetScissor(sc_x, sc_y, sc_w, sc_h);
 
 	// 5. Index buffer and DrawIndexed
+    static const char* index_control=KYTY_ENV("KYTY_METAL_STABLE_INDEX_CONTROL");
+    static const bool index_configured=KYTY_ENV("KYTY_METAL_STABLE_INDEX")!=nullptr || index_control;
+    static bool stable_index=index_configured && !index_control;
+    static uint64_t stable_count=0,index_fallback=0,unused_index=0,index_snapshot_count=0,raw_index=0;
+    if(index_configured && (didx%2048==0)){
+        std::fprintf(stderr,"[IndexBacking] mode=%u draws=%llu stable=%llu fallback=%llu unused=%llu snapshot=%llu raw=%llu\n",
+            unsigned(stable_index),(unsigned long long)didx,(unsigned long long)stable_count,
+            (unsigned long long)index_fallback,(unsigned long long)unused_index,
+            (unsigned long long)index_snapshot_count,(unsigned long long)raw_index);
+        stable_count=index_fallback=unused_index=index_snapshot_count=raw_index=0;
+        if(index_control)if(FILE* f=std::fopen(index_control,"r")){
+            unsigned n=0;char extra=0;
+            if(std::fscanf(f,"%u %c",&n,&extra)==1 && n<=1)stable_index=n!=0;
+            std::fclose(f);
+        }
+    }
+    const bool unused=stable_index && (mesh_active || (pending_index.multi && pending_index.indexed));
+    if(unused)++unused_index;
 	MetalBuffer index_buffer;
-	size_t index_bytes = index_count * (index_type_and_size == 0 ? 2 : 4);
+    MetalBufferAllocation stable_ib{};
+	size_t index_bytes = size_t(index_count) * (index_type_and_size == 0 ? 2 : 4);
 	// Small index lists written by the CPU into a recycled ring are copied at encode time (the GPU runs later and
 	// would otherwise see indices written for a later draw: missing or garbage triangles).
 	MetalBufferAllocation index_snapshot {};
-	if (index_addr != nullptr && index_bytes > 0 && index_bytes <= 16384) {
+	if (!unused && index_addr != nullptr && index_bytes > 0 && index_bytes <= 16384) {
 		index_snapshot = MetalBufferManager::Instance().AllocateDynamic(index_bytes, 4);
 		if (index_snapshot.IsValid() && index_snapshot.cpu_addr != nullptr) {
 			std::memcpy(index_snapshot.cpu_addr, index_addr, index_bytes);
+            if(index_configured)++index_snapshot_count;
 		} else {
 			index_snapshot = {};
 		}
 	}
-	if (index_addr != nullptr && !index_snapshot.IsValid()) {
-		index_buffer.WrapHostMemory(const_cast<void*>(index_addr), index_bytes, "IndexBuffer");
+	if (!unused && index_addr != nullptr && !index_snapshot.IsValid()) {
+        if(stable_index && index_bytes>16384){
+            stable_ib=MetalBufferManager::Instance().GetStableIndexBuffer(
+                reinterpret_cast<uint64_t>(index_addr),index_bytes);
+            if(stable_ib.IsValid())++stable_count;
+            else ++index_fallback;
+        }
+        if(!stable_ib.IsValid()){
+            index_buffer.WrapHostMemory(const_cast<void*>(index_addr), index_bytes, "IndexBuffer");
+            if(index_configured)++raw_index;
+        }
 	}
 
 	MTLIndexType idx_type = (index_type_and_size == 0) ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
@@ -6670,10 +8416,13 @@ void MetalRenderer::DrawIndex(uint64_t submit_id, const HW::Context& context, co
 		MetalDrawExecutor::Instance().DrawIndexed(
 		    prim_type, index_count, index_snapshot.buffer, index_snapshot.offset, idx_type,
 		    instance_count > 0 ? instance_count : 1, base_vertex, first_instance);
-	} else 	MetalDrawExecutor::Instance().DrawIndexed(
-	    prim_type, index_count,
-	    index_buffer.GetHandle(), 0, idx_type,
-	    instance_count > 0 ? instance_count : 1, base_vertex, first_instance);
+	} else {
+		MetalDrawExecutor::Instance().DrawIndexed(
+		    prim_type, index_count,
+            stable_ib.IsValid()?stable_ib.buffer:index_buffer.GetHandle(),
+            stable_ib.IsValid()?stable_ib.offset:index_buffer.GetOffset(), idx_type,
+		    instance_count > 0 ? instance_count : 1, base_vertex, first_instance);
+	}
 	}
 	{
 		static std::mutex                            s_exec_mutex;
@@ -6702,9 +8451,11 @@ void MetalRenderer::DrawAuto(uint64_t submit_id, const HW::Context& context, con
                              const HW::UserConfig& ucfg, PipelineCache& pipeline_cache,
                              Prospero::PrimitiveType prim_type,
                              uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
-                             uint32_t first_instance) {
+                             uint32_t first_instance, bool use_draw_state_offsets) {
+	DrawHostTimer host_timer;
 	AllocProbe alloc_probe(1);
 	DrawPassTrace draw_pass_trace;
+    s_profile_target_rt=0;
 	s_trace_submit_id = submit_id;
 	PassTraceNoteDrawState(context, static_cast<uint32_t>(prim_type), vertex_count);
 	MslDrawStatSubmitted();
@@ -6755,7 +8506,7 @@ void MetalRenderer::DrawAuto(uint64_t submit_id, const HW::Context& context, con
 		KytyFaultOpSet(fault_label);
 	}
 
-	EnsureActiveRenderPass(context);
+	EnsureActiveRenderPass(context,prim_type==Prospero::PrimitiveType::kPatch && vertex_count!=0);
 	NoteDepthUse(context);
 	// A DEPTH_CLEAR_ENABLE draw only clears depth (done by the pass that EnsureActiveRenderPass just started).
 	if (context.GetRenderControl().depth_clear_enable && context.GetDepthRenderTarget().z_read_base_addr != 0) {
@@ -6773,17 +8524,26 @@ void MetalRenderer::DrawAuto(uint64_t submit_id, const HW::Context& context, con
 		}
 	}
 	const bool pixel_active = sh_ctx.GetPs().ps_regs.data_addr != 0;
+    ShaderCompileFeed compile_feed;
 	auto programs = pipeline_cache.GetGraphicsPrograms(
 	    sh_ctx.GetVs(), sh_ctx.GetPs(), context.GetShaderRegisters(),
-	    context, ucfg, target_export_mapping, pixel_active, vertex_info, pixel_info);
+	    context, ucfg, target_export_mapping, pixel_active, vertex_info, pixel_info,compile_feed.Hook());
+    compile_feed.Resume();
 
+    if(prim_type==Prospero::PrimitiveType::kPatch) {
+        PreparedRenderScope serial_patch(false);
+        int64_t offset=first_vertex;
+        if(use_draw_state_offsets) {
+            const auto [v,i]=ResolveDrawOffsets(ucfg.GetIndexOffset(),vertex_info[0]);
+            offset+=v;first_instance=i;
+        }
+        DrawNativeQuadPatches(context,vertex_info,pixel_info,pixel_active,vertex_count,instance_count,
+            offset,first_instance,0,nullptr,indirect_args_addr!=0);
+        return;
+    }
 	const bool mesh_active = vertex_info[0].logical_stage == ShaderType::Mesh;
 	uint64_t vs_hash = vertex_info[0].stage.program ? vertex_info[0].stage.program->shader_hash : 0;
 	uint64_t ps_hash = (pixel_active && pixel_info.stage.program) ? pixel_info.stage.program->shader_hash : 0;
-	PrepareGraphicsImages(vertex_info[0].stage);
-	if (pixel_active) PrepareGraphicsImages(pixel_info.stage);
-	TraceImageProducer(context, ps_hash, pixel_info);
-	if (DumpRtBeforeDraw(context, ps_hash, pixel_info)) EnsureActiveRenderPass(context);
 
 	if (const char* range = KYTY_ENV("KYTY_LOG_DRAWS_FLIP")) {
 		unsigned first = 0, last = 0;
@@ -6829,6 +8589,12 @@ void MetalRenderer::DrawAuto(uint64_t submit_id, const HW::Context& context, con
 	if (s_diag_debug_ps && vs_func != nil && ps_hash != 0 && ps_func == nil) {
 		ps_func = DiagRedPixelFunction();
 	}
+    const auto prepared_pipeline=PrepareNativeDrawPipeline(context,prim_type,vertex_info[0],pixel_info,vs_hash,ps_hash,vs_func,ps_func);
+	PrepareGraphicsImages(vertex_info[0].stage);
+	if (pixel_active) PrepareGraphicsImages(pixel_info.stage);
+    if(pixel_active)ProbePackedLightLists(pixel_info.stage,context.GetRenderTarget(0).base.addr);
+	TraceImageProducer(context, ps_hash, pixel_info);
+	if (DumpRtBeforeDraw(context, ps_hash, pixel_info)) EnsureActiveRenderPass(context);
 	if (pending_indirect.multi && MultiDrawHasPreparedArguments(pending_indirect) &&
 	    !PrepareMultiDrawArguments(pending_indirect, vs_hash)) return;
 	TraceDrawOp(vertex_info[0], context.GetRenderTarget(0).base.addr, vs_hash);
@@ -6868,32 +8634,13 @@ void MetalRenderer::DrawAuto(uint64_t submit_id, const HW::Context& context, con
 		}
 		if (!draw_args) { MslDrawStatDropped(2); return; }
 	}
-	if (msl_draw_ok) {
-		MetalRenderPipelineKey pipe_key {};
-		pipe_key.primitive_type = static_cast<uint32_t>(prim_type);
-		if (mesh_active) pipe_key.mesh_threads = MeshThreadCount(vertex_info[0].mesh);
-		pipe_key.vs_hash = vs_hash;
-		pipe_key.fs_hash = ps_hash;
-	TracePsRt(context.GetRenderTarget(0).base.addr, ps_hash);
-		ConfigureNativeColorTargets(pipe_key, context, pixel_info);
-		const auto& rt0 = context.GetRenderTarget(0);
-		const auto& dt = context.GetDepthRenderTarget();
-		if (dt.z_read_base_addr != 0 && dt.z_info.format != Prospero::DepthFormat::kInvalid) {
-			pipe_key.depth_format = MetalFormatFromDepthFormat(dt.z_info.format, false);
-			if (GuestPassHasStencil(context)) pipe_key.stencil_format = MTLPixelFormatStencil8;
-		}
-
-		MaskUnwrittenColorAttachments(pipe_key, FragmentColorExportMask(pixel_info));
-		id<MTLRenderPipelineState> pstate = MetalPipelineManager::Instance().GetOrCreateRenderPipeline(
-		    pipe_key, vs_func, ps_func);
-		if (pstate == nil) {
-			MslDrawStatDropped(2);
-			return;
-		}
-		if (pstate != nil) {
-			MetalDrawExecutor::Instance().SetRenderPipeline(pstate);
-		}
-	}
+    if(!prepared_pipeline) {
+        MslDrawStatDropped(2);
+        return;
+    }
+    if(!mesh_active && !PassTraceActive())ProfileTargetDraw(context.GetRenderTarget(0).base.addr,ps_hash);
+    PreparedRenderScope prepared_scope(PrepareRenderEligible(vertex_info[0],pixel_info,pixel_active,prim_type,indirect_args_addr!=0||pending_indirect.multi));
+    MetalDrawExecutor::Instance().SetRenderPipeline(prepared_pipeline);
 
 	NoteStencilUse(context, vs_hash, ps_hash);
 	const bool draw_has_stencil = GuestPassHasStencil(context);
@@ -6975,6 +8722,11 @@ void MetalRenderer::DrawAuto(uint64_t submit_id, const HW::Context& context, con
 	if (mesh_active) {
 		if (indirect_args_addr != 0) {
 			EXIT("Metal mesh draw: indirect draw arguments are unsupported\n");
+		}
+		if (use_draw_state_offsets) {
+			const auto [vertex_offset, instance_offset] = ResolveDrawOffsets(ucfg.GetIndexOffset(), vertex_info[0]);
+			first_vertex += static_cast<uint32_t>(vertex_offset);
+			first_instance = instance_offset;
 		}
 		DrawMesh(vertex_info[0], pixel_info, pixel_active, vertex_count, std::max(instance_count, 1u),
 		         first_vertex, first_instance, 0, 0);
@@ -7102,14 +8854,295 @@ void MetalRenderer::DispatchDirect(uint64_t submit_id, const HW::Context& contex
 	DispatchCompute(submit_id, context, sh_ctx, pipeline_cache, thread_group_x, thread_group_y, thread_group_z, mode, 0);
 }
 
+// Each entry refers to the actual argument-buffer image view, not a new
+// lookup of the guest address after the dispatch.
+struct AtmosWriterBinding {
+    uint32_t slot=0;
+    uint64_t address=0;
+    ShaderTextureResource descriptor{};
+    id<MTLTexture> image=nil;
+    bool storage=false,written=false;
+    const char* via="direct";
+};
+
+// Actual descriptor route, including constant resources and fallback slots,
+// and a GPU sample of the cube immediately after the exact producer.
+static void TraceSkyWriter(const ShaderStageRuntime& stage,const std::vector<AtmosWriterBinding>& bindings,
+    uint32_t gx,uint32_t gy,uint32_t gz,uint32_t tx,uint32_t ty,uint32_t tz,bool indirect) {
+    static const bool enabled=KYTY_ENV("KYTY_SKY_WRITER_TRACE")!=nullptr;
+    if(!enabled||!stage||stage.program->guest_hash!=0xc8c40d1cbaf23dd8ull||
+       !PrefixCompletionEnabled()||PassTraceActive()||PassTimerEnabled())return;
+    const uint64_t flip=TraceWindow::g_flip.load(std::memory_order_relaxed);
+    const uint64_t native=stage.program->shader_hash;
+    static std::set<std::tuple<uint64_t,uint64_t,uint64_t>> seen;
+    static unsigned captures=0;
+    for(const auto& out:bindings) {
+        if(!out.written||!out.storage||out.slot!=17||!out.image||
+           out.image.textureType!=MTLTextureType2DArray||out.image.arrayLength!=6||
+           !AtmosProbeFormat(out.image.pixelFormat))continue;
+        if(captures>=24||!seen.insert({flip/500,native,out.address}).second)continue;
+        auto& ctx=MetalContext::Instance();auto& exec=MetalDrawExecutor::Instance();
+        static auto pipeline=MakeSkyWriterProbePipeline(ctx.GetDevice());
+        auto samples=[ctx.GetDevice() newBufferWithLength:SkyCubeSampleCount*sizeof(AtmosVoxel) options:MTLResourceStorageModeShared];
+        if(!pipeline||!samples||!exec.BeginComputePass())continue;
+        auto cb=ctx.GetCurrentCommandBuffer();auto enc=ctx.GetActiveComputeEncoder();
+        if(!EncodeSkyWriterProbe(enc,pipeline,out.image,samples)){exec.EndComputePass();continue;}
+        enc.label=@"Sky cube writer sample";KytyFaultOpSet("sky_cube_writer_sample");
+        const unsigned capture_id=++captures;
+        const uint64_t address=out.address;
+        std::fprintf(stderr,"[SkyWriter] id=%u flip=%llu native=%016llx addr=%llx groups=%ux%ux%u local=%ux%ux%u indirect=%u\n",
+            capture_id,(unsigned long long)flip,(unsigned long long)native,(unsigned long long)address,gx,gy,gz,tx,ty,tz,unsigned(indirect));
+        for(const auto& b:bindings) {
+            auto im=b.image;const auto& d=b.descriptor;
+            const auto dim=b.slot<stage.program->info.images.size()?unsigned(stage.program->info.images[b.slot].dimension):0u;
+            std::fprintf(stderr,"[SkyWriterBind] id=%u slot=%u declared_dim=%u addr=%llx guest=%ux%ux%u type=%u fmt=%u tile=%u swz=%03x levels=%u..%u route=%s storage=%u written=%u host=%lux%lux%lu type=%lu fmt=%lu layers=%lu mips=%lu obj=%p parent=%p\n",
+                capture_id,b.slot,dim,(unsigned long long)b.address,d.Width5()+1u,d.Height5()+1u,unsigned(d.Depth())+1u,
+                unsigned(d.Type()),unsigned(d.Format()),unsigned(d.TileMode()),d.DstSelXYZW(),unsigned(d.BaseLevel()),unsigned(d.LastLevel()),
+                b.via,unsigned(b.storage),unsigned(b.written),(unsigned long)im.width,(unsigned long)im.height,(unsigned long)im.depth,
+                (unsigned long)im.textureType,(unsigned long)im.pixelFormat,(unsigned long)im.arrayLength,(unsigned long)im.mipmapLevelCount,
+                (__bridge void*)im,(__bridge void*)im.parentTexture);
+        }
+        if(stage.resources) {
+            const auto& words=stage.resources->flattened_srt;
+            std::fprintf(stderr,"[SkyWriterSrt] id=%u total=%zu words:",capture_id,words.size());
+            for(size_t i=0;i<std::min<size_t>(words.size(),512);++i)std::fprintf(stderr," %08x",words[i]);
+            std::fputc('\n',stderr);
+        }
+        MetalContext::Instance().RequireHostCompletionForLabelTail();
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done){
+            if(done.status!=MTLCommandBufferStatusCompleted)return;
+            const auto* v=static_cast<const AtmosVoxel*>(samples.contents);
+            for(unsigned face=0;face<6;++face) {
+                const auto stats=AnalyzeAtmosSamples({v+face*SkyFaceSampleCount,SkyFaceSampleCount});
+                const double n=std::max<uint32_t>(1,stats.nonzero);
+                std::fprintf(stderr,"[SkyWriterSample] id=%u flip=%llu addr=%llx face=%u zero=%u nonfinite=%u nonzero=%u mean_nonzero=%.8g/%.8g/%.8g\n",
+                    capture_id,(unsigned long long)flip,(unsigned long long)address,face,stats.zero,stats.nonfinite,stats.nonzero,stats.sum[0]/n,stats.sum[1]/n,stats.sum[2]/n);
+            }
+        }];
+        exec.EndComputePass();
+    }
+}
+
+static void TraceAtmosWriters(const ShaderStageRuntime& stage,const std::vector<AtmosWriterBinding>& bindings,
+    uint32_t gx,uint32_t gy,uint32_t gz,uint32_t tx,uint32_t ty,uint32_t tz,bool indirect) {
+    if(!stage || bindings.empty() || !PrefixCompletionEnabled() || PassTraceActive() || PassTimerEnabled())return;
+    const uint64_t flip=TraceWindow::g_flip.load(std::memory_order_relaxed);
+    static const uint64_t start=KYTY_ENV("KYTY_ATMOS_WRITER_MIN_FLIP")?
+        std::strtoull(KYTY_ENV("KYTY_ATMOS_WRITER_MIN_FLIP"),nullptr,10):1200;
+    if(flip<start)return;
+    const uint64_t epoch=(flip-start)/250;
+    const uint64_t native=stage.program->shader_hash,guest=stage.program->guest_hash;
+    static std::set<std::tuple<uint64_t,uint64_t,uint64_t,uint32_t>> seen;
+    static unsigned capture=0;
+    // The exact integration variant reads slot0 at SRT[0x60]. Capture
+    // the entire bound mip (not the guest backing) after the dispatch;
+    // this input is read-only and does not alias any written binding.
+    static uint64_t last_depth_epoch=UINT64_MAX;
+    static unsigned depth_captures=0;
+    if(native==0xfc3aad6c542c9e76ull && epoch!=last_depth_epoch && depth_captures<24 &&
+       stage.resources && stage.resources->flattened_srt.size()>0x60) {
+        const auto level=stage.resources->flattened_srt[0x60];
+        for(const auto& input:bindings) {
+            if(input.slot!=0 || input.storage || !input.image)continue;
+            bool alias=false;
+            for(const auto& b:bindings)if(b.written && (b.address==input.address||b.image==input.image))alias=true;
+            if(alias)break;
+            AtmosDepthPlan plan{};
+            if(!MakeAtmosDepthPlan(input.image,level,plan)) {
+                std::fprintf(stderr,"[AtmosDepthInput] flip=%llu addr=%llx requested=%u available=%lu format=%lu unavailable=1\n",
+                    (unsigned long long)flip,(unsigned long long)input.address,level,(unsigned long)input.image.mipmapLevelCount,(unsigned long)input.image.pixelFormat);
+                last_depth_epoch=epoch;break;
+            }
+            auto& ctx=MetalContext::Instance();auto& exec=MetalDrawExecutor::Instance();
+            static auto dp=MakeAtmosDepthProbePipeline(ctx.GetDevice());
+            auto out=[ctx.GetDevice() newBufferWithLength:size_t(plan.count)*4 options:MTLResourceStorageModeShared];
+            if(!dp||!out||!exec.BeginComputePass())break;
+            auto cb=ctx.GetCurrentCommandBuffer();auto enc=ctx.GetActiveComputeEncoder();
+            if(!EncodeAtmosDepthProbe(enc,dp,input.image,out,plan)){exec.EndComputePass();break;}
+            enc.label=@"Atmosphere integration depth input";
+            KytyFaultOpSet("atmosphere_depth_input");
+            const auto address=input.address;
+            const auto levels=input.image.mipmapLevelCount;
+            MetalContext::Instance().RequireHostCompletionForLabelTail();
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> done){
+                if(done.status!=MTLCommandBufferStatusCompleted)return;
+                const auto* data=static_cast<const float*>(out.contents);
+                uint32_t zeros=0,bad=0,neg=0,positive=0;
+                float lo=INFINITY,hi=-INFINITY;
+                for(uint32_t i=0;i<plan.count;++i) {
+                    float x=data[i];if(!std::isfinite(x)){++bad;continue;}
+                    lo=std::min(lo,x);hi=std::max(hi,x);
+                    zeros+=x==0;neg+=x<0;positive+=x>0;
+                }
+                std::fprintf(stderr,"[AtmosDepthInput] flip=%llu addr=%llx mip=%u/%lu size=%ux%u zero=%u nonfinite=%u negative=%u positive=%u min=%.8g max=%.8g centerline:",
+                    (unsigned long long)flip,(unsigned long long)address,plan.level,(unsigned long)levels,plan.w,plan.h,
+                    zeros,bad,neg,positive,lo,hi);
+                for(unsigned i=0;i<=8;++i)std::fprintf(stderr," %.8g",data[((plan.h-1)*i/8)*plan.w+plan.w/2]);
+                std::fputc('\n',stderr);
+            }];
+            exec.EndComputePass();last_depth_epoch=epoch;++depth_captures;break;
+        }
+    }
+    // Match known volume dimensions, including intermediate volumes at
+    // different addresses. Trace each actual writer/address/slot/epoch.
+    for(const auto& b:bindings) {
+        if(!b.storage||!b.written||!b.image||b.image.textureType!=MTLTextureType3D||
+           !AtmosProbeFormat(b.image.pixelFormat)||b.image.width!=120||b.image.height!=67||b.image.depth!=128)continue;
+        if(capture>=192 || !seen.insert({epoch,native,b.address,b.slot}).second)continue;
+        auto& ctx=MetalContext::Instance();auto& exec=MetalDrawExecutor::Instance();
+        static auto pipeline=MakeAtmosWriterProbePipeline(ctx.GetDevice());
+        if(!pipeline)return;
+        auto output=[ctx.GetDevice() newBufferWithLength:AtmosSampleCount*sizeof(AtmosVoxel) options:MTLResourceStorageModeShared];
+        if(!output||!exec.BeginComputePass())continue;
+        auto cb=ctx.GetCurrentCommandBuffer();auto enc=ctx.GetActiveComputeEncoder();
+        if(!EncodeAtmosWriterProbe(enc,pipeline,b.image,output)){exec.EndComputePass();continue;}
+        enc.label=@"Atmospheric volume writer sample";
+        KytyFaultOpSet("atmospheric_volume_writer_sample");
+        const unsigned capture_id=++capture;const uint32_t slot=b.slot;const uint64_t address=b.address;
+        std::fprintf(stderr,"[AtmosWriter] id=%u flip=%llu guest=%016llx native=%016llx output_slot=%u addr=%llx groups=%ux%ux%u local=%ux%ux%u indirect=%u\n",
+            capture_id,(unsigned long long)flip,(unsigned long long)guest,(unsigned long long)native,slot,(unsigned long long)address,gx,gy,gz,tx,ty,tz,unsigned(indirect));
+        for(const auto& input:bindings) {
+            const auto& d=input.descriptor;auto im=input.image;
+            std::fprintf(stderr,"[AtmosWriterBind] id=%u slot=%u storage=%u written=%u addr=%llx guest=%ux%ux%u type=%u fmt=%u tile=%u levels=%u..%u swz=%03x host=%lux%lux%lu type=%lu fmt=%lu mips=%lu obj=%p\n",
+                capture_id,input.slot,unsigned(input.storage),unsigned(input.written),(unsigned long long)input.address,
+                d.Width5()+1u,d.Height5()+1u,unsigned(d.Depth())+1u,unsigned(d.Type()),unsigned(d.Format()),unsigned(d.TileMode()),
+                unsigned(d.BaseLevel()),unsigned(d.LastLevel()),d.DstSelXYZW(),
+                (unsigned long)im.width,(unsigned long)im.height,(unsigned long)im.depth,(unsigned long)im.textureType,(unsigned long)im.pixelFormat,(unsigned long)im.mipmapLevelCount,(__bridge void*)im);
+        }
+        if(stage.resources) {
+            const auto& words=stage.resources->flattened_srt;
+            std::fprintf(stderr,"[AtmosWriterSrt] id=%u words:",capture_id);
+            for(size_t i=0;i<std::min<size_t>(words.size(),128);++i)std::fprintf(stderr," %08x",words[i]);
+            std::fputc('\n',stderr);
+        }
+        MetalContext::Instance().RequireHostCompletionForLabelTail();
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+            if(completed.status!=MTLCommandBufferStatusCompleted){std::fprintf(stderr,"[AtmosWriterSample] id=%u failed status=%lu\n",capture_id,(unsigned long)completed.status);return;}
+            const auto* v=static_cast<const AtmosVoxel*>(output.contents);
+            const auto stats=AnalyzeAtmosSamples({v,AtmosSampleCount});
+            if(guest==0x0f661021226a1915ull) {
+                const auto integration=AnalyzeIntegratedAtmos({v,AtmosSampleCount});
+                const auto n=std::max<uint32_t>(1,integration.valid);
+                std::fprintf(stderr,"[AtmosIntegrated] id=%u flip=%llu slot=%u markers=%u valid=%u nonfinite=%u mean=%.8g/%.8g/%.8g\n",
+                    capture_id,(unsigned long long)flip,slot,integration.markers,integration.valid,integration.nonfinite,
+                    integration.sum[0]/n,integration.sum[1]/n,integration.sum[2]/n);
+            }
+            const double denom=std::max<uint32_t>(1,stats.nonzero);
+            std::fprintf(stderr,"[AtmosWriterSample] id=%u flip=%llu native=%016llx addr=%llx zero=%u nonfinite=%u nonzero=%u mean_nonzero=%.8g/%.8g/%.8g\n",
+                capture_id,(unsigned long long)flip,(unsigned long long)native,(unsigned long long)address,
+                stats.zero,stats.nonfinite,stats.nonzero,stats.sum[0]/denom,stats.sum[1]/denom,stats.sum[2]/denom);
+        }];
+        // End the diagnostic encoder. Normal ordered queue submission
+        // will deliver the callback. The sample buffer retains values
+        // from this point in the queue, not from a later frame.
+        exec.EndComputePass();
+    }
+}
+
+// Concurrent dispatch is allowed only when ALL GPU-visible guest
+// accesses are represented by canonical, contiguous physical buffer
+// intervals. Bind the very allocations used for the proof. Images,
+// unknown addresses, GDS, atomics, device LDS, indirect dispatch, DMA
+// and all other unproved cases keep the old ordered encoder.
+struct PreparedComputeRanges {
+    std::array<MetalBufferAllocation,64> allocations{};
+    std::array<ComputeAccessRange,64> accesses{};
+    size_t count=0;
+};
+static bool PrepareComputeRanges(const ShaderStageRuntime& st,PreparedComputeRanges& out) {
+    if(!st || !st.program->native_msl || st.program->stage!=ShaderType::Compute ||
+       st.program->has_address_writes || st.program->info.uses_dma ||
+       st.program->scratch_dwords || st.program->metal_device_lds_dwords ||
+       !st.program->info.images.empty() || !st.program->info.samplers.empty())return false;
+    using Kind=ShaderRecompiler::IR::DescriptorBindingKind;
+    for(const auto& b:st.program->bindings.descriptors)
+        if(b.kind!=Kind::Buffers && b.kind!=Kind::FlattenedSrt)return false;
+    const auto& buffers=st.resources->buffers;
+    if(buffers.empty() || buffers.size()>64 || buffers.size()!=st.program->info.buffers.size())return false;
+    uint64_t alias=0,capacity=0;
+    if(!LibKernel::Memory::GetGuestBackingAlias(&alias,&capacity) || !alias)return false;
+    for(size_t i=0;i<buffers.size();++i){
+        const auto& resource=st.program->info.buffers[i];
+        const auto& d=buffers[i];
+        if(d.dword_count!=4 || resource.atomic ||
+           resource.image_alias!=ShaderRecompiler::IR::BufferResource::NoImageAlias ||
+           (!resource.read && !resource.written))return false;
+        const uint64_t addr=(uint64_t(d.dwords[1]&0xffffu)<<32)|d.dwords[0];
+        const uint64_t bytes=VsharpBytes(d.dwords);
+        if(!addr || !bytes || bytes>UINT64_MAX-addr)return false;
+        auto allocation=MetalBufferManager::Instance().GetBufferForGuestRange(addr,bytes);
+        if(!allocation.IsValid() || !allocation.gpu_addr || allocation.offset>allocation.buffer.length ||
+           bytes>allocation.buffer.length-allocation.offset || !allocation.buffer.contents)return false;
+        const uint64_t host=reinterpret_cast<uint64_t>(allocation.buffer.contents);
+        if(host>UINT64_MAX-allocation.offset)return false;
+        const uint64_t mapped=host+allocation.offset;
+        uint64_t physical=0;
+        if(mapped<alias || !LibKernel::Memory::TryGetGuestBackingOffset(addr,bytes,&physical) ||
+           physical!=mapped-alias || physical>capacity || bytes>capacity-physical)return false;
+        out.allocations[i]=allocation;
+        out.accesses[i]={physical,physical+bytes,resource.written,reinterpret_cast<uintptr_t>((__bridge void*)allocation.buffer)};
+    }
+    out.count=buffers.size();
+    return true;
+}
+// Unlike descriptor-only lookahead, this path constructs the actual
+// native argument table after normal owner-side materialization. Only
+// explicitly supported shader ABI resources enter a concurrent packet.
+static bool NativePacketEligible(const ShaderStageRuntime& st){
+    static const bool enabled=[] {const char* v=KYTY_ENV("KYTY_METAL_NATIVE_PACKET_GRAPH");return v&&v[0]=='1';}();
+    if(!enabled || !st || !st.program->native_msl || st.program->stage!=ShaderType::Compute ||
+       st.program->has_address_writes || st.program->info.uses_dma ||
+       st.program->scratch_dwords || st.program->metal_device_lds_dwords ||
+       st.resources->buffers.size()>64 || st.resources->images.size()>64 ||
+       st.resources->buffers.size()!=st.program->info.buffers.size() ||
+       st.resources->images.size()!=st.program->info.images.size())return false;
+    using Kind=ShaderRecompiler::IR::DescriptorBindingKind;
+    for(const auto& b:st.program->bindings.descriptors){
+        if(b.kind==Kind::Buffers || b.kind==Kind::FlattenedSrt || b.kind==Kind::Samplers ||
+           ShaderRecompiler::IR::ImageBindingResourceClass(b.kind)!=ShaderRecompiler::IR::ImageResourceClass::None)continue;
+        return false;
+    }
+    for(const auto& b:st.program->info.buffers)
+        if(b.atomic || b.image_alias!=ShaderRecompiler::IR::BufferResource::NoImageAlias)return false;
+    for(const auto& i:st.program->info.images)if(i.atomic)return false;
+    // Existing explicit capture/diagnostic paths own their encoders.
+    static const bool debug=KYTY_ENV("KYTY_MTL_FAULT_INFO") || KYTY_ENV("KYTY_MTL_SYNC_EACH") ||
+        KYTY_ENV("KYTY_MTL_SPLIT_OPS") || KYTY_ENV("KYTY_SYNC_ENCODERS") ||
+        KYTY_ENV("KYTY_CS_PROBE") || KYTY_ENV("KYTY_MSL_NAN_TRACE") ||
+        KYTY_ENV("KYTY_CS_READBACK") || KYTY_ENV("KYTY_PROBE_SKIN_UPLOAD") ||
+        KYTY_ENV("KYTY_DUMP_CS_INPUTS") || KYTY_ENV("KYTY_DUMP_CS_IMGS") ||
+        KYTY_ENV("KYTY_LOG_COMPOSITE_IN") || KYTY_ENV("KYTY_DUMP_VOLUME_PROFILE");
+    return !debug && !PassTraceActive() && !PassTimerEnabled() && !EncoderFencesEnabled();
+}
+static void PrepareComputeBufferRanges(const ShaderStageRuntime& st) {
+    if(!ParallelGuestResourcesEnabled() || !st || !st.program->native_msl)return;
+    std::array<MetalBufferManager::GuestRange,64> ranges{};
+    size_t count=0;
+    for(size_t i=0;i<st.resources->buffers.size() && i<64;++i){
+        const auto& d=st.resources->buffers[i].dwords;
+        const uint64_t addr=(uint64_t(d[1]&0xffffu)<<32)|d[0];
+        const size_t size=VsharpBytes(d);
+        if(addr)ranges[count++]={addr,size?size:4096};
+    }
+    MetalBufferManager::Instance().PrepareStableRanges({ranges.data(),count});
+}
+
 void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& context, const HW::Shader& sh_ctx,
                                     PipelineCache& pipeline_cache, uint32_t thread_group_x,
                                     uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
-                                    uint64_t indirect_args_addr) {
+                                    uint64_t indirect_args_addr,uint32_t original_z_count,uint32_t fixed_z) {
 	AllocProbe alloc_probe(2);
-	CountDispatchStat(1);
+    if(!original_z_count) CountDispatchStat(1);
 	// Resources reached only through GPU pointers in arg_ptrs: made resident on the compute encoder below.
 	std::vector<id<MTLResource>> cs_residency;
+    static const bool atmosphere_trace=KYTY_ENV("KYTY_ATMOS_WRITER_TRACE")!=nullptr;
+    std::vector<AtmosWriterBinding> atmosphere_bindings;
+	static const uint64_t volume_address = KYTY_ENV("KYTY_DUMP_VOLUME_PROFILE") ?
+	    std::strtoull(KYTY_ENV("KYTY_DUMP_VOLUME_PROFILE"), nullptr, 16) : 0;
+	static const uint64_t volume_flip = KYTY_ENV("KYTY_DUMP_RT_MIN_FLIP") ?
+	    std::strtoull(KYTY_ENV("KYTY_DUMP_RT_MIN_FLIP"), nullptr, 10) : 0;
+	static std::unordered_set<uint64_t> profiled_volume_writers;
+	id<MTLTexture> volume_output = nil;
 	s_trace_submit_id = submit_id;
 	(void)mode;
 	if (!m_active || sh_ctx.GetCs().cs_regs.data_addr == 0) return;
@@ -7122,8 +9155,22 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 	std::lock_guard lock(m_mutex);
 
 	ShaderComputeInputInfo compute_info {};
+    const uint32_t logical_z=original_z_count?original_z_count:thread_group_z;
+    ShaderCompileFeed compute_feed;
 	auto compute_program = pipeline_cache.GetComputeProgram(
-	    sh_ctx.GetCs(), context.GetShaderRegisters(), compute_info);
+	    sh_ctx.GetCs(), context.GetShaderRegisters(), compute_info,indirect_args_addr?0u:logical_z,fixed_z,compute_feed.Hook());
+    compute_feed.Resume();
+    if(compute_info.fixed_group_z!=UINT32_MAX && fixed_z==UINT32_MAX && thread_group_z>1u) {
+        // Preflight translated slab zero; each actual dispatch uses its own
+        // specialized resource plan and the ORIGINAL guest Z coordinate.
+        // Host group X/Y and local lane geometry stay unchanged.
+        EXIT_IF(indirect_args_addr!=0 || thread_group_z>64u);
+        for(uint32_t z=0;z<thread_group_z;++z)
+            DispatchCompute(submit_id,context,sh_ctx,pipeline_cache,thread_group_x,thread_group_y,1,mode,0,logical_z,z);
+        return;
+    }
+    if(compute_info.fixed_group_z!=UINT32_MAX)
+        EXIT_IF(thread_group_z!=1 || indirect_args_addr!=0);
 
 	id<MTLComputePipelineState> pstate = nil;
 	uint64_t cs_hash = compute_info.stage.program ? compute_info.stage.program->shader_hash : 0;
@@ -7138,7 +9185,7 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 	struct PassForce {
 		explicit PassForce(bool on) { s_pass_force = on; }
 		~PassForce() { s_pass_force = false; }
-	} pass_force(PassTraceForcedKernel(cs_hash));
+	} pass_force(PassTraceForcedKernel(cs_hash, compute_info.stage.program ? compute_info.stage.program->guest_hash : 0));
 	if (s_pass_force && compute_info.stage.resources) {
 		const auto& bufs = compute_info.stage.resources->buffers;
 		for (size_t b = 0; b < bufs.size() && b < 4; ++b) {
@@ -7281,11 +9328,52 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 			             thread_group_x, thread_group_y, thread_group_z, imgs.c_str());
 		}
 	}
+	uint32_t tg_w = compute_info.threads_num[0] > 0 ? compute_info.threads_num[0] : 64;
+	uint32_t tg_h = compute_info.threads_num[1] > 0 ? compute_info.threads_num[1] : 1;
+	uint32_t tg_d = compute_info.threads_num[2] > 0 ? compute_info.threads_num[2] : 1;
+	// A pair-packed wave64 kernel (MslEmitter.h, Wave64Pair) carries two guest lanes per host thread: half as many host threads per
+	// group, in one dimension. The group count is the guest's.
+	uint32_t host_w = tg_w, host_h = tg_h, host_d = tg_d;
+	if (compute_info.stage.program != nullptr) {
+		ShaderStageInputInfo pair_info;
+		pair_info.compute = &compute_info;
+		const bool dispatch_pair = ShaderRecompiler::Msl::Wave64Pair(compute_info.stage.program->stage, compute_info.stage.program->wave_size, pair_info, compute_info.stage.program->shader_hash);
+		bool       compiled_pair = false;
+		uint32_t   compiled_threads = 0;
+		const bool known = ShaderRecompiler::Msl::Wave64PairCompiled(compute_info.stage.program->shader_hash, &compiled_pair, &compiled_threads);
+		static std::atomic<uint32_t> s_pair_mismatch {0};
+		if (known && (compiled_pair != dispatch_pair || (compiled_pair && compiled_threads != tg_w * tg_h * tg_d)) && s_pair_mismatch.fetch_add(1) < 20) {
+			std::fprintf(stderr, "[PairMismatch] cs=0x%016llx compiled pair=%d threads=%u, dispatch pair=%d threads=%ux%ux%u\n",
+			             static_cast<unsigned long long>(compute_info.stage.program->shader_hash), compiled_pair ? 1 : 0, compiled_threads,
+			             dispatch_pair ? 1 : 0, tg_w, tg_h, tg_d);
+		}
+		// The kernel that runs is the one compiled: size the group by what it was built for.
+		if (known ? compiled_pair : dispatch_pair) {
+			host_w = (known ? compiled_threads : tg_w * tg_h * tg_d) / 2u;
+			host_h = 1u;
+			host_d = 1u;
+		}
+	}
 	if (cs_hash != 0) {
 		id<MTLFunction> cs_func = MetalShaderManager::Instance().GetFunction(cs_hash);
 		if (cs_func) {
-			pstate = MetalPipelineManager::Instance().GetOrCreateComputePipeline(
-			    cs_hash, cs_func);
+            ShaderCompileFeed compute_pso_feed;
+            static const bool sized_compute=[]{
+                const char* v=KYTY_ENV("KYTY_METAL_SIZED_COMPUTE_PSO");
+                return v && v[0]=='1';
+            }();
+            static const uint64_t sized_guest_hash=KYTY_ENV("KYTY_METAL_SIZED_COMPUTE_PSO_HASH")
+                ? std::strtoull(KYTY_ENV("KYTY_METAL_SIZED_COMPUTE_PSO_HASH"),nullptr,0):0;
+            const uint64_t host_threads=uint64_t(host_w)*host_h*host_d;
+            if(sized_compute && compute_info.stage.program && compute_info.stage.program->native_msl &&
+                (!sized_guest_hash || sized_guest_hash==compute_info.stage.program->guest_hash) &&
+                host_threads>0 && host_threads<=1024) {
+                pstate=MetalPipelineManager::Instance().GetOrCreateSizedComputePipeline(
+                    cs_hash,cs_func,uint32_t(host_threads),compute_pso_feed.Hook());
+            }
+            if(!pstate)pstate=MetalPipelineManager::Instance().GetOrCreateComputePipeline(
+                cs_hash,cs_func,false,compute_pso_feed.Hook());
+            compute_pso_feed.Resume();
 		}
 		if (pstate == nil) {
 			std::lock_guard<std::mutex> cl(s_cs_skip_mutex);
@@ -7301,6 +9389,14 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 				const auto& sprog = *compute_info.stage.program;
 				std::fprintf(stderr, "[SKIPPED CS] hash=0x%016llx writes:", (unsigned long long)cs_hash);
 				if (compute_info.stage.resources) {
+                    const auto& buffers = compute_info.stage.resources->buffers;
+                    for (size_t i=0;i<buffers.size() && i<sprog.info.buffers.size();++i) {
+                        if (!sprog.info.buffers[i].written) continue;
+                        ShaderBufferResource desc {};
+                        for (size_t w=0;w<4;++w) desc.fields[w]=buffers[i].dwords[w];
+                        std::fprintf(stderr," buf%zu@0x%llx(%llu bytes)",i,
+                            (unsigned long long)desc.Base48(),(unsigned long long)desc.GetSize());
+                    }
 					for (const auto& b: sprog.bindings.descriptors) {
 						if (static_cast<uint32_t>(b.kind) < static_cast<uint32_t>(ShaderRecompiler::IR::FirstStorageImageBinding)) continue;
 						for (uint32_t res: b.resources) {
@@ -7324,10 +9420,16 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 		}
 	}
 
-	if (pstate == nil) { CountDispatchStat(3); return; }
-	uint32_t tg_w = compute_info.threads_num[0] > 0 ? compute_info.threads_num[0] : 64;
-	uint32_t tg_h = compute_info.threads_num[1] > 0 ? compute_info.threads_num[1] : 1;
-	uint32_t tg_d = compute_info.threads_num[2] > 0 ? compute_info.threads_num[2] : 1;
+    static const bool strict_compute = [] {
+        const char* value = KYTY_ENV("KYTY_STRICT_COMPUTE");
+        return value && value[0]=='1';
+    }();
+    if (pstate == nil) {
+        CountDispatchStat(3);
+        if(strict_compute) EXIT("strict compute: missing pipeline for shader 0x%016llx (guest 0x%016llx)\n",
+            (unsigned long long)cs_hash,(unsigned long long)(compute_info.stage.program?compute_info.stage.program->guest_hash:0));
+        return;
+    }
 	// COMPUTE_DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS: the dispatch dimensions are thread counts, not group counts
 	// (the game's memory fill/copy kernels dispatch one thread per dword). The hardware launches ceil(threads / group size)
 	// groups; taking the counts as groups would run group-size times too many threads per dimension.
@@ -7415,6 +9517,7 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 				             (unsigned long long)cs_hash, lds_dwords * 4u, groups[0], groups[1], groups[2],
 				             (unsigned long long)limit);
 				CountDispatchStat(4);
+                if(strict_compute) EXIT("strict compute: device LDS exceeds backing budget\n");
 				return;
 			}
 			bytes *= dim;
@@ -7424,6 +9527,7 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 			std::fprintf(stderr, "[MetalLDS] cs=%016llx failed to allocate %llu bytes\n",
 			             (unsigned long long)cs_hash, (unsigned long long)bytes);
 			CountDispatchStat(4);
+            if(strict_compute) EXIT("strict compute: device LDS allocation failed\n");
 			return;
 		}
 		static std::unordered_set<uint64_t> reported;
@@ -7432,10 +9536,39 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 			             (unsigned long long)cs_hash, lds_dwords * 4u, (unsigned long)device.maxThreadgroupMemoryLength);
 		}
 	}
-	const bool compute_pass_ok = MetalDrawExecutor::Instance().BeginComputePass();
-	if (!compute_pass_ok) CountDispatchStat(4);
+    PrepareComputeBufferRanges(compute_info.stage);
+    static const bool dependencies_enabled=[] {const char* v=KYTY_ENV("KYTY_METAL_COMPUTE_DEPENDENCIES");return v&&v[0]=='1';}();
+    PreparedComputeRanges prepared_ranges;
+    const bool dependencies_ok=dependencies_enabled && !indirect_args && !device_lds &&
+        fixed_z==UINT32_MAX && !word_trace.id && !atmosphere_trace && !PassTraceActive() && !PassTimerEnabled() &&
+        !KYTY_ENV("KYTY_CS_PROBE") && !KYTY_ENV("KYTY_MSL_NAN_TRACE") &&
+        !KYTY_ENV("KYTY_CS_READBACK") && !KYTY_ENV("KYTY_PROBE_SKIN_UPLOAD") &&
+        PrepareComputeRanges(compute_info.stage,prepared_ranges);
+    auto& compute_executor=MetalDrawExecutor::Instance();
+    const bool packet_mode=!dependencies_enabled && !indirect_args && !device_lds && pstate &&
+        fixed_z==UINT32_MAX && !word_trace.id && !atmosphere_trace &&
+        NativePacketEligible(compute_info.stage);
+    NativeComputePacket native_packet;
+    if(packet_mode){native_packet.pipeline=pstate;compute_executor.PrepareNativePacket();}
+    const bool compute_pass_ok = packet_mode || (dependencies_enabled
+        ? compute_executor.BeginGuestComputePass(dependencies_ok
+            ? std::span<const ComputeAccessRange>(prepared_ranges.accesses.data(),prepared_ranges.count)
+            : std::span<const ComputeAccessRange>{})
+        : compute_executor.BeginComputePass());
+    const auto bind_bytes=[&](const void* data,size_t bytes,uint32_t index){
+        if(packet_mode)native_packet.Bytes(data,bytes,index);
+        else compute_executor.SetComputeBytes(data,bytes,index);
+    };
+    const auto bind_resource=[&](id<MTLResource> resource,MTLResourceUsage usage){
+        if(packet_mode)native_packet.Use(resource,usage);
+        else compute_executor.UseResource(resource,usage);
+    };
+    if (!compute_pass_ok) {
+        CountDispatchStat(4);
+        if(strict_compute) EXIT("strict compute: failed to begin encoder for shader 0x%016llx\n",(unsigned long long)cs_hash);
+    }
 	if (compute_pass_ok) {
-		if (pstate) {
+		if (pstate && !packet_mode) {
 			MetalDrawExecutor::Instance().SetComputePipeline(pstate);
 		}
 		if (device_lds != nil) {
@@ -7449,7 +9582,7 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 
 		// 1. Push constants / user data registers (buffer 1)
 		ShaderRecompiler::IR::PushData push_data {};
-		if (compute_info.stage.program && compute_info.stage.resources) {
+		if (!BindNativeUserData(compute_info.stage, push_data) && compute_info.stage.program && compute_info.stage.resources) {
 			const auto& prog = *compute_info.stage.program;
 			const auto& snap = *compute_info.stage.resources;
 			for (size_t i = 0; i < prog.bindings.user_data_registers.size(); ++i) {
@@ -7467,10 +9600,11 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 				}
 			}
 		}
-		MetalDrawExecutor::Instance().SetComputeBytes(&push_data, sizeof(push_data), 1);
+		bind_bytes(&push_data,sizeof(push_data),1);
 
 		// 2. Buffer 25: spvBufferSizeConstants (real sizes, so bounds checks work)
-		uint32_t sizes[64];
+		uint32_t sizes[ShaderRecompiler::Msl::StageMetadataWords];
+		FillSamplerComparisons(compute_info.stage, sizes + ShaderRecompiler::Msl::SamplerCompareBase);
 		for (size_t i = 0; i < 64; ++i) {
 			sizes[i] = 65536;
 		}
@@ -7496,7 +9630,7 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 				}
 			}
 		}
-		MetalDrawExecutor::Instance().SetComputeBytes(sizes, sizeof(sizes), 25);
+		bind_bytes(sizes,sizeof(sizes),25);
 
 		// 3. Buffer 0: argument buffer with Metal GPU addresses.
 		uint64_t arg_ptrs[256] = {0};
@@ -7560,8 +9694,10 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 					             (unsigned long long)buffer_program.shader_hash, (unsigned long long)Libs::Graphics::TraceWindow::g_flip.load(), b,
 					             (unsigned long long)addr, size, buffer_program.info.buffers[b].read ? 1 : 0);
 				}
-				auto alloc = MetalBufferManager::Instance().GetBufferForGuestRange(
-				    addr, size != 0 ? size : 4096);
+                auto alloc=dependencies_ok && b<prepared_ranges.count
+                    ? prepared_ranges.allocations[b]
+                    : MetalBufferManager::Instance().GetBufferForGuestRange(addr,size!=0?size:4096);
+                const auto original_gpu=alloc.gpu_addr;
 				bool lighting_snapshot = false;
 				if (alloc.gpu_addr != 0 && compute_info.stage.program && b < compute_info.stage.program->info.buffers.size() &&
 				    !compute_info.stage.program->info.buffers[b].written) {
@@ -7593,7 +9729,7 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 					const bool skin_upload = (s_skin_snapshot && cs_hash == 0x0cf7218b746c22e4ull && b == 1) || s_staging_snapshot;
 					const uint64_t live_gpu = alloc.gpu_addr;
 					alloc = SnapshotBytes(alloc, addr, size != 0 ? size : 4096, skin_upload);
-					if (SnapshotGt7LightingConstants(cs_hash, b, size, compute_info.stage.program->info.buffers[b])) {
+					if (SnapshotGt7LightingConstants(compute_info.stage.program->guest_hash, b, size, compute_info.stage.program->info.buffers[b])) {
 						if (auto copy = MetalBufferManager::Instance().SnapshotReadOnly(alloc, size); copy.IsValid()) {
 							alloc = copy;
 							lighting_snapshot = true;
@@ -7616,8 +9752,27 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 					cs_residency.push_back(alloc.buffer);
 					// The shader's bounds check uses sizes[b]; it must not exceed the bytes the Metal
 					// allocation actually covers from this offset, or an in-shader access faults on the GPU.
-					const size_t avail = static_cast<size_t>([alloc.buffer length]) - alloc.offset;
+					size_t avail = static_cast<size_t>([alloc.buffer length]) - alloc.offset;
+                    if(CanonicalGuestBackingEnabled())avail=std::min<size_t>(avail,alloc.size);
 					sizes[b] = static_cast<uint32_t>(std::min<size_t>(sizes[b], avail));
+                    if(packet_mode && sizes[b]){
+                        const bool written=buffer_program.info.buffers[b].written;
+                        ResourceAccess access{};
+                        if(!written && original_gpu && alloc.gpu_addr!=original_gpu && sizes[b]<=alloc.size){
+                            // SnapshotBytes and the explicit lighting snapshot
+                            // return an owner-allocated dynamic ring slice.
+                            access=OwnedBufferAccess(alloc.buffer,alloc.offset,sizes[b],false);
+                        }else{
+                            access=PhysicalBufferAccess(alloc.buffer,alloc.offset,sizes[b],written);
+                            uint64_t physical=0;
+                            if(!access.Valid() || !LibKernel::Memory::TryGetGuestBackingOffset(addr,sizes[b],&physical) ||
+                               physical!=access.begin)access={};
+                        }
+                        native_packet.Access(access);
+                    }
+                    if(b<buffer_program.info.buffers.size() && buffer_program.info.buffers[b].written) {
+                        RecordPm4WriteCandidate(addr,sizes[b],buffer_program.guest_hash,cs_hash,submit_id,static_cast<uint32_t>(b));
+                    }
 				}
 				if (word_trace.id != 0 && b == word_trace.slot) {
 					uint32_t words[4] {};
@@ -7664,7 +9819,7 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 				}
 			}
 			// Re-upload sizes: the loop above clamps them to the real allocation extents.
-			MetalDrawExecutor::Instance().SetComputeBytes(sizes, sizeof(sizes), 25);
+			bind_bytes(sizes,sizeof(sizes),25);
 			if (!snap.flattened_srt.empty()) {
 				const size_t bytes  = snap.flattened_srt.size() * sizeof(uint32_t);
 				const size_t padded = bytes + 1024;
@@ -7675,7 +9830,8 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 					arg_ptrs[53] = alloc.gpu_addr;
 					// Native MSL declares the SRT pointer at kMslSrtBinding (160), the SPIR-V ABI at 53.
 					arg_ptrs[160] = alloc.gpu_addr;
-					MetalDrawExecutor::Instance().UseResource(alloc.buffer, MTLResourceUsageRead);
+					bind_resource(alloc.buffer,MTLResourceUsageRead);
+                    if(packet_mode)native_packet.Access(OwnedBufferAccess(alloc.buffer,alloc.offset,padded,false));
 				}
 			}
 		}
@@ -7711,9 +9867,24 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 					for (size_t f = 0; f < 8; ++f) {
 						tex.fields[f] = desc.dwords[f];
 					}
+                    if(!storage && cprog.native_msl && res<cprog.info.images.size()) {
+                        if(auto unit=ConstantSampledVolume(&cprog.info.images[res],tex)) {
+                            if(64u+res<std::size(arg_ptrs))arg_ptrs[64u+res]=[unit gpuResourceID]._impl;
+                            cs_residency.push_back(unit);
+                            if(atmosphere_trace && atmosphere_bindings.size()<64)
+                                atmosphere_bindings.push_back({res,tex.Base40(),tex,unit,false,false,"constant-volume"});
+                            static std::set<std::pair<uint64_t,uint32_t>> seen;
+                            if(seen.size()<64 && seen.insert({cprog.shader_hash,res}).second)
+                                std::fprintf(stderr,"[TypedVolume] native=%016llx slot=%u addr=%llx constant=1 swz=%03x host_type=%lu\n",
+                                    (unsigned long long)cprog.shader_hash,res,(unsigned long long)tex.Base40(),tex.DstSelXYZW(),(unsigned long)unit.textureType);
+                            continue;
+                        }
+                    }
 					if (id<MTLTexture> cube = ConstantComputeCube(cprog, res, tex)) {
 						if (64u + res < std::size(arg_ptrs)) arg_ptrs[64u + res] = [cube gpuResourceID]._impl;
 						cs_residency.push_back(cube);
+                        if(atmosphere_trace && atmosphere_bindings.size()<64)
+                            atmosphere_bindings.push_back({res,tex.Base40(),tex,cube,false,false,"constant-cube"});
 						continue;
 					}
 					const uint64_t addr = tex.Base40();
@@ -7728,8 +9899,20 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 					const bool declared_array = res < cprog.info.images.size() &&
 					    cprog.info.images[res].dimension == ShaderRecompiler::Decoder::ImageDimension::Dim2DArray;
 					const bool cube = res < cprog.info.images.size() && cprog.info.images[res].cube;
+                    const bool typed_volume=TypedVolumeBindings() && DeclaresVolume(res<cprog.info.images.size()?&cprog.info.images[res]:nullptr);
+                    if(typed_volume) {
+                        // A 2D RT or registry entry at the same address is
+                        // not a valid texture3d argument. Resolve via the
+                        // volume factory before any of the generic aliases.
+                        texture=ComputeGuestImageFor(cprog,res,tex,w,h,addr,storage);
+                        if(!texture || texture.textureType!=MTLTextureType3D) {
+                            NoteFallback("declared compute volume unavailable",uint32_t(tex.Format()),res);
+                            continue;
+                        }
+                        via="typed-volume";
+                    }
 					const bool gpu_arrays = GpuWritableArraysEnabled();
-					if (declared_array && storage && tex.Type() == Prospero::ImageType::kColor2DArray &&
+					if (!texture && declared_array && storage && tex.Type() == Prospero::ImageType::kColor2DArray &&
 					    tex.BaseArray5() == 0 && tex.BaseLevel() <= tex.LastLevel() && AllocateGpuWritableArray(addr)) {
 						const auto fmt = MetalFormatFromBufferFormat(tex.Format());
 						const uint32_t layers = uint32_t(tex.Depth()) + 1u;
@@ -7740,7 +9923,7 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 							texture = AliasedImageFor(addr, w, h, fmt, levels, layers);
 							via = "array-storage";
 						}
-					} else if (!storage && (declared_array || cube)) {
+					} else if (!texture && !storage && (declared_array || cube)) {
 						texture = GpuWrittenArrayFor(tex, w, h);
 						if (texture != nil) via = "array-writer";
 					}
@@ -7814,9 +9997,14 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 						}
 					}
 					if (texture == nil && !storage) {
-						if (id<MTLTexture> last = LastGpuWriterTexture(addr)) {
+						Prospero::TileMode writer_tile {};
+						if (id<MTLTexture> last = LastGpuWriterTexture(addr, nullptr, &writer_tile)) {
 							const MTLPixelFormat want_fmt = MetalFormatFromBufferFormat(tex.Format());
-							if (last.width == w && last.height == h && last.mipmapLevelCount == 1 && last.textureType == MTLTextureType2D &&
+							// A compute-written mip pyramid lives on the GPU. The guest backing can still be empty.
+							const bool matching_pyramid = tex.LastLevel() > 0 && tex.Type() == Prospero::ImageType::kColor2D &&
+							    last.mipmapLevelCount > tex.LastLevel() && writer_tile == tex.TileMode() && last.pixelFormat == want_fmt;
+							if (last.width == w && last.height == h && (matching_pyramid || last.mipmapLevelCount == 1) &&
+							    last.textureType == MTLTextureType2D &&
 							    (CanSampleDepthAsFloat(last.pixelFormat, want_fmt) || SameTexelSize(last, want_fmt))) {
 								texture = CanSampleDepthAsFloat(last.pixelFormat, want_fmt) ? last : ReinterpretFormat(last, want_fmt);
 								via = "lastwriter";
@@ -7950,7 +10138,13 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 						}
 					}
 					{
-						// KYTY_LOG_CS_ADDR=<guest address>: every compute image bound at that address (which kernels read/write it).
+					if (volume_address && addr == volume_address && TraceWindow::g_flip.load() >= volume_flip &&
+					    !profiled_volume_writers.contains(cs_hash) && texture.storageMode == MTLStorageModeShared &&
+					    ((storage && texture.textureType == MTLTextureType3D && texture.pixelFormat == MTLPixelFormatRG11B10Float) ||
+					     (texture.textureType == MTLTextureType2D && texture.pixelFormat == MTLPixelFormatR16Float))) {
+						volume_output = texture;
+					}
+					// KYTY_LOG_CS_ADDR=<guest address>: every compute image bound at that address (which kernels read/write it).
 						// KYTY_LOG_CS_STORES=1: once per (kernel, resource, address, size, format) every compute image that is written - names the kernel
 						// behind each image of a KYTY_DUMP_IMG dump.
 						{
@@ -8139,6 +10333,10 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 					    : ShaderRecompiler::IR::NativeBinding(cprog.stage, binding.kind) + static_cast<uint32_t>(r);
 					texture = ConformToDeclaredArray(texture, declared_array);
 					id<MTLTexture> bound_tex = (!storage && (!mip_view_bound || array_texture)) ? ApplyDstSel(texture, tex) : texture;
+                    if(atmosphere_trace && bound_tex && atmosphere_bindings.size()<64) {
+                        const bool written=res<cprog.info.images.size() && cprog.info.images[res].written;
+                        atmosphere_bindings.push_back({res,addr,tex,bound_tex,storage,written,via});
+                    }
 					if (word_trace.id != 0) {
 						std::fprintf(stderr, "[CsWordImage] id=%llu res=%u guest=%llx guest_type=%u depth=%u cube=%d array=%d via=%s metal_type=%lu layers=%lu\n",
 						             (unsigned long long)word_trace.id, res, (unsigned long long)addr, (unsigned)tex.Type(),
@@ -8268,11 +10466,25 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 					for (uint32_t res: binding.resources) {
 						const uint32_t slot_n = 64u + res;
 						if (slot_n < 128 && arg_ptrs[slot_n] == 0 && res < cprog_n.info.images.size()) {
+                            if(compute_info.fixed_group_z!=UINT32_MAX && storage_n) {
+                                const auto& snap=*compute_info.stage.resources;
+                                EXIT_IF(res>=snap.images.size());
+                                const auto& d=snap.images[res].dwords;
+                                ShaderTextureResource t{};std::copy_n(d.begin(),8,t.fields);
+                                if(!t.IsNull())EXIT("specialized Z slab missing non-null output image: z=%u res=%u addr=%llx\n",
+                                    compute_info.fixed_group_z,res,(unsigned long long)t.Base40());
+                            }
 							NoteFallback("unbound compute image slot (zero texture)", static_cast<uint32_t>(cprog_n.shader_hash),
 							             static_cast<uint32_t>(cprog_n.shader_hash >> 32), res);
 							if (id<MTLTexture> nt = NullImageFor(cprog_n.info.images[res], storage_n)) {
 								arg_ptrs[slot_n] = [nt gpuResourceID]._impl;
 								cs_residency.push_back(nt);
+                                if(atmosphere_trace && atmosphere_bindings.size()<64) {
+                                    ShaderTextureResource d{};
+                                    if(compute_info.stage.resources && res<compute_info.stage.resources->images.size())
+                                        std::copy_n(compute_info.stage.resources->images[res].dwords.begin(),8,d.fields);
+                                    atmosphere_bindings.push_back({res,d.Base40(),d,nt,storage_n,cprog_n.info.images[res].written,"fallback"});
+                                }
 							}
 						}
 					}
@@ -8328,10 +10540,12 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 				}
 			}
 		}
-		// KYTY_CS_ARGENC=1 (probe kernel only): build buffer 0 through MTLArgumentEncoder instead of raw
-		// handle writes. The GPU reads argument buffers by MSL layout, not by [[id(N)]] numbers.
-		// Default for all compute dispatches; KYTY_CS_ARGENC_OFF=1 restores the raw handle writes.
-		const bool cs_argenc_here = KYTY_ENV("KYTY_CS_ARGENC_OFF") == nullptr && compute_info.stage.program != nullptr;
+		// Native MSL uses the fixed slot table assembled above, including sampler states,
+		// mip views, the flattened SRT and GDS. Reconstructing a SPIRV-Cross argument
+		// buffer here would discard these bindings and resolve storage images twice.
+		const bool cs_argenc_here = compute_info.stage.program != nullptr &&
+		                            !compute_info.stage.program->native_msl &&
+		                            KYTY_ENV("KYTY_CS_ARGENC_OFF") == nullptr;
 		bool cs_encoder_used = false; // buffer 0 must be bound exactly once: by the encoder or by the bytes
 		if (cs_argenc_here) {
 			id<MTLFunction> fn = MetalShaderManager::Instance().GetFunction(compute_info.stage.program->shader_hash);
@@ -8398,7 +10612,8 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 							const uint32_t w = static_cast<uint32_t>(tx.Width5()) + 1u;
 							const uint32_t h = static_cast<uint32_t>(tx.Height5()) + 1u;
 							const auto& cprog = *compute_info.stage.program;
-							id<MTLTexture> tt = ConstantComputeCube(cprog, res, tx);
+							id<MTLTexture> tt=ConstantSampledVolume(res<cprog.info.images.size()?&cprog.info.images[res]:nullptr,tx);
+                            if(tt==nil)tt=ConstantComputeCube(cprog,res,tx);
 							if (tt == nil) tt = ComputeGuestImageFor(cprog, res, tx, w, h, tx.Base40());
 							if (tt == nil && KYTY_ENV("KYTY_MTL_FAULT_INFO") != nullptr) {
 								std::fprintf(stderr, "[CsNullImg] hash=0x%016llx res=%u kind=%u addr=0x%llx %ux%u\n",
@@ -8409,9 +10624,7 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 							if (ShaderRecompiler::IR::ImageBindingResourceClass(b.kind) == ShaderRecompiler::IR::ImageResourceClass::Storage) {
 								RegisterComputeWrittenImage(tx.Base40(), (__bridge void*)tt);
 							}
-							// Native MSL: direct layout (images at 64 + resource), matching the emitter's declarations.
-							const uint32_t slot = compute_info.stage.program->native_msl ? 64u + res
-							    : cs_abi ? cs_layout.BaseOf(b.kind) + static_cast<uint32_t>(r)
+							const uint32_t slot = cs_abi ? cs_layout.BaseOf(b.kind) + static_cast<uint32_t>(r)
 							    : ShaderRecompiler::IR::NativeBinding(compute_info.stage.program->stage, b.kind) +
 							          static_cast<uint32_t>(r);
 							tt = ConformToDeclaredArray(tt, res < compute_info.stage.program->info.images.size() &&
@@ -8436,10 +10649,33 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 				std::fprintf(stderr, "[CsArgEnc] encodedLength=%lu slot33 via encoder\n", (unsigned long)ae.encodedLength);
 			}
 		}
+        if(packet_mode){
+            // Every actual bound image is retained, including swizzled
+            // views, zero textures and parent allocations. Check the final
+            // native slot IDs instead of assuming descriptor factories
+            // returned the expected resource.
+            const auto& prog=*compute_info.stage.program;
+            for(size_t r=0;r<prog.info.images.size();++r){
+                const uint64_t actual=arg_ptrs[64+r];
+                id<MTLTexture> matched=nil;
+                for(id<MTLResource> resource:cs_residency)
+                    if([resource conformsToProtocol:@protocol(MTLTexture)] &&
+                       ((id<MTLTexture>)resource).gpuResourceID._impl==actual){
+                        matched=(id<MTLTexture>)resource;break;
+                    }
+                const bool write=prog.info.images[r].written || prog.info.images[r].resource_class==ShaderRecompiler::IR::ImageResourceClass::Storage;
+                native_packet.Access(TextureStorageAccess(matched,write));
+            }
+            // Buffer pointers are exactly the post-snapshot allocations.
+            for(size_t r=0;r<prog.info.buffers.size();++r)
+                if(arg_ptrs[r] && (!cs_buffers[r].IsValid() || arg_ptrs[r]!=cs_buffers[r].gpu_addr))
+                    native_packet.complete=false;
+            if(arg_ptrs[161]||arg_ptrs[162])native_packet.complete=false;
+        }
 		if (!cs_encoder_used) {
 			// Native MSL kernels whose encoder branch did not run still need buffer 0 bound; without
 			// it Metal drops the dispatch (validation: missing Buffer binding at index 0 for ab).
-			MetalDrawExecutor::Instance().SetComputeBytes(arg_ptrs, sizeof(arg_ptrs), 0);
+			bind_bytes(arg_ptrs,sizeof(arg_ptrs),0);
 		}
 		if (KYTY_ENV("KYTY_CS_PROBE") != nullptr && compute_info.stage.program != nullptr &&
 		    KYTY_ENV("KYTY_PROBE_HASH") != nullptr &&
@@ -8530,10 +10766,11 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 	// Residency must be applied after binding: cs_residency is filled while the buffers and images are
 	// collected, so the earlier loop (before binding) ran on an empty list and nothing was resident.
 	if (compute_pass_ok) {
-		if (id<MTLComputeCommandEncoder> renc = MetalContext::Instance().GetActiveComputeEncoder()) {
+		if (packet_mode || MetalContext::Instance().GetActiveComputeEncoder()) {
+            auto renc=MetalContext::Instance().GetActiveComputeEncoder();
 			size_t tex_n = 0;
 			for (id<MTLResource> r: cs_residency) {
-				MetalDrawExecutor::Instance().UseResource(r, ResidencyUsage(r));
+				bind_resource(r,ResidencyUsage(r));
 			}
 			if (KYTY_ENV("KYTY_MTL_FAULT_INFO") != nullptr) {
 				for (id<MTLResource> r: cs_residency) {
@@ -8548,29 +10785,6 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 					             cs_residency.size(), tex_n, (__bridge void*)renc);
 				}
 			}
-		}
-	}
-	// A pair-packed wave64 kernel (MslEmitter.h, Wave64Pair) carries two guest lanes per host thread: half as many host threads per
-	// group, in one dimension. The group count is the guest's.
-	uint32_t host_w = tg_w, host_h = tg_h, host_d = tg_d;
-	if (compute_info.stage.program != nullptr) {
-		ShaderStageInputInfo pair_info;
-		pair_info.compute = &compute_info;
-		const bool dispatch_pair = ShaderRecompiler::Msl::Wave64Pair(compute_info.stage.program->stage, compute_info.stage.program->wave_size, pair_info, compute_info.stage.program->shader_hash);
-		bool       compiled_pair = false;
-		uint32_t   compiled_threads = 0;
-		const bool known = ShaderRecompiler::Msl::Wave64PairCompiled(compute_info.stage.program->shader_hash, &compiled_pair, &compiled_threads);
-		static std::atomic<uint32_t> s_pair_mismatch {0};
-		if (known && (compiled_pair != dispatch_pair || (compiled_pair && compiled_threads != tg_w * tg_h * tg_d)) && s_pair_mismatch.fetch_add(1) < 20) {
-			std::fprintf(stderr, "[PairMismatch] cs=0x%016llx compiled pair=%d threads=%u, dispatch pair=%d threads=%ux%ux%u\n",
-			             static_cast<unsigned long long>(compute_info.stage.program->shader_hash), compiled_pair ? 1 : 0, compiled_threads,
-			             dispatch_pair ? 1 : 0, tg_w, tg_h, tg_d);
-		}
-		// The kernel that runs is the one compiled: size the group by what it was built for.
-		if (known ? compiled_pair : dispatch_pair) {
-			host_w = (known ? compiled_threads : tg_w * tg_h * tg_d) / 2u;
-			host_h = 1u;
-			host_d = 1u;
 		}
 	}
 	// KYTY_MSL_NAN_TRACE=<compute hash>: the kernel was emitted with a debug buffer at index 28 and records the smallest (id * 2 + half) of its
@@ -8588,12 +10802,19 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 	if (word_trace.id != 0 && compute_pass_ok) {
 		const uint64_t sequence = word_trace.id;
 		id<MTLCommandBuffer> dispatch_command = MetalContext::Instance().GetCurrentCommandBuffer();
+		MetalContext::Instance().RequireHostCompletionForLabelTail();
 		[dispatch_command addCompletedHandler:^(id<MTLCommandBuffer> done) {
 			std::fprintf(stderr, "[CsWordDone] id=%llu status=%lu gpu_ms=%.2f\n",
 			             (unsigned long long)sequence, (unsigned long)done.status,
 			             1000.0 * (done.GPUEndTime - done.GPUStartTime));
 		}];
 	}
+    if(packet_mode && !compute_executor.EncodeNativePacket(native_packet)){
+        // Do not discard the dispatch if the optional admission fails.
+        if(!compute_executor.BeginComputePass())EXIT("native packet failed to acquire serial encoder\n");
+        auto enc=MetalContext::Instance().GetActiveComputeEncoder();
+        EXIT_IF(!enc);native_packet.Encode(enc);compute_executor.SetComputePipeline(pstate);
+    }
 	if (indirect_args) {
 		MetalDrawExecutor::Instance().DispatchIndirect(indirect_args, 0, host_w, host_h, host_d);
 	} else {
@@ -8610,6 +10831,40 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 			std::fprintf(stderr, "[NanTrace] cs=0x%016llx groups=%ux%ux%u: first NaN float result v%u%s (see the [NanId] line of this id)\n",
 			             (unsigned long long)cs_hash, thread_group_x, thread_group_y, thread_group_z, code >> 1, (code & 1u) != 0 ? "_h" : "");
 		}
+	}
+	if (volume_output && compute_pass_ok) {
+		profiled_volume_writers.insert(cs_hash);
+		(void)MetalContext::Instance().GetCurrentCommandBuffer();
+		MetalContext::Instance().CommitCommandBuffer(true);
+		std::fprintf(stderr, "[%s] hash=%016llx groups=%u,%u,%u",
+		             volume_output.textureType == MTLTextureType3D ? "VolumeWriter" : "MipSamples", (unsigned long long)cs_hash,
+		             thread_group_x, thread_group_y, thread_group_z);
+		if (volume_output.textureType == MTLTextureType3D) {
+			DumpVolumeColumn(volume_output);
+		} else {
+			for (NSUInteger level = 0; level < volume_output.mipmapLevelCount; ++level) {
+				const NSUInteger w = std::max<NSUInteger>(1, volume_output.width >> level);
+				const NSUInteger h = std::max<NSUInteger>(1, volume_output.height >> level);
+				std::fprintf(stderr, " mip%lu=", (unsigned long)level);
+				for (unsigned row: {1u, 4u, 7u}) {
+					uint16_t bits = 0;
+					[volume_output getBytes:&bits bytesPerRow:2 fromRegion:MTLRegionMake2D(w / 2, h * row / 8, 1, 1) mipmapLevel:level];
+					std::fprintf(stderr, "%g,", DumpHalfToFloat(bits));
+				}
+			}
+			std::fputc('\n', stderr);
+		}
+		uint32_t functions[ShaderRecompiler::Msl::SamplerCount] {};
+		FillSamplerComparisons(compute_info.stage, functions);
+		const auto& samplers = compute_info.stage.program->info.samplers;
+		for (size_t i = 0; i < std::min<size_t>(samplers.size(), std::size(functions)); ++i) {
+			if (samplers[i].depth_compare) std::fprintf(stderr, "[DepthCompare] hash=%016llx sampler=%zu func=%u\n",
+			                                           (unsigned long long)cs_hash, i, functions[i]);
+		}
+		const auto& words = compute_info.stage.resources->flattened_srt;
+		std::fprintf(stderr, "[VolumeConstants] hash=%016llx words:", (unsigned long long)cs_hash);
+		for (size_t i = 0; i < std::min<size_t>(words.size(), 128); ++i) std::fprintf(stderr, " %08x", words[i]);
+		std::fputc('\n', stderr);
 	}
 	s_trace_gcs_hash = compute_info.stage.program != nullptr ? compute_info.stage.program->guest_hash : 0ull;
 	PassTraceReport(compute_info.stage.program != nullptr ? compute_info.stage.program->shader_hash : 0ull,
@@ -8717,6 +10972,10 @@ void MetalRenderer::DispatchCompute(uint64_t submit_id, const HW::Context& conte
 				}
 			}
 		}
+        if(atmosphere_trace && compute_pass_ok) {
+            TraceAtmosWriters(compute_info.stage,atmosphere_bindings,thread_group_x,thread_group_y,thread_group_z,host_w,host_h,host_d,indirect_args!=nil);
+            TraceSkyWriter(compute_info.stage,atmosphere_bindings,thread_group_x,thread_group_y,thread_group_z,host_w,host_h,host_d,indirect_args!=nil);
+        }
 	}
 }
 

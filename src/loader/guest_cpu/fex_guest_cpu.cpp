@@ -18,6 +18,7 @@
 #include <FEXCore/Utils/LongJump.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -137,10 +138,6 @@ constexpr uint64_t kOwnStackSize   = 0x200000; // per host thread, for top-level
 constexpr int      kMaxBridgeDepth = 64;
 constexpr uint64_t kRedZone        = 128;
 constexpr uint64_t kHostPage       = 0x4000;
-// FEX's call-ret prediction stack (x25). Allocated by the frontend, as in Linux ThreadManager.cpp.
-constexpr uint64_t kCallRetSize      = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
-constexpr uint64_t kCallRetAllocSize = kCallRetSize + 2 * kHostPage;
-constexpr uint64_t CallRetDefault(uint64_t alloc) { return alloc + kHostPage + kCallRetSize / 4; }
 
 // ---------------------------------------------------------------------------------------------
 // Configuration knobs (environment), for A/B measurements.
@@ -202,6 +199,53 @@ void LastCallLeave(const char* name, uint64_t ret, uint64_t a0, uint64_t a1) {
 			             fl != t.inflight.end() ? fl->second.c_str() : "-");
 		}
 	}
+}
+
+// Thread-local, bounded HLE census. No change to guest return values,
+// scheduling, ABI, or dispatch. Record id and actual caller for unresolved
+// thunks; stack_args[1] is the saved caller for our known sub-rsp/call thunk.
+static bool HleCensusEnabled(){
+    static const bool enabled=[] {const char* v=std::getenv("KYTY_HLE_CENSUS");return v&&v[0]=='1';}();
+    return enabled;
+}
+static void HleCensus(uint64_t index,const char* name,uint64_t a0,uint64_t caller,uint64_t thunk_caller){
+    struct Entry {uint64_t index=0,extra=0,caller=0,count=0;const char* name=nullptr;};
+    struct State {
+        std::array<Entry,256> slots{};
+        uint64_t count=0,evicted=0,tid=0;
+        std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
+    };
+    static thread_local State t;
+    const bool unresolved=name && !std::strcmp(name,"UnresolvedImportStub");
+    const auto extra=unresolved?a0:0;
+    if(unresolved && thunk_caller)caller=thunk_caller;
+    // Ordinary HLE counts are per function; keep exact unresolved caller
+    // separately so the origin of a tight loop can be located.
+    if(!unresolved)caller=0;
+    uint64_t h=index*0x9e3779b97f4a7c15ull ^ extra*0xbf58476d1ce4e5b9ull ^ caller;
+    h^=h>>32;h^=h>>17;
+    auto* slot=&t.slots[h&(t.slots.size()-1)];
+    if(slot->count && (slot->index!=index||slot->extra!=extra||slot->caller!=caller)){
+        t.evicted+=slot->count;*slot={};
+    }
+    if(!slot->count){slot->index=index;slot->extra=extra;slot->caller=caller;slot->name=name;}
+    ++slot->count;++t.count;
+    if((t.count&4095u)!=0)return;
+    const auto now=std::chrono::steady_clock::now();
+    const double seconds=std::chrono::duration<double>(now-t.start).count();
+    if(seconds<2)return;
+    if(!t.tid)pthread_threadid_np(nullptr,&t.tid);
+    std::array<Entry,256> sorted=t.slots;
+    std::sort(sorted.begin(),sorted.end(),[](const Entry& a,const Entry& b){return a.count>b.count;});
+    std::fprintf(stderr,"[HleCensus] tid=%llx seconds=%.6f total=%llu evicted=%llu\n",
+        (unsigned long long)t.tid,seconds,(unsigned long long)t.count,(unsigned long long)t.evicted);
+    for(size_t i=0;i<12 && sorted[i].count;++i){
+        const auto& e=sorted[i];
+        std::fprintf(stderr,"[HleCensusCall] tid=%llx index=%llu name=%s record=%llu caller=%llx count=%llu\n",
+            (unsigned long long)t.tid,(unsigned long long)e.index,e.name?e.name:"unknown",
+            (unsigned long long)e.extra,(unsigned long long)e.caller,(unsigned long long)e.count);
+    }
+    t.slots={};t.count=t.evicted=0;t.start=now;
 }
 
 int EnvInt(const char* name, int def) {
@@ -313,7 +357,7 @@ struct ThreadState {
 	int                                         continuation_depth = 0;
 	HostCallFrame                               bridge[kMaxBridgeDepth] {};
 	int                                         bridge_depth = 0;
-	uint64_t                                    callret_alloc = 0; // call-ret stack incl. guard pages
+	uint64_t                                    initial_callret_sp = 0;
 
 	~ThreadState() {
 		if (thread != nullptr && g != nullptr && g->ctx) {
@@ -321,9 +365,6 @@ struct ThreadState {
 		}
 		if (own_stack != nullptr) {
 			munmap(own_stack, kOwnStackSize);
-		}
-		if (callret_alloc != 0) {
-			munmap(reinterpret_cast<void*>(callret_alloc), kCallRetAllocSize);
 		}
 	}
 };
@@ -359,15 +400,12 @@ ThreadState* GetThreadState() {
 	}
 	ts->thread->CurrentFrame->Pointers.ThunkCallbackRet = reinterpret_cast<uintptr_t>(g->callback_ret);
 
-	void* callret = mmap(nullptr, kCallRetAllocSize, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-	if (callret == MAP_FAILED) {
+	// FEX owns the allocation, including guard pages, until DestroyThread.
+	ts->initial_callret_sp = ts->thread->CurrentFrame->State.callret_sp;
+	if (!ts->thread->CallRetStackBase || !ts->initial_callret_sp) {
 		std::fprintf(stderr, "[fex] call-ret stack allocation failed\n");
 		std::abort();
 	}
-	ts->callret_alloc = reinterpret_cast<uint64_t>(callret);
-	mprotect(static_cast<uint8_t*>(callret) + kHostPage, kCallRetSize, PROT_READ | PROT_WRITE);
-	ts->thread->CallRetStackBase = static_cast<uint8_t*>(callret) + kHostPage;
-	ts->thread->CurrentFrame->State.callret_sp = CallRetDefault(ts->callret_alloc);
 	t_state = ts;
 	return ts;
 }
@@ -560,6 +598,7 @@ void DispatchHle(FEXCore::Core::CpuStateFrame* frame, uint64_t index) {
 
 
 	const auto n = g->hle_calls.fetch_add(1, std::memory_order_relaxed);
+    if(HleCensusEnabled())HleCensus(index,entry.name,f.x[0],guest_ret_rip,stack_args[1]);
 	// Restrict a diagnostic HLE trace to one guest module without spending its
 	// quota on unrelated rendering/thread calls (begin:end, end exclusive).
 	static const auto trace_caller = [] {
@@ -619,7 +658,7 @@ void DispatchHle(FEXCore::Core::CpuStateFrame* frame, uint64_t index) {
 		st.mxcsr              = resume.mxcsr;
 		st.FCW                = resume.fcw;
 		// Predicted native return addresses belong to the previous guest stack.
-		st.callret_sp = CallRetDefault(ts->callret_alloc);
+		st.callret_sp = ts->initial_callret_sp;
 		ts->continuation_depth = 0;
 		return;
 	}
@@ -711,7 +750,20 @@ void Init() {
 	FEXCore::Config::ReloadMetaLayer();
 	FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
 	FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, EnvInt("KYTY_FEX_MULTIBLOCK", 1) ? "1" : "0");
-	FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, EnvInt("KYTY_FEX_TSO", 1) ? "1" : "0");
+    const bool scalar_tso=EnvInt("KYTY_FEX_TSO",1)!=0;
+    const bool strict_tso=EnvInt("KYTY_FEX_STRICT_TSO",0)!=0;
+    // The stock FEX profile intentionally leaves vector and REP-copy TSO off.
+    // Opt in before Context construction, not after JIT code was generated.
+    // This is a CPU memory-order experiment, not a guest-specific vcall patch.
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED,(scalar_tso||strict_tso)?"1":"0");
+    if(strict_tso) {
+        FEXCore::Config::Set(FEXCore::Config::CONFIG_VECTORTSOENABLED,"1");
+        FEXCore::Config::Set(FEXCore::Config::CONFIG_MEMCPYSETTSOENABLED,"1");
+    }
+    const FEXCore::Config::Getter<FEXCore::Config::CONFIG_TSOENABLED> actual_tso{};
+    const FEXCore::Config::Getter<FEXCore::Config::CONFIG_VECTORTSOENABLED> actual_vector{};
+    const FEXCore::Config::Getter<FEXCore::Config::CONFIG_MEMCPYSETTSOENABLED> actual_rep{};
+    std::fprintf(stderr,"[FexMemoryOrder] strict=%d scalar=%d vector=%d rep=%d\n",int(strict_tso),int(bool(actual_tso)),int(bool(actual_vector)),int(bool(actual_rep)));
 	FEXCore::Config::Set(FEXCore::Config::CONFIG_SMCCHECKS,
 	                     std::to_string(EnvInt("KYTY_FEX_SMC", FEXCore::Config::CONFIG_SMC_MTRACK)));
 	if (const char* dump = std::getenv("KYTY_FEX_DUMPIR"); dump != nullptr) {
@@ -962,10 +1014,15 @@ bool HandleHostFault(int /*sig*/, void* siginfo, void* ucontext) {
 	}
 
 	// 3. Call-ret stack over/underflow into its guard pages: reset it (SyscallsSMCTracking.cpp).
-	if (ts != nullptr && ts->callret_alloc != 0 && addr >= ts->callret_alloc &&
-	    addr < ts->callret_alloc + kCallRetAllocSize) {
-		mc->__ss.__x[25] = CallRetDefault(ts->callret_alloc);
-		return true;
+	if (ts != nullptr && ts->thread != nullptr && ts->thread->CallRetStackGuardSize != 0) {
+		const auto base = reinterpret_cast<uint64_t>(ts->thread->CallRetStackBase);
+		const auto end = base + ts->thread->CallRetStackAllocSize;
+		const auto guard = ts->thread->CallRetStackGuardSize;
+		if (((addr >= base - guard && addr < base) || (addr >= end && addr - end < guard)) &&
+		    g->ctx->IsAddressInCodeBuffer(ts->thread, mc->__ss.__pc)) {
+			mc->__ss.__x[25] = ts->initial_callret_sp;
+			return true;
+		}
 	}
 
 	// 4. Host code called a guest function pointer directly: instruction fetch from a readable,

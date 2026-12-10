@@ -22,11 +22,13 @@
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <xxhash.h>
@@ -649,6 +651,14 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t
 			key.push_back(pulls ? (info.buffers[binding].fetch_index != 0 ? 2u : 1u) : 0u);
 		}
 	}
+    if (info.metal_fixed_clip_mask != 0) {
+        key.push_back(0x5543504du); // Native fixed user clip planes; preserve inactive keys.
+        key.push_back(info.metal_fixed_clip_mask);
+    }
+    if(std::ranges::any_of(info.metal_parameter_aliases,[](uint8_t v){return v!=0;})) {
+        key.push_back(0x4d534c41u);
+        for(auto value:info.metal_parameter_aliases)key.push_back(value);
+    }
 }
 
 void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>& key) {
@@ -672,6 +682,8 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	key.push_back(static_cast<uint32_t>(info.ps_depth_export_enable));
 	key.push_back(static_cast<uint32_t>(info.ps_sample_mask_export_enable));
 	key.push_back(static_cast<uint32_t>(info.ps_early_z));
+    key.push_back(static_cast<uint32_t>(info.ps_sample_shading));
+    key.push_back(static_cast<uint32_t>(info.ps_execute_on_noop));
 	key.push_back(static_cast<uint32_t>(info.dual_source_blending));
 	key.push_back(static_cast<uint32_t>(info.alpha_blend_source_remap));
 	key.insert(key.end(), std::begin(info.target_output_mode), std::end(info.target_output_mode));
@@ -696,6 +708,7 @@ void BuildStageStaticKey(const ShaderComputeInputInfo& info, std::vector<uint32_
 	key.push_back(info.thread_ids_num);
 	key.push_back(info.lds_size_dwords);
 	key.push_back(info.metal_threadgroup_limit_dwords);
+    key.push_back(info.fixed_group_z);
 	key.push_back(info.scratch_size_dwords);
 	key.push_back(static_cast<uint32_t>(info.dispatch_thread_dimensions));
 	for (int i = 0; i < 3; i++) {
@@ -836,6 +849,65 @@ PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context&
 	};
 	EXIT_IF(tess.input_control_points == 0 || tess.input_control_points > 32 ||
 	        tess.output_control_points == 0 || tess.output_control_points > 32);
+    // Capture BEFORE reflection/translation, so a failing interface can be
+    // reproduced without navigating the title again. Keep only local binary
+    // dumps and minimal register metadata; never write into the game package.
+    if (const char* capture=std::getenv("KYTY_TESS_CAPTURE_DIR"); capture && *capture) {
+        static thread_local std::unordered_set<std::string> captured;
+        char key[128];
+        std::snprintf(key,sizeof(key),"%016llx-%016llx-%016llx-cp%u-%u-d%u-p%u-t%u",
+            (unsigned long long)params[0].hash,(unsigned long long)params[1].hash,
+            (unsigned long long)params[2].hash,tess.input_control_points,tess.output_control_points,
+            tess.domain,tess.partitioning,tess.output_topology);
+        const auto capture_key=std::string(capture)+"/"+key;
+        std::error_code ec;
+        const auto dir=std::filesystem::path(capture);
+        if(!captured.contains(capture_key)) {
+          std::filesystem::create_directories(dir,ec);
+          if(!ec) {
+            const char* names[]={"ls","hs","tes"};
+            for(size_t i=0;i<params.size();++i) {
+                const auto path=dir/(std::string(key)+"-"+names[i]+".bin");
+                if(!std::filesystem::exists(path,ec)) {
+                    if(auto* f=std::fopen(path.string().c_str(),"wb")) {
+                        const bool ok=std::fwrite(params[i].code.data(),1,params[i].code.size_bytes(),f)==params[i].code.size_bytes();
+                        std::fclose(f);
+                        if(!ok) std::filesystem::remove(path,ec);
+                    }
+                }
+            }
+            const auto meta=dir/(std::string(key)+".txt");
+            if(!std::filesystem::exists(meta,ec)) {
+                if(auto* f=std::fopen(meta.string().c_str(),"w")) {
+                    std::fprintf(f,"input_cp=%u output_cp=%u domain=%u partition=%u topology=%u\nls_hs_config=0x%08x tf_param=0x%08x stages=0x%08x\n",
+                        tess.input_control_points,tess.output_control_points,tess.domain,tess.partitioning,tess.output_topology,
+                        sh.m_vgtLsHsConfig,sh.m_vgtTfParam,context.GetShaderStages());
+                    std::fprintf(f,"local embedded_fetch=%u attrib_reg=%d buffer_reg=%d resources=%d groups=%d\n",
+                        input_info[0].fetch_embedded,input_info[0].fetch_attrib_reg,input_info[0].fetch_buffer_reg,input_info[0].resources_num,input_info[0].buffers_num);
+                    for(int j=0;j<input_info[0].resources_num;++j) {
+                        const auto& r=input_info[0].resources[j];const auto& d=input_info[0].resources_dst[j];
+                        std::fprintf(f,"local attr %d semantic=%d reg=%d components=%d binding=%d index=%u V#=%08x %08x %08x %08x\n",
+                            j,d.attr_id,d.register_start,d.registers_num,d.buffer_index,d.fetch_index,r.fields[0],r.fields[1],r.fields[2],r.fields[3]);
+                    }
+                    for(size_t i=0;i<params.size();++i) {
+                        std::fprintf(f,"%s hash=%016llx dwords=%zu user_data_count=%u scratch=%u\n",names[i],
+                            (unsigned long long)params[i].hash,params[i].code.size(),params[i].user_data_count,
+                            input_info[i].scratch_size_dwords);
+                    }
+                    std::fclose(f);
+                }
+                std::fprintf(stderr,"[TessCapture] %s cp=%u/%u domain=%u partition=%u topology=%u\n",key,
+                    tess.input_control_points,tess.output_control_points,tess.domain,tess.partitioning,tess.output_topology);
+            }
+            bool complete=std::filesystem::exists(meta,ec)&&!ec;
+            for(size_t i=0;i<params.size() && complete;++i) {
+                const auto path=dir/(std::string(key)+"-"+names[i]+".bin");
+                complete=std::filesystem::file_size(path,ec)==params[i].code.size_bytes()&&!ec;
+            }
+            if(complete && captured.size()<4096)captured.insert(capture_key);
+          }
+        }
+    }
 	ShaderRecompiler::AnalyzeTessellationPrograms(params[0].code, params[1].code, tess);
 	for (auto& stage: input_info) {
 		stage.tess = tess;

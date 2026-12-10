@@ -10,6 +10,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
+#include <deque>
+#include <vector>
 #include <unordered_map>
 #include <utility>
 
@@ -21,6 +24,7 @@ struct TessellationAddress {
 	Kind     kind        = Kind::Unknown;
 	uint32_t coefficient = 0;
 	uint32_t constant    = 0;
+    bool operator==(const TessellationAddress&) const = default;
 };
 
 uint32_t ReflectTessellationStride(const Decoder::Program& program, bool local,
@@ -28,7 +32,8 @@ uint32_t ReflectTessellationStride(const Decoder::Program& program, bool local,
 	using namespace Decoder;
 	using Address = TessellationAddress;
 	using Kind    = Address::Kind;
-	std::array<Address, IR::NumVectorRegs> registers {};
+	using RegisterState=std::array<Address, IR::NumVectorRegs>;
+    RegisterState registers {};
 	registers[local ? 3u : 1u] =
 	    local ? Address {Kind::Affine, 1u, 0u} : Address {Kind::PackedControlPoint};
 	const auto constant = [](uint32_t value) { return Address {Kind::Affine, 0u, value}; };
@@ -79,50 +84,101 @@ uint32_t ReflectTessellationStride(const Decoder::Program& program, bool local,
 		           ? value
 		           : Address {};
 	};
+    // The packed HS register is CP << 8 under the isolated-patch ABI.
+    // Evaluate a pure integer bit operation over the entire legal control
+    // point domain, retaining it only when every result fits a non-wrapping
+    // affine expression. This also recognizes masks of the CP bits, not
+    // just the zero patch-ordinal byte. Never invent a stride from a
+    // non-affine or unknown operand.
+    const auto sample=[&](Address a,uint32_t cp)->uint32_t {
+        return a.kind==Kind::PackedControlPoint?cp<<8u:a.coefficient*cp+a.constant;
+    };
+    const auto fits=[&](Address a) {
+        return a.kind==Kind::PackedControlPoint || (a.kind==Kind::Affine &&
+            uint64_t(a.coefficient)*(control_points-1u)+a.constant<=UINT32_MAX);
+    };
+    const auto prove_bits=[&](Address lhs,Address rhs,auto operation)->Address {
+        if(!fits(lhs) || !fits(rhs))return {};
+        const uint32_t first=operation(sample(lhs,0),sample(rhs,0));
+        // For a one-point patch evaluate the conceptual CP=1 as well when
+        // safe, to retain the actual storage stride rather than zero.
+        if(((lhs.kind==Kind::Affine && uint64_t(lhs.coefficient)+lhs.constant>UINT32_MAX) ||
+                                 (rhs.kind==Kind::Affine && uint64_t(rhs.coefficient)+rhs.constant>UINT32_MAX)))return {};
+        const uint32_t second=operation(sample(lhs,1),sample(rhs,1));
+        if(second<first)return {};
+        const uint32_t delta=second-first;
+        for(uint32_t cp=2;cp<control_points;++cp) {
+            const uint64_t expected=uint64_t(first)+uint64_t(delta)*cp;
+            if(expected>UINT32_MAX || operation(sample(lhs,cp),sample(rhs,cp))!=expected)return {};
+        }
+        return affine(delta,first);
+    };
 	uint32_t stride = 0;
-	for (const auto& inst: program.instructions) {
-		// Stage exits preserve the active path's definitions. An internal join
-		// would require merging register definitions.
-		EXIT_NOT_IMPLEMENTED(IsDirectBranch(inst.opcode) &&
-		                     inst.branch_target != program.instructions.back().pc);
-		const bool local_store =
-		    inst.opcode == Opcode::DS_WRITE_B32 || inst.opcode == Opcode::DS_WRITE2_B32;
+    // Propagate affine address definitions through every reachable branch,
+    // merging only identical expressions at joins. A loop can only lose
+    // precision: each input register transitions from unseen to one value
+    // to Unknown. Validate memory operations after the fixed point, never
+    // from the arbitrary linear ordering of instructions.
+    const auto transfer=[&](const Instruction& inst,bool validate) {
+        const bool local_store =
+            inst.opcode == Opcode::DS_WRITE_B32 || inst.opcode == Opcode::DS_WRITE2_B32 ||
+            inst.opcode == Opcode::DS_WRITE_B64 || inst.opcode == Opcode::DS_WRITE_B96 ||
+            inst.opcode == Opcode::DS_WRITE_B128 || inst.opcode == Opcode::DS_WRITE2_B64 ||
+            inst.opcode == Opcode::DS_WRITE2ST64_B32 || inst.opcode == Opcode::DS_WRITE2ST64_B64;
 		const bool buffer_store = inst.opcode == Opcode::BUFFER_STORE_DWORD ||
 		                          inst.opcode == Opcode::BUFFER_STORE_DWORDX2 ||
 		                          inst.opcode == Opcode::BUFFER_STORE_DWORDX3 ||
 		                          inst.opcode == Opcode::BUFFER_STORE_DWORDX4;
 		const bool control_store =
 		    !local && buffer_store && inst.src2.kind == OperandKind::Sgpr && inst.src2.reg == 2u;
-		const bool control_read =
-		    !local && (inst.opcode == Opcode::DS_READ_B32 || inst.opcode == Opcode::DS_READ2_B32);
-		if ((local && local_store) || control_store || control_read) {
+        const bool control_read = !local &&
+            (inst.opcode == Opcode::DS_READ_B32 || inst.opcode == Opcode::DS_READ2_B32 ||
+             inst.opcode == Opcode::DS_READ_B64 || inst.opcode == Opcode::DS_READ_B96 ||
+             inst.opcode == Opcode::DS_READ_B128 || inst.opcode == Opcode::DS_READ2_B64 ||
+             inst.opcode == Opcode::DS_READ2ST64_B32 || inst.opcode == Opcode::DS_READ2ST64_B64);
+		if (validate && ((local && local_store) || control_store || control_read)) {
 			const auto address = read(inst.src0);
-			if (address.kind != Kind::Affine) {
-				EXIT("%s tessellation address is not affine at pc 0x%08x\n", local ? "LS" : "HS",
-				     inst.pc);
-			}
-			if (address.coefficient != 0u) {
-				const auto expected = control_read ? input_stride : stride;
-				EXIT_NOT_IMPLEMENTED((address.coefficient & 3u) != 0u ||
-				                     (expected != 0u && expected != address.coefficient));
-				if (!control_read) stride = address.coefficient;
-			}
+			if (!control_read) {
+                if(address.kind!=Kind::Affine)
+                    EXIT("%s tessellation store address is not affine at pc 0x%08x\n",local?"LS":"HS",inst.pc);
+                if(address.coefficient) {
+                    EXIT_NOT_IMPLEMENTED((address.coefficient&3u)!=0u ||
+                                         (stride && stride!=address.coefficient));
+                    stride=address.coefficient;
+                }
+            } else {
+                EXIT_IF(!input_stride);
+            }
 		}
 		// Store vdata is a source, despite occupying the decoder's dst field.
-		if (local_store || buffer_store || inst.dst.kind != OperandKind::Vgpr) continue;
+		if (local_store || buffer_store || inst.dst.kind != OperandKind::Vgpr) return;
 		const auto lhs   = read(inst.src0);
 		const auto rhs   = read(inst.src1);
 		const auto third = read(inst.src2);
 		Address    value;
 		switch (inst.opcode) {
-			case Opcode::V_BFE_U32:
-				if (lhs.kind == Kind::PackedControlPoint && rhs.kind == Kind::Affine &&
-				    rhs.coefficient == 0u && third.kind == Kind::Affine &&
-				    third.coefficient == 0u) {
-					if (rhs.constant == 8u && third.constant == 5u) value = {Kind::Affine, 1u, 0u};
-					if (rhs.constant == 0u && third.constant == 8u) value = constant(0u);
-				}
-				break;
+            case Opcode::V_BFE_U32:
+                if(rhs.kind==Kind::Affine && rhs.coefficient==0 && third.kind==Kind::Affine && third.coefficient==0) {
+                    const auto offset=rhs.constant&31u,width=third.constant&31u;
+                    value=prove_bits(lhs,constant(0),[&](uint32_t v,uint32_t){return width?(v>>offset)&((1u<<width)-1u):0u;});
+                }
+                break;
+            case Opcode::V_AND_B32:
+                if((lhs.kind==Kind::Affine && !lhs.coefficient && !lhs.constant) || (rhs.kind==Kind::Affine && !rhs.coefficient && !rhs.constant))value=constant(0);
+                else value=prove_bits(lhs,rhs,[](uint32_t a,uint32_t b){return a&b;});
+                break;
+            case Opcode::V_OR_B32: value=prove_bits(lhs,rhs,[](uint32_t a,uint32_t b){return a|b;});break;
+            case Opcode::V_XOR_B32: value=prove_bits(lhs,rhs,[](uint32_t a,uint32_t b){return a^b;});break;
+            case Opcode::V_LSHRREV_B32:
+                if(lhs.kind==Kind::Affine && !lhs.coefficient)value=prove_bits(rhs,lhs,[](uint32_t a,uint32_t b){return a>>(b&31u);});
+                break;
+            case Opcode::V_LSHR_B32:
+                if(rhs.kind==Kind::Affine && !rhs.coefficient)value=prove_bits(lhs,rhs,[](uint32_t a,uint32_t b){return a>>(b&31u);});
+                break;
+            case Opcode::V_MOV_B32: value = lhs; break;
+            case Opcode::V_ADD_NC_U32: value = add(lhs,rhs); break;
+            case Opcode::V_ADD3_U32: value=add(add(lhs,rhs),third);break;
+            case Opcode::V_MUL_LO_U32: value=multiply(lhs,rhs);break;
 			case Opcode::V_MUL_U32_U24: value = multiply(low24(lhs), low24(rhs)); break;
 			case Opcode::V_MAD_U32_U24: value = add(multiply(low24(lhs), low24(rhs)), third); break;
 			case Opcode::V_LSHL_ADD_U32:
@@ -147,9 +203,45 @@ uint32_t ReflectTessellationStride(const Decoder::Program& program, bool local,
 		     index < std::max(inst.data_dwords, 1u) && inst.dst.reg + index < registers.size(); index++) {
 			registers[inst.dst.reg + index] = {};
 		}
-		registers.at(inst.dst.reg) = value;
-	}
-	EXIT_NOT_IMPLEMENTED(stride == 0u);
+        registers.at(inst.dst.reg) = value;
+    };
+    const size_t count=program.instructions.size();
+    EXIT_IF(count==0 || count>65536u);
+    std::unordered_map<uint32_t,size_t> indices;
+    for(size_t i=0;i<count;++i) indices.emplace(program.instructions[i].pc,i);
+    std::vector<RegisterState> incoming(count);
+    std::vector<bool> reached(count,false),queued(count,false);
+    std::deque<size_t> work;
+    const auto enqueue=[&](size_t i,const RegisterState& state) {
+        bool changed=!reached[i];
+        if(changed) {incoming[i]=state;reached[i]=true;}
+        else for(size_t j=0;j<state.size();++j) {
+            if(incoming[i][j].kind!=Kind::Unknown && incoming[i][j]!=state[j]) {
+                incoming[i][j]={};changed=true;
+            }
+        }
+        if(changed && !queued[i]){queued[i]=true;work.push_back(i);}
+    };
+    enqueue(0,registers);
+    while(!work.empty()) {
+        const size_t i=work.front();work.pop_front();queued[i]=false;
+        const auto& inst=program.instructions[i];
+        registers=incoming[i];transfer(inst,false);
+        if(IsDirectBranch(inst.opcode)) {
+            const auto target=indices.find(inst.branch_target);
+            if(target==indices.end()) EXIT("tessellation reflection invalid branch at pc %08x\n",inst.pc);
+            enqueue(target->second,registers);
+            if(!IsConditionalBranch(inst.opcode)) continue;
+        }
+        if(inst.opcode==Opcode::S_ENDPGM || inst.opcode==Opcode::S_SETPC_B64) continue;
+        if(i+1<count) enqueue(i+1,registers);
+    }
+    for(size_t i=0;i<count;++i) if(reached[i]) {
+        registers=incoming[i];
+        transfer(program.instructions[i],true);
+    }
+    if(stride==0u) EXIT("%s tessellation stride could not be reflected from %zu instructions (control_points=%u input_stride=%u); see tessellation capture\n",
+        local ? "LS" : "HS",program.instructions.size(),control_points,input_stride);
 	return stride;
 }
 
@@ -161,6 +253,21 @@ const IR::Inst* TessellationBufferBase(const IR::Inst& inst) {
 	                                                                                 : nullptr;
 }
 
+// A store guarded by A && B can use the active value of a register
+// selected by A (or B). Follow only conjuncts and transparent condition
+// references; never infer facts from disjunctions or unknown data.
+bool ActivePredicateImplies(IR::Value guard,IR::Value required,unsigned depth=0) {
+    using namespace IR;
+    if(depth>=64)return false;
+    guard=guard.Resolve();required=required.Resolve();
+    if(guard==required)return true;
+    if(required.IsImmediate() && required.GetType()==Type::U1 && required.U1())return true;
+    const auto* g=guard.TryInstruction();if(!g)return false;
+    if(g->GetOpcode()==ValueOpcode::ConditionRef)return ActivePredicateImplies(g->Arg(0),required,depth+1);
+    if(g->GetOpcode()==ValueOpcode::LogicalAnd)return ActivePredicateImplies(g->Arg(0),required,depth+1)||ActivePredicateImplies(g->Arg(1),required,depth+1);
+    return false;
+}
+
 IR::Value ActiveAddress(IR::Block& block, IR::Block::iterator before, IR::Value value,
                         IR::Value predicate, std::unordered_map<IR::Inst*, IR::Value>& resolved) {
 	using namespace IR;
@@ -169,19 +276,37 @@ IR::Value ActiveAddress(IR::Block& block, IR::Block::iterator before, IR::Value 
 	if (source == nullptr) return value;
 	if (const auto found = resolved.find(source); found != resolved.end()) return found->second;
 	if (source->GetOpcode() == ValueOpcode::SelectU32) {
-		return source->Arg(0).Resolve() == predicate.Resolve()
+		return ActivePredicateImplies(predicate,source->Arg(0))
 		           ? ActiveAddress(block, before, source->Arg(1), predicate, resolved)
 		           : value;
 	}
-	if (source->GetOpcode() != ValueOpcode::IAdd32 && source->GetOpcode() != ValueOpcode::ISub32)
-		return value;
-	const auto lhs = ActiveAddress(block, before, source->Arg(0), predicate, resolved);
-	const auto rhs = ActiveAddress(block, before, source->Arg(1), predicate, resolved);
-	if (lhs != source->Arg(0).Resolve() || rhs != source->Arg(1).Resolve()) {
-		auto copy = block.PrependNewInst(before, source->GetOpcode(), {lhs, rhs},
-		                                 source->Flags<uint64_t>());
-		value     = Value(&*copy);
-	}
+    // Ring addresses may contain copies of data VGPRs whose inactive value
+    // is unrelated to the address. Rebuild only pure integer expressions
+    // under predicates implied by the store's EXEC; leave phis, memory and other
+    // predicates alone. This also exposes the separate per-patch ring region.
+    switch (source->GetOpcode()) {
+        case ValueOpcode::IAdd32:
+        case ValueOpcode::ISub32:
+        case ValueOpcode::IMul32:
+        case ValueOpcode::ShiftLeftLogical32:
+        case ValueOpcode::ShiftRightLogical32:
+        case ValueOpcode::BitwiseAnd32:
+        case ValueOpcode::BitFieldUExtract: break;
+        default: return value;
+    }
+    std::array<Value,3> args{};
+    bool changed=false;
+    EXIT_IF(source->NumArgs()<2 || source->NumArgs()>args.size());
+    for(uint32_t i=0;i<source->NumArgs();++i) {
+        args[i]=ActiveAddress(block,before,source->Arg(i),predicate,resolved);
+        changed|=args[i]!=source->Arg(i).Resolve();
+    }
+    if(changed) {
+        auto copy=source->NumArgs()==2
+            ? block.PrependNewInst(before,source->GetOpcode(),{args[0],args[1]},source->Flags<uint64_t>())
+            : block.PrependNewInst(before,source->GetOpcode(),{args[0],args[1],args[2]},source->Flags<uint64_t>());
+        value=Value(&*copy);
+    }
 	resolved.emplace(source, value);
 	return value;
 }
@@ -189,15 +314,44 @@ IR::Value ActiveAddress(IR::Block& block, IR::Block::iterator before, IR::Value 
 } // namespace
 
 void AnalyzeTessellationPrograms(std::span<const uint32_t> local, std::span<const uint32_t> control,
-                                 ShaderTessellationInputInfo& info) {
-	const auto       local_program = Decoder::DecodeFrontProgram(local);
-	Decoder::Program control_program;
-	Decoder::DecodeProgram(control, control_program);
-	info.ls_stride = ReflectTessellationStride(local_program, true, info.input_control_points, 0u);
-	info.hs_stride = ReflectTessellationStride(control_program, false, info.output_control_points,
-	                                           info.ls_stride);
-	LOGF("Tessellation interface: input_cp=%u output_cp=%u ls_stride=%u hs_stride=%u\n",
-	     info.input_control_points, info.output_control_points, info.ls_stride, info.hs_stride);
+                                 ShaderTessellationInputInfo& info, bool use_cache) {
+    // Reflection depends only on the shader bytes and the point counts.
+    // Bounded, per-thread cache with exact byte comparisons (not addresses
+    // or a lossy hash): shader memory may be recycled by the guest.
+    struct Entry {
+        std::vector<uint32_t> local, control;
+        uint32_t input_cp, output_cp, ls, hs;
+    };
+    static thread_local std::deque<Entry> cache;
+    constexpr size_t max_entries=32, max_bytes=256*1024;
+    const auto equal=[](const auto& stored, std::span<const uint32_t> code) {
+        return stored.size()==code.size() &&
+            (code.empty() || std::memcmp(stored.data(),code.data(),code.size_bytes())==0);
+    };
+    const bool cacheable=use_cache && local.size_bytes()+control.size_bytes()<=max_bytes;
+    if(cacheable) {
+        for(auto it=cache.begin();it!=cache.end();++it) {
+            if(it->input_cp!=info.input_control_points || it->output_cp!=info.output_control_points ||
+               !equal(it->local,local) || !equal(it->control,control))continue;
+            info.ls_stride=it->ls;info.hs_stride=it->hs;
+            if(it!=cache.begin()) {
+                auto entry=std::move(*it);cache.erase(it);cache.push_front(std::move(entry));
+            }
+            return;
+        }
+    }
+    const auto local_program=Decoder::DecodeFrontProgram(local);
+    Decoder::Program control_program;
+    Decoder::DecodeProgram(control,control_program);
+    info.ls_stride=ReflectTessellationStride(local_program,true,info.input_control_points,0u);
+    info.hs_stride=ReflectTessellationStride(control_program,false,info.output_control_points,info.ls_stride);
+    if(cacheable) {
+        cache.push_front({{local.begin(),local.end()},{control.begin(),control.end()},
+                          info.input_control_points,info.output_control_points,info.ls_stride,info.hs_stride});
+        if(cache.size()>max_entries)cache.pop_back();
+    }
+    LOGF("Tessellation interface: input_cp=%u output_cp=%u ls_stride=%u hs_stride=%u\n",
+         info.input_control_points,info.output_control_points,info.ls_stride,info.hs_stride);
 }
 
 void LowerTessellationMemory(IR::Program& program, const CompileOptions& options) {
@@ -261,11 +415,11 @@ void LowerTessellationMemory(IR::Program& program, const CompileOptions& options
 					kind = TessellationAttribute::Factor;
 					factors += components;
 				} else {
-					kind = write ? TessellationAttribute::ControlOutput
-					             : TessellationAttribute::EvaluationInput;
-					EXIT_NOT_IMPLEMENTED(write
-					                         ? options.stage != ShaderType::TessellationControl
-					                         : options.stage != ShaderType::TessellationEvaluation);
+					kind = options.stage==ShaderType::TessellationControl
+                        ? TessellationAttribute::ControlOutput
+                        : TessellationAttribute::EvaluationInput;
+                    EXIT_NOT_IMPLEMENTED(write ? options.stage!=ShaderType::TessellationControl :
+                        (options.stage!=ShaderType::TessellationEvaluation && options.stage!=ShaderType::TessellationControl));
 					if (address.IsImmediate() &&
 					    address.U32() >= tess.hs_stride * tess.output_control_points) {
 						EXIT_NOT_IMPLEMENTED(!write);
