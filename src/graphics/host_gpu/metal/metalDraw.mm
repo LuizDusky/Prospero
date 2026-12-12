@@ -765,28 +765,39 @@ void MetalDrawExecutor::Draw(Prospero::PrimitiveType prim_type,
 		}
 	}
 
-	if (prim_type == Prospero::PrimitiveType::kTriFan && vertex_count > 3) {
+	if (Prospero::UsesTriangleFan(prim_type) && vertex_count > 3) {
         if(PR::Enabled() && PR::Get().Current()) {PR::Get().Cancel();encoder=MetalContext::Instance().GetActiveRenderEncoder();}
 		// Metal has no triangle fan topology. Index each triangle back to the
 		// first guest vertex while preserving the shader's vertex/instance IDs.
 		const auto index_count = static_cast<uint64_t>(vertex_count - 2u) * 3u;
-		const auto indices = MetalBufferManager::Instance().AllocateDynamic(index_count * sizeof(uint32_t),
-		                                                                   alignof(uint32_t));
-		if (!indices.IsValid() || indices.cpu_addr == nullptr) {
-			return;
+		id<MTLBuffer> buffer = nil;
+		NSUInteger offset = 0;
+		if (vertex_count == 4) {
+			static id<MTLBuffer> quad = nil;
+			if (!quad || quad.device != encoder.device) {
+				const uint32_t corners[] = {0, 1, 2, 0, 2, 3};
+				quad = [encoder.device newBufferWithBytes:corners length:sizeof(corners) options:MTLResourceStorageModeShared];
+			}
+			buffer = quad;
 		}
-		auto* data = static_cast<uint32_t*>(indices.cpu_addr);
-		for (uint32_t i = 1; i < vertex_count - 1u; ++i) {
-			*data++ = 0;
-			*data++ = i;
-			*data++ = i + 1u;
+		if (!buffer) {
+			const auto indices = MetalBufferManager::Instance().AllocateDynamic(index_count * sizeof(uint32_t), alignof(uint32_t));
+			if (!indices.IsValid() || indices.cpu_addr == nullptr) return;
+			auto* data = static_cast<uint32_t*>(indices.cpu_addr);
+			for (uint32_t i = 1; i < vertex_count - 1u; ++i) {
+				*data++ = 0;
+				*data++ = i;
+				*data++ = i + 1u;
+			}
+			buffer = indices.buffer;
+			offset = indices.offset;
 		}
 		PassTimerItem();
 		[encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
 		                    indexCount:index_count
 		                     indexType:MTLIndexTypeUInt32
-		                   indexBuffer:indices.buffer
-		             indexBufferOffset:indices.offset
+		                   indexBuffer:buffer
+		             indexBufferOffset:offset
 		                 instanceCount:instance_count
 		                     baseVertex:first_vertex
 		                   baseInstance:first_instance];

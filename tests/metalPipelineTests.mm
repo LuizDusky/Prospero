@@ -468,6 +468,46 @@ static unsigned ComputeIndirect(id<MTLDevice> device) {
 	return failures;
 }
 
+static unsigned DirectPolygonPixels(id<MTLDevice> device, id<MTLLibrary> library) {
+	using namespace Libs::Graphics::Metal;
+	using Libs::Graphics::Prospero::PrimitiveType;
+	auto pipeline = [MTLRenderPipelineDescriptor new];
+	pipeline.vertexFunction = [library newFunctionWithName:@"polygon"];
+	pipeline.fragmentFunction = [library newFunctionWithName:@"redc"];
+	pipeline.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	auto state = [device newRenderPipelineStateWithDescriptor:pipeline error:nil];
+	auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+	                                                               width:8 height:8 mipmapped:NO];
+	desc.storageMode = MTLStorageModeShared;
+	desc.usage = MTLTextureUsageRenderTarget;
+	auto target = [device newTextureWithDescriptor:desc];
+	if (!state || !target) return 1;
+	MetalRenderPassDesc pass{};
+	pass.color_attachment_count = 1;
+	pass.color_attachments[0].texture = target;
+	pass.color_attachments[0].load_action = MTLLoadActionClear;
+	pass.color_attachments[0].store_action = MTLStoreActionStore;
+	auto& draw = MetalDrawExecutor::Instance();
+	for (auto topology : {PrimitiveType::kPolygon, PrimitiveType::kTriFan}) {
+		if (!draw.BeginRenderPass(pass)) return 1;
+		draw.SetRenderPipeline(state);
+		draw.SetViewport(0,0,8,8,0,1);
+		draw.SetScissor(0,0,8,8);
+		draw.Draw(topology, 4, 1, 5, 2);
+		draw.EndRenderPass();
+		auto& ctx = MetalContext::Instance();
+		auto command = ctx.GetCurrentCommandBuffer();
+		ctx.CommitCommandBuffer(true);
+		if (command.status != MTLCommandBufferStatusCompleted) return 1;
+		std::array<uint8_t, 8*8*4> pixels{};
+		[target getBytes:pixels.data() bytesPerRow:32 fromRegion:MTLRegionMake2D(0,0,8,8) mipmapLevel:0];
+		for (size_t i = 0; i < pixels.size(); i += 4)
+			if (pixels[i] != 255 || pixels[i+1] || pixels[i+2] || pixels[i+3] != 255) return 1;
+	}
+	std::puts("PASS: four-vertex polygon and fan cover 64 pixels with nonzero base vertex and instance");
+	return 0;
+}
+
 static unsigned MultipleTargets(id<MTLDevice> device, Libs::Graphics::Metal::MetalPipelineManager& manager,
                                 id<MTLFunction> vertex, id<MTLFunction> fragment) {
 	using namespace Libs::Graphics;
@@ -1676,6 +1716,9 @@ int main(int argc, char** argv) {
 		NSError* error = nil;
 		NSString* source = @"#include <metal_stdlib>\nusing namespace metal;\n"
 		    "vertex float4 vs(uint id [[vertex_id]]) { const float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)}; return float4(p[id],0,1); }\n"
+		    "vertex float4 polygon(uint id [[vertex_id]], uint instance [[instance_id]]) {"
+		    " const float2 p[4]={float2(-1,-1),float2(1,-1),float2(1,1),float2(-1,1)};"
+		    " return instance==2 && id>=5 && id<9 ? float4(p[id-5],0,1) : float4(2,2,0,1); }\n"
 		    "struct D { float depth [[depth(any)]]; }; fragment D depth_only() { D d; d.depth=0.25f; return d; }\n"
 		    "fragment float4 color() { return float4(0.5f,0,0,1); }\n"
 		    "fragment float4 redc() { return float4(1,0,0,1); }\n"
@@ -1686,6 +1729,8 @@ int main(int argc, char** argv) {
 		options.languageVersion = MTLLanguageVersion3_0; // Match the native shader manager.
 		id<MTLLibrary> library = [device newLibraryWithSource:source options:options error:&error];
 		if (!library) { std::fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 1; }
+		if (DirectPolygonPixels(device, library)) return 1;
+		if (argc == 2 && std::strcmp(argv[1], "--direct-polygon") == 0) return 0;
 		if (!PreparedFramePixels(device)) { std::fprintf(stderr,"prepared frame pixel mismatch\n"); return 1; }
 		if (RenderStateCachePixels(device, library)) return 1;
         MetalPipelineManager manager;

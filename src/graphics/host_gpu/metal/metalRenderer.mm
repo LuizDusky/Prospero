@@ -8069,7 +8069,7 @@ static bool CanPrepareRenderDraw(const ShaderStageRuntime& stage) {
 }
 static bool PrepareRenderEligible(const ShaderVertexInputInfo& vertex,const ShaderPixelInputInfo& pixel,
                                   bool pixel_active,Prospero::PrimitiveType prim,bool indirect) {
-    if(!PreparedRender::Enabled() || indirect || prim==Prospero::PrimitiveType::kTriFan ||
+    if(!PreparedRender::Enabled() || indirect || Prospero::UsesTriangleFan(prim) ||
        PassTraceActive() || PassTimerEnabled() || KYTY_ENV("KYTY_ARGENC_GFX") ||
        KYTY_ENV("KYTY_VS_DBG") || KYTY_ENV("KYTY_BIND_TRACE"))return false;
     return CanPrepareRenderDraw(vertex.stage) && (!pixel_active || CanPrepareRenderDraw(pixel.stage));

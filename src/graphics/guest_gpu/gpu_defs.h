@@ -26,6 +26,10 @@ enum class PrimitiveType : uint32_t {
 	kPolygon            = 21,
 };
 
+constexpr bool UsesTriangleFan(PrimitiveType type) {
+	return type == PrimitiveType::kTriFan || type == PrimitiveType::kPolygon;
+}
+
 constexpr bool IsRectList(PrimitiveType type) {
 	return type == PrimitiveType::kRectList || type == PrimitiveType::kRectListLegacy;
 }
