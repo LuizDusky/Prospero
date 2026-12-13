@@ -54,6 +54,17 @@ int main(){@autoreleasepool{
     Check(b.bad_pixels==bad && b.zero_pixels==zero && bad>0,"before raw invalid count");
     for(unsigned k=0;k<3;++k)Check(b.nan[k]==nan[k]&&b.inf[k]==inf[k],"per-channel invalid classification");
     Check(a.bad_pixels==0 && a.zero_pixels==p.Samples,"actual clear changed only after snapshot");
+    for (unsigned row = 0; row < p.Grid; ++row) {
+        Check(a.valid[row] == p.Grid*p.Side*p.Side && a.peak[row] == 0, "black row after clear");
+        Check(b.valid[row] == p.Grid*p.Side*p.Side/2 && b.peak[row] == 2.0f, "finite blue peak");
+    }
+    std::array<uint8_t, HdrAuditPlan::Bytes> fixture{};
+    const uint32_t probes[] = {1u, 1u << 22, (30u << 6 | 63u) << 11};
+    for (unsigned row = 0; row < p.Grid; ++row)
+        std::memcpy(fixture.data()+row*p.Grid*p.TileBytes, &probes[row], 4);
+    const auto tiny = AnalyzePackedHdr(fixture.data(), p);
+    Check(tiny.peak[0] == 0x1p-20f && tiny.peak[1] == 0x1p-19f && tiny.peak[2] == 65024.0f,
+          "subnormal red and blue and largest finite green");
     std::printf("PASS: %u classified before words and %u after words; invalid before=%u after=%u; NaN RGB=%u/%u/%u; same physical command buffer\n",
         p.Samples,p.Samples,b.bad_pixels,a.bad_pixels,b.nan[0],b.nan[1],b.nan[2]);
 }}

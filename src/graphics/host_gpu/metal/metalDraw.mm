@@ -122,9 +122,11 @@ void EndHdrPassAudit(id<MTLCommandBuffer> cb){
         const auto b=AnalyzePackedHdr(rec->before.contents,rec->plan),a=AnalyzePackedHdr(rec->after.contents,rec->plan);
         std::string labels;
         for(const auto& l:rec->labels){labels+=" | ";labels+=l;}
-        std::fprintf(stderr,"[HdrAudit] pass=%llu flip=%llu addr=%llx slot=%u load=%u draws=%u omitted=%u samples=%u before_bad=%u after_bad=%u before_nan=%u,%u,%u after_nan=%u,%u,%u before_inf=%u,%u,%u after_inf=%u,%u,%u before_first=%u:%08x after_first=%u:%08x%s\n",
+        std::fprintf(stderr,"[HdrAudit] pass=%llu flip=%llu addr=%llx slot=%u load=%u draws=%u omitted=%u samples=%u before_bad=%u after_bad=%u before_nan=%u,%u,%u after_nan=%u,%u,%u before_inf=%u,%u,%u after_inf=%u,%u,%u before_first=%u:%08x after_first=%u:%08x before_zero=%u after_zero=%u before_valid=%u,%u,%u after_valid=%u,%u,%u before_peak=%.8g,%.8g,%.8g after_peak=%.8g,%.8g,%.8g%s\n",
             (unsigned long long)rec->number,(unsigned long long)rec->flip,(unsigned long long)rec->address,rec->slot,rec->load,rec->draws,rec->omitted,rec->plan.Samples,b.bad_pixels,a.bad_pixels,
-            b.nan[0],b.nan[1],b.nan[2],a.nan[0],a.nan[1],a.nan[2],b.inf[0],b.inf[1],b.inf[2],a.inf[0],a.inf[1],a.inf[2],b.first_bad,b.first_word,a.first_bad,a.first_word,labels.c_str());
+            b.nan[0],b.nan[1],b.nan[2],a.nan[0],a.nan[1],a.nan[2],b.inf[0],b.inf[1],b.inf[2],a.inf[0],a.inf[1],a.inf[2],b.first_bad,b.first_word,a.first_bad,a.first_word,
+            b.zero_pixels,a.zero_pixels,b.valid[0],b.valid[1],b.valid[2],a.valid[0],a.valid[1],a.valid[2],
+            b.peak[0],b.peak[1],b.peak[2],a.peak[0],a.peak[1],a.peak[2],labels.c_str());
     }];
 }
 void KytyFaultOpSet(const char* label) {

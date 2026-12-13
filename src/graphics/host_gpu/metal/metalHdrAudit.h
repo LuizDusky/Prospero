@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <cmath>
 #include "graphics/host_gpu/metal/metalOrder.h"
 
 namespace Libs::Graphics::Metal {
@@ -22,6 +23,10 @@ struct HdrAuditPlan {
 };
 struct HdrAuditStats {
     unsigned nan[3]{},inf[3]{},bad_pixels=0,zero_pixels=0;
+    // Peak finite channel in the top, middle and bottom sample rows.
+    // A zero peak with no valid samples is not a black region.
+    std::array<unsigned, HdrAuditPlan::Grid> valid{};
+    std::array<float, HdrAuditPlan::Grid> peak{};
     unsigned first_bad=UINT32_MAX,first_word=0;
 };
 inline HdrAuditStats AnalyzePackedHdr(const void* data,const HdrAuditPlan& p) {
@@ -43,6 +48,17 @@ inline HdrAuditStats AnalyzePackedHdr(const void* data,const HdrAuditPlan& p) {
         if(bad){
             ++s.bad_pixels;
             if(s.first_bad==UINT32_MAX){s.first_bad=(p.Y(t)+y)*p.width+p.X(t)+x;s.first_word=word;}
+        } else {
+            const auto row = t / p.Grid;
+            ++s.valid[row];
+            for (unsigned k = 0; k < 3; ++k) {
+                const unsigned bits = k == 2 ? 5 : 6;
+                const int exponent = int(c[k] >> bits);
+                const unsigned hidden = 1u << bits;
+                const unsigned significand = (c[k] & (hidden - 1)) + (exponent ? hidden : 0u);
+                const float value = std::ldexp(float(significand), std::max(1, exponent) - 15 - int(bits));
+                s.peak[row] = std::max(s.peak[row], value);
+            }
         }
         s.zero_pixels+=word==0;
     }
