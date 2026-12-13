@@ -2,6 +2,7 @@
 // Tiled guest memory -> texture -> tiled guest memory must reproduce the reference layout of guest_gpu/tile.cpp exactly.
 #include "graphics/host_gpu/metal/metalTiling.h"
 #include "graphics/host_gpu/metal/metalCubeRt.h"
+#include "graphics/host_gpu/metal/metalCubeAudit.h"
 #include "graphics/host_gpu/metal/metalCubeSnapshot.h"
 #include "graphics/host_gpu/metal/metalLegacyDetile.h"
 
@@ -140,6 +141,11 @@ static void TestLayeredReflectionTarget(id<MTLDevice> device, id<MTLCommandQueue
     clear(0, 24, MTLClearColorMake(0, 0, 0, 1));
     clear(6, 18, MTLClearColorMake(0, 1, 0, 1));
     clear(6, 6, MTLClearColorMake(1, 0, 0, 1));
+    auto pipeline = MakeCubeAudit(device);
+    auto encoder = [cb computeCommandEncoder];
+    auto result = EncodeCubeAudit(encoder, pipeline, array);
+    [encoder endEncoding];
+    Check(result != nil, "reflection probe encoding", "reflection", 4);
     [cb commit];
     [cb waitUntilCompleted];
     Check(cb.status == MTLCommandBufferStatusCompleted, "layered clear completion", "reflection", 4);
@@ -148,6 +154,11 @@ static void TestLayeredReflectionTarget(id<MTLDevice> device, id<MTLCommandQueue
         [array getBytes:&word bytesPerRow:4 bytesPerImage:4 fromRegion:MTLRegionMake2D(32,32,1,1)
             mipmapLevel:0 slice:i];
         const uint32_t expected = i < 6 ? 0u : i < 12 ? 0x3c0u : (0x3c0u << 11);
+        if (result && cb.status == MTLCommandBufferStatusCompleted) {
+            auto row = CubeRow(static_cast<const CubeLane*>(result.contents), i);
+            Check(!row.invalid && row.nonzero == (i < 6 ? 0u : 4096u) && row.count == 4096 &&
+                  row.peak == (i < 6 ? 0.f : 1.f), "reflection probe counts", "reflection", 4, i);
+        }
         Check(word == expected, "layered clear isolation", "reflection", 4, i);
     }
 }

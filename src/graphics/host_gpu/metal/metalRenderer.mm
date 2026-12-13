@@ -6258,6 +6258,29 @@ static void BindMetalShaderResources(const ShaderVertexInputInfo& vs_info,
                 auto prepared_array=PreparedLinearArrayFor(stage,i,tex,s_draw_seq.load(std::memory_order_relaxed),true);
                 id<MTLTexture> base_image = prepared_array ? prepared_array : constant_volume ? constant_volume :
                     constant_cube ? NullImageFor(*image,false,true) : GraphicsImageFor(tex,w,h,addr, image && image->resource_class==ShaderRecompiler::IR::ImageResourceClass::Sampled && !image->written && !image->atomic && !image->atomic64);
+                // Reflection maps can be sampled as an ordinary array alongside
+                // the cube array. Only a declared array can take all slices.
+                static const bool reflect_arrays = KYTY_ENV("KYTY_METAL_REFLECTION_ARRAYS") != nullptr;
+                if (reflect_arrays && image && tex.Type() == Prospero::ImageType::kColor2DArray &&
+                    tex.TileMode() == Prospero::TileMode::kStandard4KB && !tex.BaseArray5() &&
+                    tex.Depth() && !tex.BaseLevel() && !tex.LastLevel() && !tex.MaxMip() &&
+                    tex.Format() == Prospero::BufferFormat::k11_11_10Float && w == h && w <= 128 &&
+                    !prepared_array && base_image.textureType == MTLTextureType2D) {
+                    const bool declared = image->dimension == ShaderRecompiler::Decoder::ImageDimension::Dim2DArray &&
+                        image->numeric_class == Prospero::TextureNumericClass::Float &&
+                        image->resource_class == ShaderRecompiler::IR::ImageResourceClass::Sampled &&
+                        !image->cube && !image->written && !image->atomic && !image->atomic64 && !image->depth_compare;
+                    if (declared) {
+                        auto array = GuestTextureCube(tex,addr,w,h,true);
+                        if (array && array.arrayLength == tex.Depth()+1u) base_image = array;
+                    }
+                    static std::set<std::tuple<uint64_t,uint64_t,unsigned>> traced;
+                    if (traced.size() < 96 && traced.emplace(addr,stage.program->shader_hash,unsigned(base_image.arrayLength)).second)
+                        std::fprintf(stderr,"[ReflectionArray] addr=%llx shader=%016llx dim=%u numeric=%u sampled=%u declared=%u guest=%u host=%lu\n",
+                            (unsigned long long)addr,(unsigned long long)stage.program->shader_hash,unsigned(image->dimension),
+                            unsigned(image->numeric_class),unsigned(image->resource_class),unsigned(declared),unsigned(tex.Depth()+1),
+                            (unsigned long)base_image.arrayLength);
+                }
 				// KYTY_LOG_TEX_UNIQ=<lo>,<hi>: every distinct sampled image in that flip range, with the non-zero ratio of the
 				// bound Metal object (finds images the game samples that nobody filled).
 				if (const char* uq = KYTY_ENV("KYTY_LOG_TEX_UNIQ"); uq != nullptr && base_image != nil) {
