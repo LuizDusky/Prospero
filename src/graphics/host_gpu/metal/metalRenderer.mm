@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/metal/metalPresenter.h"
 #include "graphics/host_gpu/metal/metalSampler.h"
 #include "graphics/host_gpu/metal/metalTiling.h"
+#include "graphics/host_gpu/metal/metalCubeRt.h"
 #include "graphics/host_gpu/metal/metalLegacyDetile.h"
 #include "graphics/host_gpu/metal/metalAddressSpace.h"
 #include "graphics/guest_gpu/tile.h"
@@ -1190,7 +1191,7 @@ static id<MTLTexture> ConstantComputeCube(const ShaderRecompiler::IR::CompiledSh
 
 static id<MTLTexture> GpuWrittenArrayFor(const ShaderTextureResource& tex, uint32_t w, uint32_t h) {
 	if ((tex.Type() != Prospero::ImageType::kCube && tex.Type() != Prospero::ImageType::kColor2DArray) ||
-	    tex.BaseArray5() != 0 || tex.BaseLevel() > tex.LastLevel()) return nil;
+	    (tex.BaseArray5() != 0 && tex.Type() != Prospero::ImageType::kCube) || tex.BaseLevel() > tex.LastLevel()) return nil;
 	std::lock_guard<std::mutex> lock(s_cs_storage_mutex);
 	const auto it = s_cs_storage.find(tex.Base40());
 	if (it == s_cs_storage.end() || it->second.tile != tex.TileMode()) return nil;
@@ -1198,6 +1199,21 @@ static id<MTLTexture> GpuWrittenArrayFor(const ShaderTextureResource& tex, uint3
 	if (writer.textureType != MTLTextureType2DArray || writer.width != w || writer.height != h ||
 	    writer.arrayLength != uint32_t(tex.Depth()) + 1u || writer.mipmapLevelCount <= tex.LastLevel() ||
 	    writer.pixelFormat != MetalFormatFromBufferFormat(tex.Format())) return nil;
+    if (tex.BaseArray5() != 0) {
+        // Nonzero cube bases are relative to the same GPU allocation.
+        // Keep the full writer registered, even for multiple concurrent views.
+        static std::map<std::pair<void*, uint32_t>, std::pair<id<MTLTexture>, uint64_t>> views;
+        static uint64_t last_sweep = 0;
+        SweepViewCache(views, last_sweep);
+        const auto key = std::make_pair((__bridge void*)writer, uint32_t(tex.BaseArray5()));
+        if (auto found = views.find(key); found != views.end()) {
+            found->second.second = ViewCacheNow();
+            return found->second.first;
+        }
+        auto view = CubeArrayTail(writer, tex.BaseArray5(), tex.Depth());
+        if (view) views[key] = {view, ViewCacheNow()};
+        return view;
+    }
 	return writer;
 }
 

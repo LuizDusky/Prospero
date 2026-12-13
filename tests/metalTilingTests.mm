@@ -1,6 +1,7 @@
 // Standalone GPU regression test: tools/test_metal_tiling.sh
 // Tiled guest memory -> texture -> tiled guest memory must reproduce the reference layout of guest_gpu/tile.cpp exactly.
 #include "graphics/host_gpu/metal/metalTiling.h"
+#include "graphics/host_gpu/metal/metalCubeRt.h"
 #include "graphics/host_gpu/metal/metalLegacyDetile.h"
 
 #include <cstdio>
@@ -88,6 +89,101 @@ static void TestGuestTextureSnapshot() {
     Check(!ReadCpuTextureSnapshot(valid,MaxCpuTextureSnapshotBytes+1,out,reader) && calls==before,"oversized snapshot allocated","snapshot",2);
     Check(!ReadCpuTextureSnapshot(0,32,out,reader) && calls==before,"null address reached backing reader","snapshot",2);
 }
+static void TestCubeArrayTail(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+    auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                width:8 height:8 mipmapped:YES];
+    desc.textureType = MTLTextureType2DArray;
+    desc.arrayLength = 24;
+    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+    desc.storageMode = MTLStorageModeShared;
+    auto root = [device newTextureWithDescriptor:desc];
+    Check(root && CubeArrayTail(root, 0, 23) == root && !CubeArrayTail(root, 24, 23) &&
+          !CubeArrayTail(root, 1, 23) && !CubeArrayTail(root, 6, 24) && !CubeArrayTail(root, 6, 17),
+          "cube range validation", "cube-tail", 4);
+    auto cb = [queue commandBuffer];
+    for (unsigned face = 0; face < 24; ++face) {
+        auto rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        auto color = rp.colorAttachments[0];
+        color.texture = root;
+        color.slice = face;
+        color.level = 3;
+        color.loadAction = MTLLoadActionClear;
+        color.storeAction = MTLStoreActionStore;
+        color.clearColor = MTLClearColorMake(double(face + 1) / 255, 0, 0, 1);
+        [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+    }
+    [cb commit];
+    [cb waitUntilCompleted];
+    Check(cb.status == MTLCommandBufferStatusCompleted, "render cube tail", "cube-tail", 4);
+    for (unsigned base : {6u, 12u, 18u}) {
+        auto view = CubeArrayTail(root, base, 23);
+        Check(view.parentTexture == root && view.arrayLength == 24 - base &&
+              view.mipmapLevelCount == 4, "cube tail shape", "cube-tail", 4);
+        for (unsigned i = 0; i < view.arrayLength; ++i) {
+            uint8_t pixel[4]{};
+            [view getBytes:pixel bytesPerRow:4 bytesPerImage:4 fromRegion:MTLRegionMake2D(0,0,1,1)
+                   mipmapLevel:3 slice:i];
+            Check(pixel[0] == base + i + 1, "cube tail physical layer", "cube-tail", 4);
+        }
+    }
+    std::puts("cube-tail: 36 exact mip reads from three overlapping array views");
+}
+
+static void TestCubePlanes(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+    constexpr unsigned side = 8;
+    const auto makePlane = [&](MTLPixelFormat format) {
+        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:side height:side mipmapped:NO];
+        desc.textureType = MTLTextureType2DArray;
+        desc.arrayLength = 6;
+        desc.storageMode = MTLStorageModePrivate;
+        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        CubeRtFaces plane;
+        Check(plane.Init([device newTextureWithDescriptor:desc]), "plane views", "cube-planes", 4);
+        return plane;
+    };
+    auto depth = makePlane(MTLPixelFormatDepth32Float);
+    auto stencil = makePlane(MTLPixelFormatStencil8);
+    if (!depth.root || !stencil.root) return;
+    auto cb = [queue commandBuffer];
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        auto rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.renderTargetArrayLength = pass == 0 ? 6 : 1;
+        rp.depthAttachment.texture = pass == 0 ? depth.root : depth.Face(3);
+        rp.stencilAttachment.texture = pass == 0 ? stencil.root : stencil.Face(3);
+        rp.depthAttachment.loadAction = pass == 2 ? MTLLoadActionLoad : MTLLoadActionClear;
+        rp.stencilAttachment.loadAction = pass == 1 ? MTLLoadActionLoad : MTLLoadActionClear;
+        rp.depthAttachment.clearDepth = pass == 0 ? 0.25 : 0.75;
+        rp.stencilAttachment.clearStencil = pass == 0 ? 17 : 53;
+        rp.depthAttachment.storeAction = MTLStoreActionStore;
+        rp.stencilAttachment.storeAction = MTLStoreActionStore;
+        auto enc = [cb renderCommandEncoderWithDescriptor:rp];
+        [enc endEncoding];
+    }
+    constexpr unsigned pitch = 256, stride = pitch * side;
+    auto output = [device newBufferWithLength:12 * stride options:MTLResourceStorageModeShared];
+    auto blit = [cb blitCommandEncoder];
+    for (unsigned i = 0; i < 12; ++i) {
+        [blit copyFromTexture:(i < 6 ? depth.root : stencil.root) sourceSlice:i % 6 sourceLevel:0
+              sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(side, side, 1)
+              toBuffer:output destinationOffset:i * stride destinationBytesPerRow:pitch destinationBytesPerImage:stride];
+    }
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    Check(cb.status == MTLCommandBufferStatusCompleted, "plane completion", "cube-planes", 4);
+    auto* bytes = static_cast<const uint8_t*>(output.contents);
+    for (unsigned i = 0; i < 6; ++i) {
+        for (unsigned y = 0; y < side; ++y) {
+            const auto* row = bytes + i * stride + y * pitch;
+            for (unsigned x = 0; x < side; ++x) {
+                Check(reinterpret_cast<const float*>(row)[x] == (i == 3 ? 0.75f : 0.25f), "depth", "cube-planes", 4);
+                Check(row[6 * stride + x] == (i == 3 ? 53 : 17), "stencil", "cube-planes", 1);
+            }
+        }
+    }
+    std::puts("cube-planes: independent depth and stencil loads across six slices");
+}
+
 int main() {
     TestGuestTextureSnapshot();
 	TestLegacyDetile<1>(); TestLegacyDetile<2>(); TestLegacyDetile<4>(); TestLegacyDetile<8>(); TestLegacyDetile<16>();
@@ -97,6 +193,8 @@ int main() {
 		id<MTLDevice> device = MTLCreateSystemDefaultDevice();
 		if (device == nil) { std::fprintf(stderr, "Metal device unavailable\n"); return 1; }
 		id<MTLCommandQueue> queue = [device newCommandQueue];
+        TestCubePlanes(device,queue);
+        TestCubeArrayTail(device,queue);
 		const TileBlockFamily families[] = {TileBlockFamily::Standard256B, TileBlockFamily::Standard4KB, TileBlockFamily::Standard64KB,
 		                                    TileBlockFamily::Prt64KB, TileBlockFamily::RenderTarget64KB, TileBlockFamily::Depth64KB};
 		const char* names[] = {"Std256B", "Std4KB", "Std64KB", "Prt64KB", "RT64KB", "Depth64KB"};
