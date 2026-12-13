@@ -89,6 +89,42 @@ static void TestGuestTextureSnapshot() {
     Check(!ReadCpuTextureSnapshot(valid,MaxCpuTextureSnapshotBytes+1,out,reader) && calls==before,"oversized snapshot allocated","snapshot",2);
     Check(!ReadCpuTextureSnapshot(0,32,out,reader) && calls==before,"null address reached backing reader","snapshot",2);
 }
+static void TestLayeredReflectionTarget(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+    auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float
+                width:64 height:64 mipmapped:NO];
+    desc.textureType = MTLTextureType2DArray;
+    desc.arrayLength = 24;
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
+                 MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
+    auto array = [device newTextureWithDescriptor:desc];
+    auto cb = [queue commandBuffer];
+    auto clear = [&](unsigned first, unsigned count, MTLClearColor value) {
+        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.renderTargetArrayLength = count;
+        auto color = pass.colorAttachments[0];
+        color.texture = array;
+        color.slice = first;
+        color.loadAction = MTLLoadActionClear;
+        color.storeAction = MTLStoreActionStore;
+        color.clearColor = value;
+        [[cb renderCommandEncoderWithDescriptor:pass] endEncoding];
+    };
+    clear(0, 24, MTLClearColorMake(0, 0, 0, 1));
+    clear(6, 18, MTLClearColorMake(0, 1, 0, 1));
+    clear(6, 6, MTLClearColorMake(1, 0, 0, 1));
+    [cb commit];
+    [cb waitUntilCompleted];
+    Check(cb.status == MTLCommandBufferStatusCompleted, "layered clear completion", "reflection", 4);
+    for (unsigned i = 0; i < 24; ++i) {
+        uint32_t word = ~0u;
+        [array getBytes:&word bytesPerRow:4 bytesPerImage:4 fromRegion:MTLRegionMake2D(32,32,1,1)
+            mipmapLevel:0 slice:i];
+        const uint32_t expected = i < 6 ? 0u : i < 12 ? 0x3c0u : (0x3c0u << 11);
+        Check(word == expected, "layered clear isolation", "reflection", 4, i);
+    }
+}
+
 static void TestCubeArrayTail(id<MTLDevice> device, id<MTLCommandQueue> queue) {
     auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                 width:8 height:8 mipmapped:YES];
@@ -195,6 +231,7 @@ int main() {
 		id<MTLCommandQueue> queue = [device newCommandQueue];
         TestCubePlanes(device,queue);
         TestCubeArrayTail(device,queue);
+        TestLayeredReflectionTarget(device,queue);
 		const TileBlockFamily families[] = {TileBlockFamily::Standard256B, TileBlockFamily::Standard4KB, TileBlockFamily::Standard64KB,
 		                                    TileBlockFamily::Prt64KB, TileBlockFamily::RenderTarget64KB, TileBlockFamily::Depth64KB};
 		const char* names[] = {"Std256B", "Std4KB", "Std64KB", "Prt64KB", "RT64KB", "Depth64KB"};
