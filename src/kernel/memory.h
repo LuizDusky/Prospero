@@ -121,6 +121,8 @@ bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_
 bool                   TryWriteAprFileData(uint64_t vaddr,const void* data,uint32_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   TryReadGpuCleanBacking(uint64_t vaddr, void* data, uint64_t size);
+// False also covers missing mappings and GPU-owned data.
+bool                   MatchesGpuCleanBacking(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   GetGuestBackingAlias(uint64_t* base, uint64_t* size);
 bool                   TryGetGuestBackingOffset(uint64_t vaddr, uint64_t size, uint64_t* backing_offset);

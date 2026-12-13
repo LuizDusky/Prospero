@@ -151,20 +151,32 @@ static void TestCubeSnapshot() {
         std::memcpy(dst, backing.data(), size);
         return true;
     };
+    unsigned comparisons = 0;
+    auto matches = [&](const uint8_t* expected, size_t size) {
+        ++comparisons;
+        return size == backing.size() && std::memcmp(expected, backing.data(), size) == 0;
+    };
     using R = CubeSnapshot::Result;
-    Check(snapshot.Check(0, backing.size(), scratch, read) == R::Replace, "initial empty upload", "cube", 4);
+    Check(snapshot.Check(0, backing.size(), scratch, read, matches) == R::Replace, "initial empty upload", "cube", 4);
     snapshot = {std::move(scratch), 0};
     backing.back() = 17;
-    Check(snapshot.Check(0, backing.size(), scratch, read) == R::Reuse && reads == 1, "same flip", "cube", 4);
-    Check(snapshot.Check(1, backing.size(), scratch, [](auto,auto){return false;}) == R::Unavailable &&
+    Check(snapshot.Check(0, backing.size(), scratch, read, matches) == R::Reuse && reads == 1 && comparisons == 0, "same flip", "cube", 4);
+    Check(snapshot.Check(1, backing.size(), scratch, [](auto,auto){return false;}, [](auto,auto){return false;}) == R::Unavailable &&
           snapshot.flip == 0, "dirty backing", "cube", 4);
-    Check(snapshot.Check(1, backing.size(), scratch, read) == R::Replace && snapshot.bytes.back() == 0,
+    Check(snapshot.Check(1, backing.size(), scratch, read, matches) == R::Replace && snapshot.bytes.back() == 0,
           "late face upload preserves previous snapshot", "cube", 4);
     snapshot = {std::move(scratch), 1};
-    Check(snapshot.Check(2, backing.size(), scratch, read) == R::Reuse &&
-          snapshot.Check(2, backing.size(), scratch, read) == R::Reuse && reads == 3, "unchanged cube", "cube", 4);
+    scratch.clear();
+    Check(snapshot.Check(2, backing.size(), scratch, read, matches) == R::Reuse &&
+          snapshot.Check(2, backing.size(), scratch, read, matches) == R::Reuse && reads == 2 && comparisons == 2 && scratch.empty(), "unchanged cube", "cube", 4);
     backing.back() = 0;
-    Check(snapshot.Check(3, backing.size(), scratch, read) == R::Replace, "return to black", "cube", 4);
+    Check(snapshot.Check(3, backing.size(), scratch, read, matches) == R::Replace, "return to black", "cube", 4);
+    backing.back() = 17;
+    Check(snapshot.Check(4, backing.size(), scratch, read, [](auto,auto){return false;}) == R::Reuse &&
+          reads == 4 && snapshot.flip == 4, "unchanged after retry", "cube", 4);
+    backing.resize(backing.size() + 1);
+    Check(snapshot.Check(4, backing.size(), scratch, read, matches) == R::Replace &&
+          comparisons == 3, "changed size bypasses comparison", "cube", 4);
 }
 
 static void TestLayeredReflectionTarget(id<MTLDevice> device, id<MTLCommandQueue> queue) {

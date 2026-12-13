@@ -11,10 +11,15 @@ struct CubeSnapshot {
     uint64_t flip = 0;
 
     enum class Result { Reuse, Replace, Unavailable };
-    template<class Read>
-    Result Check(uint64_t now, std::size_t size, std::vector<uint8_t>& scratch, Read read) {
+    template<class Read, class Matches>
+    Result Check(uint64_t now, std::size_t size, std::vector<uint8_t>& scratch, Read read, Matches matches) {
         if (!size) return Result::Unavailable;
-        if (flip == now && bytes.size() == size) return Result::Reuse;
+        if (bytes.size() == size && (flip == now || matches(bytes.data(), size))) {
+            flip = now;
+            return Result::Reuse;
+        }
+        // A mismatch can also mean unavailable backing. Recheck ownership on
+        // the actual read and never upload or advance on a failed read.
         scratch.resize(size);
         if (!read(scratch.data(), size)) return Result::Unavailable;
         if (bytes != scratch) return Result::Replace;

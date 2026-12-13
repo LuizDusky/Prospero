@@ -966,7 +966,7 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 	       g_guest_address_space->TryReadBacking(vaddr, data, size);
 }
 
-bool TryReadGpuCleanBacking(uint64_t vaddr, void* data, uint64_t size) {
+static bool CanReadGpuBacking(uint64_t vaddr, uint64_t size) {
 	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
 		if (!Graphics::GuestGpu::IsGpuThread() ||
 		    GetGpuResources().GetBufferCache().HasGpuDirtyBytes(vaddr, size) ||
@@ -974,7 +974,16 @@ bool TryReadGpuCleanBacking(uint64_t vaddr, void* data, uint64_t size) {
 			return false;
 		}
 	}
-	return TryReadBacking(vaddr, data, size);
+	return true;
+}
+
+bool TryReadGpuCleanBacking(uint64_t vaddr, void* data, uint64_t size) {
+	return CanReadGpuBacking(vaddr, size) && TryReadBacking(vaddr, data, size);
+}
+
+bool MatchesGpuCleanBacking(uint64_t vaddr, const void* data, uint64_t size) {
+	return g_guest_address_space != nullptr && CanReadGpuBacking(vaddr, size) &&
+	       g_guest_address_space->MatchesBacking(vaddr, data, size);
 }
 
 uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size) {

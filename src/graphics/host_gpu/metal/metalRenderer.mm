@@ -4666,13 +4666,11 @@ static bool ExactZeroRefresh(uint64_t addr,CachedGuestTex& e,uint64_t serial){
     for(auto& snapshot:s_zero_refresh_copies){
         if(snapshot.addr!=addr || snapshot.serial!=e.serial || snapshot.raw.size()!=e.src_bytes)continue;
         const auto start=std::chrono::steady_clock::now();
-        static std::vector<uint8_t> raw;
-        raw.resize(snapshot.raw.size());
-        if(!LibKernel::Memory::TryReadGpuCleanBacking(addr,raw.data(),raw.size()) || raw!=snapshot.raw)return false;
+        if(!LibKernel::Memory::MatchesGpuCleanBacking(addr,snapshot.raw.data(),snapshot.raw.size()))return false;
         snapshot.serial=e.serial=serial;
         e.checked_flip=Libs::Graphics::TraceWindow::g_flip.load(std::memory_order_relaxed);
         static uint64_t hits=0,bytes=0,ns=0;
-        ++hits;bytes+=raw.size();ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count();
+        ++hits;bytes+=snapshot.raw.size();ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count();
         if(hits<=4 || hits%50==0)std::fprintf(stderr,"[ExactZeroRefresh] hits=%llu verified_bytes=%llu compare_ms=%.3f\n",(unsigned long long)hits,(unsigned long long)bytes,double(ns)/1e6);
         return true;
     }
@@ -5266,6 +5264,8 @@ static id<MTLTexture> GuestTextureCube(const ShaderTextureResource& guest, uint6
         auto& prior = it == array_cache.end() ? initial : it->second.snapshot;
         auto result = prior.Check(flip,layout.total_size,source,[addr](uint8_t* dst, size_t bytes) {
             return LibKernel::Memory::TryReadGpuCleanBacking(addr,dst,bytes);
+        },[addr](const uint8_t* expected, size_t bytes) {
+            return LibKernel::Memory::MatchesGpuCleanBacking(addr,expected,bytes);
         });
         if (result == CubeSnapshot::Result::Unavailable) return nil;
         if (result == CubeSnapshot::Result::Reuse) return it->second.texture;

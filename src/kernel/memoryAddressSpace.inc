@@ -223,6 +223,18 @@ public:
 		    });
 	}
 
+	bool MatchesBacking(uint64_t vaddr, const void* data, uint64_t size) {
+		if (data == nullptr) {
+			return false;
+		}
+		const auto* expected = static_cast<const uint8_t*>(data);
+		bool equal = true;
+		// Validate the complete range and compare under the same mapping lock as a read.
+		return TryTransferBacking(vaddr, size, [&](const uint8_t* backing, uint64_t offset, size_t bytes) {
+			equal = equal && std::memcmp(backing, expected + offset, bytes) == 0;
+		}) && equal;
+	}
+
 	bool TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size) {
 		if (!IsAvailable() || data == nullptr || size == 0 || UINT64_MAX - vaddr < size) {
 			return false;
@@ -794,6 +806,10 @@ public:
 
 	bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 		return m_backing->TryReadBacking(vaddr, data, size);
+	}
+
+	bool MatchesBacking(uint64_t vaddr, const void* data, uint64_t size) {
+		return m_backing->MatchesBacking(vaddr, data, size);
 	}
 
 	bool TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size) {
