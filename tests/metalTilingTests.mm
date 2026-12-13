@@ -2,6 +2,7 @@
 // Tiled guest memory -> texture -> tiled guest memory must reproduce the reference layout of guest_gpu/tile.cpp exactly.
 #include "graphics/host_gpu/metal/metalTiling.h"
 #include "graphics/host_gpu/metal/metalCubeRt.h"
+#include "graphics/host_gpu/metal/metalCubeSnapshot.h"
 #include "graphics/host_gpu/metal/metalLegacyDetile.h"
 
 #include <cstdio>
@@ -89,6 +90,32 @@ static void TestGuestTextureSnapshot() {
     Check(!ReadCpuTextureSnapshot(valid,MaxCpuTextureSnapshotBytes+1,out,reader) && calls==before,"oversized snapshot allocated","snapshot",2);
     Check(!ReadCpuTextureSnapshot(0,32,out,reader) && calls==before,"null address reached backing reader","snapshot",2);
 }
+static void TestCubeSnapshot() {
+    CubeSnapshot snapshot;
+    std::vector<uint8_t> scratch;
+    std::vector<uint8_t> backing(12 * 4096);
+    unsigned reads = 0;
+    auto read = [&](uint8_t* dst, size_t size) {
+        ++reads;
+        std::memcpy(dst, backing.data(), size);
+        return true;
+    };
+    using R = CubeSnapshot::Result;
+    Check(snapshot.Check(0, backing.size(), scratch, read) == R::Replace, "initial empty upload", "cube", 4);
+    snapshot = {std::move(scratch), 0};
+    backing.back() = 17;
+    Check(snapshot.Check(0, backing.size(), scratch, read) == R::Reuse && reads == 1, "same flip", "cube", 4);
+    Check(snapshot.Check(1, backing.size(), scratch, [](auto,auto){return false;}) == R::Unavailable &&
+          snapshot.flip == 0, "dirty backing", "cube", 4);
+    Check(snapshot.Check(1, backing.size(), scratch, read) == R::Replace && snapshot.bytes.back() == 0,
+          "late face upload preserves previous snapshot", "cube", 4);
+    snapshot = {std::move(scratch), 1};
+    Check(snapshot.Check(2, backing.size(), scratch, read) == R::Reuse &&
+          snapshot.Check(2, backing.size(), scratch, read) == R::Reuse && reads == 3, "unchanged cube", "cube", 4);
+    backing.back() = 0;
+    Check(snapshot.Check(3, backing.size(), scratch, read) == R::Replace, "return to black", "cube", 4);
+}
+
 static void TestLayeredReflectionTarget(id<MTLDevice> device, id<MTLCommandQueue> queue) {
     auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float
                 width:64 height:64 mipmapped:NO];
@@ -231,6 +258,7 @@ int main() {
 		id<MTLCommandQueue> queue = [device newCommandQueue];
         TestCubePlanes(device,queue);
         TestCubeArrayTail(device,queue);
+        TestCubeSnapshot();
         TestLayeredReflectionTarget(device,queue);
 		const TileBlockFamily families[] = {TileBlockFamily::Standard256B, TileBlockFamily::Standard4KB, TileBlockFamily::Standard64KB,
 		                                    TileBlockFamily::Prt64KB, TileBlockFamily::RenderTarget64KB, TileBlockFamily::Depth64KB};

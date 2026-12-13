@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/metal/metalSampler.h"
 #include "graphics/host_gpu/metal/metalTiling.h"
 #include "graphics/host_gpu/metal/metalCubeRt.h"
+#include "graphics/host_gpu/metal/metalCubeSnapshot.h"
 #include "graphics/host_gpu/metal/metalLegacyDetile.h"
 #include "graphics/host_gpu/metal/metalAddressSpace.h"
 #include "graphics/guest_gpu/tile.h"
@@ -5224,18 +5225,24 @@ static id<MTLTexture> GuestTextureCube(const ShaderTextureResource& guest, uint6
                                       uint32_t width, uint32_t height, bool strict_array=false) {
 	using Key = std::tuple<uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
 	static std::map<Key, id<MTLTexture>> cache;
-    struct ArrayCopy {id<MTLTexture> texture=nil;std::vector<uint8_t> bytes;uint64_t flip=0;};
+    struct ArrayCopy {id<MTLTexture> texture=nil; CubeSnapshot snapshot;};
     static std::map<Key,ArrayCopy> array_cache;
     if(strict_array && (guest.Type()!=Prospero::ImageType::kColor2DArray ||
        guest.BaseArray5()!=0 || guest.BaseLevel()>guest.LastLevel()))return nil;
 	const uint32_t levels = std::max<uint32_t>(guest.LastLevel(), guest.MaxMip()) + 1u;
 	const uint32_t layers = uint32_t(guest.Depth()) + 1u;
 	const Key key {addr, width, height, guest.fields[1] & 0x1ff00000u,
-	               guest.fields[3] & 0x01fff000u, guest.fields[4], levels};
-	if (!strict_array) {
+	               guest.fields[3] & 0xf1fff000u, guest.fields[4], levels};
+	// Standard-tiled reflection arrays may be streamed after the first bind.
+    // Keep their snapshots separate from writable and render-target cubes.
+    const bool streamed = !strict_array && guest.Type() == Prospero::ImageType::kCube &&
+        guest.TileMode() == Prospero::TileMode::kStandard4KB && guest.BaseArray5() == 0 &&
+        layers > 6 && layers % 6 == 0 && levels == 1 && width == height && width <= 64 &&
+        guest.Format() == Prospero::BufferFormat::k11_11_10Float;
+    if (!strict_array && !streamed) {
         if (const auto it = cache.find(key); it != cache.end()) return it->second;
     }
-	if (addr == 0 || width == 0 || height == 0 || width > 8192 || height > 8192 ||
+    if (addr == 0 || width == 0 || height == 0 || width > 8192 || height > 8192 ||
 	    layers > 2048 || levels > std::bit_width(std::max(width, height))) return nil;
 	const auto format = guest.Format();
 	const MTLPixelFormat mtl = MetalFormatFromBufferFormat(format);
@@ -5243,22 +5250,29 @@ static id<MTLTexture> GuestTextureCube(const ShaderTextureResource& guest, uint6
 	TileSurfaceLayout layout {};
 	const TileSurfaceDescription desc {format, guest.TileMode(), TileSurfaceDimension::Dim2D,
 	                                   width, height, 1u, levels, layers};
-    if (!TileGetTiledTextureLayout(desc, layout) || layout.total_size > (strict_array?(64ull<<20):(256ull<<20))) return nil;
-    std::vector<uint8_t> source;
-    const uint64_t flip=Libs::Graphics::TraceWindow::g_flip.load(std::memory_order_relaxed);
-    if(strict_array) {
-        // Prefer a matching GPU writer in the caller. Never reinterpret
-        // unrelated render/compute writes as CPU-authored array data.
-        if(LastGpuWriterTexture(addr) || GpuWrittenOverlaps(addr,layout.total_size))return nil;
-        const auto it=array_cache.find(key);
-        if(it!=array_cache.end() && it->second.flip==flip)return it->second.texture;
-        source.resize(layout.total_size);
-        if(!LibKernel::Memory::TryReadGpuCleanBacking(addr,source.data(),source.size()))return nil;
-        if(it!=array_cache.end() && it->second.bytes==source) {
-            it->second.flip=flip;return it->second.texture;
-        }
+    const bool tracked = strict_array || streamed;
+    if (!TileGetTiledTextureLayout(desc,layout) || layout.total_size > (tracked ? (64ull<<20) : (256ull<<20))) return nil;
+    const uint64_t flip = TraceWindow::g_flip.load(std::memory_order_relaxed);
+    std::vector<uint8_t> temporary;
+    // Each refresh replaces the texture, so earlier command buffers keep
+    // their own contents. Reuse the read buffer on unchanged frames.
+    static std::vector<uint8_t> staging;
+    auto& source = streamed ? staging : temporary;
+    if (tracked) {
+        auto it = array_cache.find(key);
+        if (streamed && it != array_cache.end() && it->second.snapshot.flip == flip) return it->second.texture;
+        if (LastGpuWriterTexture(addr) || GpuWrittenOverlaps(addr,layout.total_size)) return nil;
+        CubeSnapshot initial;
+        auto& prior = it == array_cache.end() ? initial : it->second.snapshot;
+        auto result = prior.Check(flip,layout.total_size,source,[addr](uint8_t* dst, size_t bytes) {
+            return LibKernel::Memory::TryReadGpuCleanBacking(addr,dst,bytes);
+        });
+        if (result == CubeSnapshot::Result::Unavailable) return nil;
+        if (result == CubeSnapshot::Result::Reuse) return it->second.texture;
+        if (streamed) std::fprintf(stderr, "[CubeRefresh] flip=%llu addr=%llx bytes=%zu initial=%u\n",
+            (unsigned long long)flip,(unsigned long long)addr,source.size(),unsigned(it == array_cache.end()));
     }
-	MTLTextureDescriptor* td = [[MTLTextureDescriptor alloc] init];
+    MTLTextureDescriptor* td = [[MTLTextureDescriptor alloc] init];
 	td.textureType = MTLTextureType2DArray;
 	td.pixelFormat = mtl;
 	td.width = width;
@@ -5271,7 +5285,7 @@ static id<MTLTexture> GuestTextureCube(const ShaderTextureResource& guest, uint6
 	id<MTLTexture> texture = KytyNewTexture(MetalContext::Instance().GetDevice(), td, __LINE__);
 	if (texture == nil) return nil;
     bool readable=true;
-    if(!strict_array) {
+    if(!tracked) {
         source.resize(layout.total_size);
         readable=LibKernel::Memory::TryReadBacking(addr,source.data(),source.size());
     }
@@ -5304,17 +5318,17 @@ static id<MTLTexture> GuestTextureCube(const ShaderTextureResource& guest, uint6
 			}
 		}
 	}
-    if(strict_array) {
+    if(tracked) {
         array_cache.erase(key);
         // Bound CPU snapshots and retained textures; no unbounded streaming cache.
         size_t bytes=source.size();
-        for(const auto& [k,v]:array_cache)bytes+=v.bytes.size();
+        for(const auto& [k,v]:array_cache)bytes+=v.snapshot.bytes.size();
         while(!array_cache.empty() && (array_cache.size()>=8 || bytes>(128ull<<20))) {
             const auto oldest=std::min_element(array_cache.begin(),array_cache.end(),
-                [](const auto& x,const auto& y){return x.second.flip<y.second.flip;});
-            bytes-=oldest->second.bytes.size();array_cache.erase(oldest);
+                [](const auto& x,const auto& y){return x.second.snapshot.flip<y.second.snapshot.flip;});
+            bytes-=oldest->second.snapshot.bytes.size();array_cache.erase(oldest);
         }
-        array_cache.emplace(key,ArrayCopy{texture,std::move(source),flip});
+        array_cache.emplace(key,ArrayCopy{texture,{std::move(source),flip}});
     } else cache[key]=texture;
 	std::fprintf(stderr, "[TexCube] addr=0x%llx %ux%u layers=%u levels=%u fmt=%lu tile=%u readable=%d nonzero=%llu\n",
 	             (unsigned long long)addr, width, height, layers, levels, (unsigned long)mtl,
