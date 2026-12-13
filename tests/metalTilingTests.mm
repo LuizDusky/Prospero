@@ -4,6 +4,7 @@
 #include "graphics/host_gpu/metal/metalCubeRt.h"
 #include "graphics/host_gpu/metal/metalCubeAudit.h"
 #include "graphics/host_gpu/metal/metalCubeSnapshot.h"
+#include "graphics/host_gpu/metal/metalPackedHdr.h"
 #include "graphics/host_gpu/metal/metalLegacyDetile.h"
 
 #include <cstdio>
@@ -91,6 +92,55 @@ static void TestGuestTextureSnapshot() {
     Check(!ReadCpuTextureSnapshot(valid,MaxCpuTextureSnapshotBytes+1,out,reader) && calls==before,"oversized snapshot allocated","snapshot",2);
     Check(!ReadCpuTextureSnapshot(0,32,out,reader) && calls==before,"null address reached backing reader","snapshot",2);
 }
+static void TestHdrSelectors(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+    static_assert(PackedHdrSelectors(0x32e)==0x3ac);
+    static_assert(PackedHdrSelectors(0x3ac)==0x32e);
+    for (unsigned pattern=0; pattern<4096; ++pattern) {
+        auto mapped=PackedHdrSelectors(pattern);
+        for (unsigned shift=0; shift<12; shift+=3) {
+            unsigned original=(pattern>>shift)&7;
+            unsigned expected=original==4?6:original==6?4:original;
+            Check(((mapped>>shift)&7)==expected,"packed HDR selector","volume",4);
+        }
+    }
+    // Inverse channel selection for the two guest layouts. Check through a
+    // real 3D shader read so a double swap cannot pass as a round trip.
+    auto desc=[[MTLTextureDescriptor alloc] init];
+    desc.textureType=MTLTextureType3D;desc.pixelFormat=MTLPixelFormatRG11B10Float;
+    desc.width=desc.height=desc.depth=2;
+    desc.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite|MTLTextureUsagePixelFormatView;
+    auto tex=[device newTextureWithDescriptor:desc];
+    NSError* err=nil;
+    auto lib=[device newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "kernel void put(texture3d<float,access::write> t [[texture(0)]], constant uint& swap [[buffer(0)]]) {"
+        "float4 c=float4(0.125,0.5,2.0,1.0); t.write(swap ? c.bgra : c,uint3(1));}"
+        "kernel void get_tex(texture3d<float,access::read> t [[texture(0)]], device float4* out [[buffer(0)]]) {"
+        "out[0]=t.read(uint3(1));}" options:nil error:&err];
+    auto put=[device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"put"] error:&err];
+    auto get=[device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"get_tex"] error:&err];
+    auto buffer=[device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    Check(tex&&put&&get&&buffer,"packed volume setup","volume",4);
+    if (!tex||!put||!get||!buffer) return;
+    for (auto guest:{0x32eu,0x3acu}) {
+        unsigned swap=(PackedHdrSelectors(guest)&7)==6;
+        auto view=[tex newTextureViewWithPixelFormat:desc.pixelFormat textureType:desc.textureType
+            levels:NSMakeRange(0,1) slices:NSMakeRange(0,1)
+            swizzle:MTLTextureSwizzleChannelsMake(guest==0x32e?MTLTextureSwizzleRed:MTLTextureSwizzleBlue,
+                MTLTextureSwizzleGreen,guest==0x32e?MTLTextureSwizzleBlue:MTLTextureSwizzleRed,MTLTextureSwizzleOne)];
+        auto cb=[queue commandBuffer];
+        auto w=[cb computeCommandEncoder];[w setComputePipelineState:put];
+        [w setTexture:tex atIndex:0];[w setBytes:&swap length:4 atIndex:0];
+        [w dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];[w endEncoding];
+        auto r=[cb computeCommandEncoder];[r setComputePipelineState:get];
+        [r setTexture:view atIndex:0];[r setBuffer:buffer offset:0 atIndex:0];
+        [r dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];[r endEncoding];
+        [cb commit];[cb waitUntilCompleted];
+        auto* rgb=static_cast<const float*>(buffer.contents);
+        Check(cb.status==MTLCommandBufferStatusCompleted&&rgb[0]==0.125f&&rgb[1]==0.5f&&rgb[2]==2.f&&rgb[3]==1.f,
+              "packed HDR round trip","volume",4);
+    }
+}
+
 static void TestCubeSnapshot() {
     CubeSnapshot snapshot;
     std::vector<uint8_t> scratch;
@@ -270,6 +320,7 @@ int main() {
         TestCubePlanes(device,queue);
         TestCubeArrayTail(device,queue);
         TestCubeSnapshot();
+        TestHdrSelectors(device,queue);
         TestLayeredReflectionTarget(device,queue);
 		const TileBlockFamily families[] = {TileBlockFamily::Standard256B, TileBlockFamily::Standard4KB, TileBlockFamily::Standard64KB,
 		                                    TileBlockFamily::Prt64KB, TileBlockFamily::RenderTarget64KB, TileBlockFamily::Depth64KB};

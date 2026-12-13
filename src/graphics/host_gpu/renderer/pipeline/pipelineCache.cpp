@@ -32,6 +32,7 @@
 
 #if defined(__APPLE__)
 #include "graphics/host_gpu/metal/metalRenderer.h"
+#include "graphics/host_gpu/metal/metalPackedHdr.h"
 #include "graphics/host_gpu/metal/metalShader.h"
 #include "graphics/host_gpu/metal/metalNativeVariant.h"
 #include "graphics/host_gpu/metal/metalSingleSampleEarlyZ.h"
@@ -99,6 +100,36 @@ void MslLogUnsupported(uint64_t hash, Libs::Graphics::ShaderType stage, const st
 namespace Libs::Graphics {
 
 namespace {
+
+// A storage write uses the shader to map logical channels, while a sample
+// uses a Metal texture view. Specialize before permutation lookup so the
+// corrected output map is also part of cache identity.
+static void SpecializePackedVolumes(const ShaderRecompiler::IR::ResourcePlan& plan,
+                                    const ShaderRecompiler::IR::ResourceSnapshot& resources,
+                                    ShaderRecompiler::IR::ResourceSpecialization& spec) {
+#if defined(__APPLE__)
+    using namespace ShaderRecompiler;
+    static const bool enabled = [] {
+        const char* only = std::getenv("KYTY_MSL_ONLY");
+        const char* packed = std::getenv("KYTY_METAL_PACKED_VOLUME_STORES");
+        return only && std::string_view(only) == "1" && (!packed || std::string_view(packed) != "0");
+    }();
+    if (!enabled || spec.images.empty() || !Metal::UseNativeMetalBackend()) return;
+    for (size_t i = 0; i < spec.images.size() && i < plan.info.images.size() && i < resources.images.size(); ++i) {
+        auto& image = spec.images[i];
+        const auto& resource = plan.info.images[i];
+        if (image.dimension != Decoder::ImageDimension::Dim3D ||
+            resource.resource_class != IR::ImageResourceClass::Storage || !resource.written || resource.read ||
+            resource.atomic || resource.atomic64 || image.indirect_root != IR::ImageResource::NoIndirectImage) continue;
+        const auto& words = resources.images[i].dwords;
+        const auto format = static_cast<Prospero::BufferFormat>((words[1] >> 20u) & 0x1ffu);
+        if (format == Prospero::BufferFormat::k10_11_11Float)
+            image.shader_swizzle = Metal::PackedHdrSelectors(words[3] & 0xfffu);
+    }
+#else
+    (void)plan; (void)resources; (void)spec;
+#endif
+}
 
 // Bounded UFC5 descriptor experiment. No renderer policy, guest reads or Vulkan
 // work is removed; only immutable, pure descriptor words are evaluated directly.
@@ -1247,7 +1278,8 @@ struct PipelineCache::ProgramCache {
                 !ValidateStridedImageReads(entry->second.resource_plan,entry->second.resources)) {
                 ReportResourceFailure(stage, params.hash, params.code, user_data);
                 EXIT("shader resource materialization failed; see ResourceMaterialize diagnostics\n");
-            } }
+            }
+            SpecializePackedVolumes(entry->second.resource_plan, entry->second.resources, entry->second.specialization); }
 			if (const auto permutation = std::ranges::find_if(
 			        entry->second.permutations, [&](const Permutation& candidate) {
 				        const auto& layout = candidate.program.bindings;
@@ -1329,6 +1361,7 @@ struct PipelineCache::ProgramCache {
                 ReportResourceFailure(stage, params.hash, params.code, user_data);
                 EXIT("shader resource materialization failed; see ResourceMaterialize diagnostics\n");
             }
+            SpecializePackedVolumes(entry->second.resource_plan, entry->second.resources, entry->second.specialization);
 		}
 		entry->second.permutations.push_back(CompilePermutation(
 		    stage_name, options, std::move(translated), entry->second.specialization, push_data_cursor,params.code,lookup_key.static_state,native_batch));
