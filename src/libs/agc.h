@@ -296,6 +296,12 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetFlip(CommandBuffer* buf, uint32_t video_out_han
                                       int32_t display_buffer_index, uint32_t flip_mode,
                                       int64_t flip_arg);
 
+uint32_t KYTY_SYSV_ABI AgcAcbEventWriteGetSize();
+uint32_t KYTY_SYSV_ABI AgcAcbRewindGetSize();
+uint32_t KYTY_SYSV_ABI AgcDcbStallCommandBufferParserGetSize();
+uint32_t KYTY_SYSV_ABI AgcAcbAtomicMemGetSize();
+uint32_t KYTY_SYSV_ABI AgcDcbAtomicMemGetSize();
+
 } // namespace Gen5
 
 namespace Gen5Driver {

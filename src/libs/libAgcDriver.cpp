@@ -68,6 +68,11 @@ LIB_DEFINE(InitAgcDriver_1) {
 	LIB_FUNC("T6xuVw0KUJo", Gen5::AgcDebugRaiseException);
 	LIB_FUNC("JrtiDtKeS38", Gen5::AgcAcbResetQueue);
 	LIB_FUNC("cFazmnXpJOE", Gen5::AgcAcbEventWrite);
+	LIB_FUNC("Y-5vneiBtzk", Gen5::AgcAcbEventWriteGetSize);
+	LIB_FUNC("0ZOG0jc9nRg", Gen5::AgcAcbRewindGetSize);
+	LIB_FUNC("+u6dKSLWM2o", Gen5::AgcDcbStallCommandBufferParserGetSize);
+	LIB_FUNC("da1Sm8-QDoU", Gen5::AgcAcbAtomicMemGetSize);
+	LIB_FUNC("oz6zQq1JwCE", Gen5::AgcDcbAtomicMemGetSize);
 	LIB_FUNC("KT-hTp-Ch14", Gen5::AgcAcbAcquireMem);
 	LIB_FUNC("ewobAQeMo5k", Gen5::AgcAcbAcquireMemGetSize);
 	LIB_FUNC("qyM2bxYFPAk", Gen5::AgcAcbCondExec);

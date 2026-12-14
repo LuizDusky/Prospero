@@ -4174,6 +4174,14 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetFlip(CommandBuffer* buf, uint32_t video_out_han
 	return cmd;
 }
 
+// Packet-size queries ported from KytyPS5 #2441 (Moonwolf711).
+// Keep the byte counts consistent with the PM4 packet builders.
+uint32_t KYTY_SYSV_ABI AgcAcbEventWriteGetSize() { return 2u * 4u; }
+uint32_t KYTY_SYSV_ABI AgcAcbRewindGetSize() { return AgcDcbRewindGetSize(); }
+uint32_t KYTY_SYSV_ABI AgcDcbStallCommandBufferParserGetSize() { return 2u * 4u; }
+uint32_t KYTY_SYSV_ABI AgcAcbAtomicMemGetSize() { return 9u * 4u; }
+uint32_t KYTY_SYSV_ABI AgcDcbAtomicMemGetSize() { return 9u * 4u; }
+
 } // namespace Gen5
 
 namespace Gen5Driver {
