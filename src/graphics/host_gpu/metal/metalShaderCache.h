@@ -133,6 +133,7 @@ private:
 	mutable std::mutex                    m_mutex;
 	std::atomic<bool>                     m_enabled {false};
 	std::atomic<bool>                     m_flush_scheduled {false};
+	bool                                  m_read_only = false;
 	bool                                  m_archive_dirty        = false;
 	uint32_t                              m_pending_archive_adds = 0;
 	std::chrono::steady_clock::time_point m_last_flush_time = std::chrono::steady_clock::now();
@@ -150,6 +151,11 @@ private:
 #endif
 
     using JournalJob=std::variant<uint64_t,MetalRenderPipelineKey>;
+#ifdef PROSPERO_OFFLINE_ARCHIVE
+public:
+    std::vector<JournalJob> OfflinePlan() const;
+private:
+#endif
     std::vector<JournalJob> m_loaded_order;
     std::atomic<bool> m_demand_enabled{false};
     std::atomic<size_t> m_demand_count{0},m_previous_demand_count{0};
@@ -158,7 +164,7 @@ private:
     std::unordered_set<uint64_t> m_demand_seen;
     std::shared_ptr<PipelineForecast> m_forecast;
     void NoteDemandToken(uint64_t token);
-    std::vector<uint64_t> BeginDemandTrace();
+    std::vector<uint64_t> BeginDemandTrace(size_t& latest_count);
     void EndDemandTrace();
     mutable std::mutex m_ahead_mutex;
     std::vector<std::jthread> m_ahead_workers;

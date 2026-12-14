@@ -2,6 +2,9 @@
 #include "graphics/host_gpu/metal/metalShader.h"
 #include "graphics/host_gpu/metal/metalContext.h"
 #include "common/logging/log.h"
+#include "graphics/host_gpu/metal/metalCompileStatus.h"
+#include <thread>
+#include <filesystem>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -210,7 +213,26 @@ int main(int argc,char** argv) {
 			std::fprintf(stderr, "Metal GPU unavailable\n");
 			return 1;
 		}
-        if(profile_smoke)return RunProfileSmoke(legacy_reload,negative);
+        if(profile_smoke) {
+            using namespace Libs::Graphics::Metal;
+            if(auto rc=RunProfileSmoke(legacy_reload,negative))return rc;
+            if(auto* release=std::getenv("PROSPERO_TEST_RELEASE")) {
+                // The test compiler cannot finish until both shaders have
+                // executed. A wait on the graphics path would time out.
+                auto st=GetCompileStatus();
+                if(st.pending!=2 || st.NewShaders()!=2 || st.library_reads)return 110;
+                std::filesystem::create_directory(release);
+                for(int i=0;i<1000 && g_library_pending.load();++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                if(g_library_pending.load())return 111;
+                std::puts("PASS: GPU completion before library persistence");
+            }
+            if(std::getenv("PROSPERO_TEST_WARM")) {
+                auto st=GetCompileStatus();
+                if(st.pending || st.library_reads!=2 || st.NewShaders() || st.active_shaders)return 112;
+            }
+            return 0;
+        }
 		// Prove that the same test exposes both old failures, then check the corrected identity.
 		if (Run(true) != 2) return 1;
 		return Run(false) == 0 ? 0 : 1;

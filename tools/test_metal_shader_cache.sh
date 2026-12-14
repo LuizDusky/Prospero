@@ -101,6 +101,25 @@ run_case warm env KYTY_MSL_ONLY=1 \
     "$smoke_bin" --profile-smoke
 verify_log warm warm
 
+# The external compiler waits for GPU results from the in-memory path.
+cat > "$test_dir/hold-compiler" <<'HOLD'
+#!/bin/bash
+for ((i=0;i<200;i++)); do
+    if [[ -d "$PROSPERO_TEST_RELEASE" ]]; then exec "$PROSPERO_TEST_COMPILER" "$@"; fi
+    sleep 0.05
+done
+exit 1
+HOLD
+chmod +x "$test_dir/hold-compiler"
+run_case async env KYTY_MSL_ONLY=1 KYTY_METAL_NATIVE_CACHE_DIR="$test_dir/async" \
+    KYTY_METAL_NATIVE_CACHE_BUILD=async KYTY_METAL_NATIVE_COMPILER="$test_dir/hold-compiler" \
+    KYTY_METAL_NATIVE_SDK="$sdk" PROSPERO_TEST_RELEASE="$test_dir/release" PROSPERO_TEST_COMPILER="$compiler" \
+    MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 "$smoke_bin" --profile-smoke
+verify_cache "$test_dir/async" 2
+run_case async_warm env KYTY_MSL_ONLY=1 KYTY_METAL_NATIVE_CACHE_DIR="$test_dir/async" \
+    PROSPERO_TEST_WARM=1 KYTY_METAL_NATIVE_CACHE_BUILD=async "$smoke_bin" --profile-smoke
+verify_log async_warm warm
+
 # Exercise runtime's offline-builder standard selection in a separate cache.
 run_case offline env KYTY_MSL_ONLY=1 \
     KYTY_METAL_NATIVE_CACHE_DIR="$test_dir/offline" KYTY_METAL_NATIVE_CACHE_BUILD=1 \

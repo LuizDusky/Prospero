@@ -15,6 +15,8 @@ struct CompileCounters {
     std::atomic<uint64_t> failed {0};
 };
 inline CompileCounters g_shader_compiles, g_pipeline_compiles;
+inline std::atomic<uint64_t> g_library_reads{0}, g_archive_hits{0}, g_archive_misses{0};
+inline std::atomic<uint32_t> g_library_pending{0};
 inline std::atomic<uint32_t> g_foreground_compile_requests{0};
 // Sum of request wall times (overlap is possible). Distinguish this from
 // actual GPU idle time. Counts and timings include exact-key gate waits.
@@ -61,13 +63,18 @@ private:
 
 struct CompileStatus {
     uint32_t active_shaders, active_pipelines;
-    uint64_t shaders, pipelines, failures;
+    // Preserve the original total of successful shader preparations for diagnostics.
+    uint64_t shaders, pipelines, failures, library_reads, archive_hits;
+    uint32_t pending;
+    uint64_t NewShaders() const { return shaders >= library_reads ? shaders - library_reads : 0; }
 };
 inline CompileStatus GetCompileStatus() {
     return {g_shader_compiles.active.load(std::memory_order_acquire),
             g_pipeline_compiles.active.load(std::memory_order_acquire),
             g_shader_compiles.completed.load(std::memory_order_relaxed),
             g_pipeline_compiles.completed.load(std::memory_order_relaxed),
-            g_shader_compiles.failed.load(std::memory_order_relaxed) + g_pipeline_compiles.failed.load(std::memory_order_relaxed)};
+            g_shader_compiles.failed.load(std::memory_order_relaxed) + g_pipeline_compiles.failed.load(std::memory_order_relaxed),
+            g_library_reads.load(std::memory_order_relaxed), g_archive_hits.load(std::memory_order_relaxed),
+            g_library_pending.load(std::memory_order_relaxed)};
 }
 } // namespace Libs::Graphics::Metal

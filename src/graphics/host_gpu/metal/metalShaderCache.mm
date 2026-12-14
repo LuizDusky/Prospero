@@ -373,7 +373,27 @@ bool MetalBinaryCache::Initialize(id<MTLDevice> device, const std::string& cache
 		return false;
 	}
 
-	if(enable_archive) @autoreleasepool {
+	// Read a separately verified artifact only. Never record or serialize
+    // this archive from a game process. A missing file is an ordinary miss.
+    m_read_only=false;
+    const char* verified=KYTY_ENV("KYTY_METAL_READONLY_ARCHIVE");
+    if(verified && *verified && !enable_archive && !KYTY_ENV("KYTY_METAL_NO_BINARY_ARCHIVE")) @autoreleasepool {
+        auto path=m_journal_path;
+        path+=".verified.metallib";
+#ifdef PROSPERO_OFFLINE_ARCHIVE
+        path=verified; // candidate has not been published yet
+#endif
+        if(std::filesystem::is_regular_file(path,ec)) {
+            auto descriptor=[MTLBinaryArchiveDescriptor new];
+            descriptor.url=[NSURL fileURLWithPath:@(path.c_str())];
+            NSError* err=nil;
+            m_archive=[device newBinaryArchiveWithDescriptor:descriptor error:&err];
+            m_read_only=m_archive!=nil;
+            std::fprintf(stderr,"[VerifiedArchive] loaded=%u %s\n",unsigned(m_read_only),
+                         err?err.localizedDescription.UTF8String:"");
+        }
+    }
+    if(enable_archive) @autoreleasepool {
 		MTLBinaryArchiveDescriptor* bin_desc = [[MTLBinaryArchiveDescriptor alloc] init];
 		if (std::filesystem::exists(m_archive_path, ec)) {
 			NSString* path_ns = [NSString stringWithUTF8String:m_archive_path.c_str()];
@@ -447,7 +467,7 @@ void MetalBinaryCache::AttachToRenderDescriptor(MTLRenderPipelineDescriptor* des
 	id<MTLBinaryArchive> archive = nil;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
-		archive = m_archive;
+		if(m_read_only)archive = m_archive;
 	}
 	if (archive != nil) {
 		desc.binaryArchives = @[archive];
@@ -485,7 +505,7 @@ void MetalBinaryCache::AddComputePipeline(MTLComputePipelineDescriptor* desc, ui
 		return;
 	}
 	std::lock_guard<std::mutex> lock(m_mutex);
-	if (m_archive != nil && desc != nil) {
+	if (!m_read_only && m_archive != nil && desc != nil) {
 		@autoreleasepool {
 			NSError* err = nil;
 			MTLComputePipelineDescriptor* recording = [desc copy];
@@ -622,12 +642,16 @@ void MetalBinaryCache::LoadJournalLocked() {
 	std::fclose(file);
     // A killed process may leave only the last record incomplete. Recover
     // the checksummed prefix; never append after an unreadable record.
+#ifdef PROSPERO_OFFLINE_ARCHIVE
+    if(total!=valid_end)m_journal_path.clear();
+#else
     if(valid_end>=8 && total>valid_end && records<kMaxJournalRecords){
         std::error_code ec;std::filesystem::resize_file(m_journal_path,valid_end,ec);
         if(ec)m_journal_path.clear();
         else std::fprintf(stderr,"[PipelineJournal] recovered %zu valid records, removed incomplete tail=%ld bytes\n",records,total-valid_end);
     }
     if(records>=kMaxJournalRecords)m_journal_path.clear();
+#endif
 }
 
 bool MetalBinaryCache::AppendJournalComputeLocked(uint64_t cs_hash) {
@@ -721,7 +745,16 @@ void MetalBinaryCache::PrewarmJournalAsync() {
 	}
 }
 
-std::vector<uint64_t> MetalBinaryCache::BeginDemandTrace() {
+static size_t NextSceneWindow() {
+    const char* v=KYTY_ENV("KYTY_METAL_NEXT_SCENE_WINDOW");
+    if(!v)return 0;
+    char* end=nullptr;
+    const auto n=std::strtoul(v,&end,10);
+    return end!=v && !*end && n>=16 && n<=4096 ? n : 0;
+}
+
+std::vector<uint64_t> MetalBinaryCache::BeginDemandTrace(size_t& latest_count) {
+    latest_count=0;
     std::filesystem::path path;{std::lock_guard lock(m_mutex);path=m_journal_path;}
     if(path.empty())return {};
     std::lock_guard lock(m_demand_mutex);
@@ -733,9 +766,13 @@ std::vector<uint64_t> MetalBinaryCache::BeginDemandTrace() {
     const bool merge=KYTY_ENV("KYTY_METAL_PREWARM_MERGE_HISTORY")!=nullptr;
     if(merge) {
         auto path_coverage=path;path_coverage+=".demand-v1.coverage";
-        coverage=cur.size()>=prev.size()?cur:prev;
+        // Keep the longest trace on disk. Prefer the most recent observed
+        // route for scheduling and retain the rest as lower-priority work.
+        const bool latest=cur.size()>=prev.size() || (NextSceneWindow() && !cur.empty());
+        if(latest)latest_count=cur.size();
+        coverage=latest?cur:prev;
         const size_t primary_count=coverage.size();
-        AppendObservedDemand(coverage,cur.size()>=prev.size()?prev:cur,kMaxJournalRecords);
+        AppendObservedDemand(coverage,latest?prev:cur,kMaxJournalRecords);
         AppendObservedDemand(coverage,ReadDemandTrace(path_coverage),kMaxJournalRecords);
         const bool saved=WriteDemandCoverage(path_coverage,coverage);
         std::fprintf(stderr,"[DemandCoverage] primary=%zu union=%zu added=%zu persisted=%u\n",
@@ -780,6 +817,28 @@ void MetalBinaryCache::NoteDemandToken(uint64_t token) {
     if(std::fclose(f)!=0 || !ok)m_demand_path.clear();
 }
 
+#ifdef PROSPERO_OFFLINE_ARCHIVE
+std::vector<MetalBinaryCache::JournalJob> MetalBinaryCache::OfflinePlan() const {
+    if(m_journal_path.empty())return {};
+    auto plan=m_loaded_order;
+    auto recent=ReadDemandTrace(m_journal_path.string()+".demand-v1.current");
+    const auto token=[](const JournalJob& job){
+        return std::visit([](const auto& key){return DemandToken(key);},job);
+    };
+    if(std::getenv("PROSPERO_RECENT_ONLY")) {
+        // OrderForecastJobs deliberately leaves a disjoint journal intact.
+        // A measurement of the latest trace must never fall back to that.
+        std::unordered_set<uint64_t> wanted(recent.begin(),recent.end());
+        std::erase_if(plan,[&](const auto& job){return !wanted.contains(token(job));});
+    } else {
+        for(const char* suffix:{".demand-v1.previous",".demand-v1.coverage"})
+            AppendObservedDemand(recent,ReadDemandTrace(m_journal_path.string()+suffix),kMaxJournalRecords);
+    }
+    OrderForecastJobs(plan,recent,token);
+    return plan;
+}
+#endif
+
 size_t MetalBinaryCache::PrewarmJournalAhead(size_t worker_count,size_t lookahead) {
     std::lock_guard control(m_ahead_mutex);
     if(!IsEnabled() || !m_ahead_workers.empty())return 0;
@@ -790,7 +849,8 @@ size_t MetalBinaryCache::PrewarmJournalAhead(size_t worker_count,size_t lookahea
     {std::lock_guard lock(m_mutex);*plan=m_loaded_order;}
     std::shared_ptr<PipelineForecast> forecast;
     if(lookahead) {
-        const auto actual=BeginDemandTrace();
+        size_t latest_count=0;
+        const auto actual=BeginDemandTrace(latest_count);
         const auto token=[](const JournalJob& job){return std::visit([](const auto& key){return DemandToken(key);},job);};
         auto prior=actual;
         const auto pairs=ReadFragmentPredictions();
@@ -832,7 +892,16 @@ size_t MetalBinaryCache::PrewarmJournalAhead(size_t worker_count,size_t lookahea
         // cannot cause an arbitrary rank jump past thousands of likely keys.
         const auto excluded=OrderForecastJobs(*plan,prior,token);
         std::vector<uint64_t> tokens;tokens.reserve(plan->size());for(const auto& job:*plan)tokens.push_back(token(job));
-        forecast=std::make_shared<PipelineForecast>(tokens,lookahead);
+        const auto scene=actual.empty()?0:NextSceneWindow();
+        // Predictions and a stale journal can change indices. Locate the
+        // last surviving token of the recent route in the final job order.
+        size_t recent_end=tokens.size();
+        if(scene && latest_count && latest_count<=actual.size()) {
+            std::unordered_set<uint64_t> recent(actual.begin(),actual.begin()+latest_count);
+            while(recent_end && !recent.contains(tokens[recent_end-1]))--recent_end;
+        }
+        forecast=std::make_shared<PipelineForecast>(tokens,lookahead,scene,recent_end);
+        if(scene)std::fprintf(stderr,"[NextScene] window=%zu startup=%zu recent_end=%zu\n",scene,lookahead,recent_end);
         {std::lock_guard lock(m_demand_mutex);m_forecast=forecast;for(auto seen:m_demand_seen)forecast->Observe(seen);}
         std::fprintf(stderr,"[PipelineForecast] previous=%zu window=%zu exact_candidates=%zu historical_excluded=%zu\n",prior.size(),lookahead,plan->size(),excluded);
     }
@@ -866,6 +935,11 @@ size_t MetalBinaryCache::PrewarmJournalAhead(size_t worker_count,size_t lookahea
             const auto done=m_ahead_ready.load()+m_ahead_skipped.load();
             if(done%128==0 || done==plan->size()) {
                 std::fprintf(stderr,"[PipelineAhead] completed=%zu/%zu ready=%zu skipped=%zu\n",done,plan->size(),m_ahead_ready.load(),m_ahead_skipped.load());
+                const auto status=GetCompileStatus();
+                std::fprintf(stderr,"[ShaderStartup] cached=%llu new=%llu pipelines=%llu archive_hits=%llu archive_misses=%llu pending=%u\n",
+                    (unsigned long long)status.library_reads,(unsigned long long)status.NewShaders(),
+                    (unsigned long long)status.pipelines,(unsigned long long)status.archive_hits,
+                    (unsigned long long)g_archive_misses.load(),status.pending);
                 if(forecast){auto progress=forecast->GetSnapshot();std::fprintf(stderr,"[PipelineForecast] demand=%zu frontier=%zu claimed_to=%zu deferred_total=%zu backfilled=%zu remaining_deferred=%zu foreground=%u\n",DemandCount(),progress.frontier,progress.next,progress.omitted,progress.backfilled,progress.omitted-progress.backfilled,g_foreground_compile_requests.load());}
             }
         }

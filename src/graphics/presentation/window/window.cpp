@@ -1036,7 +1036,10 @@ void WindowContext::RefreshTitle() {
         } else if (current_fps == 0.0) {
             text += " | No frames";
         }
-        text += fmt::format(" | S:{} P:{}", status.shaders, status.pipelines);
+        text += fmt::format(" | Cached {} | New {} | Pipelines {}",
+                            status.library_reads, status.NewShaders(), status.pipelines);
+        if (status.archive_hits) text += fmt::format(" ({} archived)", status.archive_hits);
+        if (status.pending) text += fmt::format(" | Saving {}", status.pending);
         if (status.failures) text += fmt::format(" err:{}", status.failures);
     }
 	text += Libs::Graphics::Metal::GpuCaptureTitleSuffix();

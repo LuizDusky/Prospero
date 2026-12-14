@@ -81,8 +81,10 @@ inline std::vector<uint64_t> ExpandPredictedDemand(
 class PipelineForecast {
 public:
     struct Snapshot {size_t next,frontier,total,omitted,backfilled;};
-    PipelineForecast(const std::vector<uint64_t>& tokens,size_t horizon)
-        : total(tokens.size()),window(std::max(size_t(1),horizon)) {
+    PipelineForecast(const std::vector<uint64_t>& tokens,size_t horizon,size_t scene_window=0,
+                     size_t recent_end=SIZE_MAX)
+        : total(tokens.size()),window(std::max(size_t(1),horizon)),
+          scene(std::min(scene_window,size_t(4096))),recent(std::min(total,recent_end)) {
         for(size_t i=0;i<tokens.size();++i)positions.try_emplace(tokens[i],i);
     }
     void Observe(uint64_t token) {
@@ -101,14 +103,22 @@ public:
                 }
             }
             far_anchor.reset();
+            const size_t old_frontier=frontier;
             frontier=position;
             const auto floor=frontier>window?frontier-window:0;
             // A scene jump changes priority, not the set of work.
             // Keep disjoint unclaimed intervals; when the forward window
             // is satisfied, recover these exact keys on idle workers.
+            // A jump into merged history must not discard the already
+            // eligible tail of the last route. Drain just that bounded
+            // interval first, then resume at the new window.
             if(next<floor){
-                deferred.emplace_back(next,floor);
-                omitted+=floor-next;
+                const size_t end=std::min(recent,old_frontier+std::min(scene,total-old_frontier));
+                const size_t keep=scene && old_frontier && position>recent ? std::min(end,floor) : 0;
+                if(next<keep)priority.emplace_back(next,keep);
+                const size_t start=std::max(next,keep);
+                if(start<floor)deferred.emplace_back(start,floor);
+                omitted+=floor-start;
                 next=floor;
             }
         }
@@ -119,10 +129,21 @@ public:
     // observed foreground compilation requests are outstanding.
     std::optional<size_t> Claim(std::stop_token stop,const std::atomic<uint32_t>& foreground) {
         std::unique_lock lock(mutex);
-        const auto forward_ready=[&]{return next<frontier+std::min(window,total-frontier);};
-        const auto work_ready=[&]{return forward_ready() || !deferred.empty();};
-        while(!stop.stop_requested() && (next<total || !deferred.empty())) {
+        // After a real first use, prioritize the next scene over abandoned
+        // prefixes. Do not enlarge the startup burst or jump detection radius.
+        const auto forward_ready=[&]{
+            const size_t extra=frontier && frontier<recent ? std::min(scene,recent-frontier) : 0;
+            return next<frontier+std::min(std::max(window,extra),total-frontier);
+        };
+        const auto work_ready=[&]{return !priority.empty() || forward_ready() || !deferred.empty();};
+        while(!stop.stop_requested() && (next<total || !priority.empty() || !deferred.empty())) {
             if(foreground.load(std::memory_order_acquire)==0) {
+                if(!priority.empty()) {
+                    auto& range=priority.front();
+                    const auto index=range.first++;
+                    if(range.first==range.second)priority.pop_front();
+                    return index;
+                }
                 if(forward_ready())return next++;
                 if(!deferred.empty()) {
                     auto& range=deferred.front();
@@ -133,7 +154,7 @@ public:
                 }
             }
             cv.wait_for(lock,stop,std::chrono::milliseconds(10),[&]{
-                return (next==total && deferred.empty()) ||
+                return (next==total && priority.empty() && deferred.empty()) ||
                     (work_ready() && foreground.load(std::memory_order_acquire)==0);
             });
         }
@@ -141,12 +162,12 @@ public:
     }
     Snapshot GetSnapshot() const {std::lock_guard lock(mutex);return {next,frontier,total,omitted,backfilled};}
 private:
-    const size_t total,window;
+    const size_t total,window,scene,recent;
     mutable std::mutex mutex;
     std::condition_variable_any cv;
     std::unordered_map<uint64_t,size_t> positions;
     size_t next=0,frontier=0,omitted=0,backfilled=0;
-    std::deque<std::pair<size_t,size_t>> deferred;
+    std::deque<std::pair<size_t,size_t>> priority,deferred;
     std::optional<size_t> far_anchor;
 };
 } // namespace Libs::Graphics::Metal

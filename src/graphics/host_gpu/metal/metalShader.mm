@@ -23,6 +23,7 @@
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <spawn.h>
+#include <dispatch/dispatch.h>
 #include <crt_externs.h>
 #include <unistd.h>
 #include <filesystem>
@@ -1147,9 +1148,15 @@ id<MTLFunction> MetalShaderManager::LoadNativePrewarmFunction(uint64_t hash,bool
     }
     auto lib=LoadNativeLibrary(device,paths,msl);
     if(library_only && !lib)return nil;
-    CompileActivity activity(CompileKind::Shader);
-    if(!lib) {NSError* err=nil;lib=[device newLibraryWithSource:[[NSString alloc] initWithData:source encoding:NSUTF8StringEncoding] options:opts error:&err];}
-    activity.Finish(lib!=nil);if(!lib)return nil;
+    if(lib) {
+        ++g_library_reads;
+        ++g_shader_compiles.completed;
+    } else {
+        CompileActivity activity(CompileKind::Shader);
+        NSError* err=nil;lib=[device newLibraryWithSource:[[NSString alloc] initWithData:source encoding:NSUTF8StringEncoding] options:opts error:&err];
+        activity.Finish(lib!=nil);
+        if(!lib)return nil;
+    }
     auto fn=[lib newFunctionWithName:@"main0"];if(!fn)return nil;
     if(msl.find("[[buffer(0)]]")!=std::string::npos)RecordArgBuffer0(hash);
     std::unique_lock lock(m_cache_mutex);m_prewarmed_input_digest[hash]=input_digest.UTF8String;
@@ -1261,13 +1268,8 @@ id<MTLComputePipelineState> MetalShaderManager::LoadFusedPatchPipeline(uint64_t 
 // the offline tool's library is used directly on success, otherwise the
 // ordinary Metal API remains the fallback. For a fast cold run, omit BUILD
 // and precompile recorded sources between sessions with the supplied script.
-static id<MTLLibrary> BuildNativeLibrary(id<MTLDevice> device,const NativeLibraryPaths& paths,std::string_view source) {
-    const char* build=KYTY_ENV("KYTY_METAL_NATIVE_CACHE_BUILD");
-    const char* compiler=KYTY_ENV("KYTY_METAL_NATIVE_COMPILER");
-    const char* sdk=KYTY_ENV("KYTY_METAL_NATIVE_SDK");
-    if(!paths.binary || !paths.compiler_standard || !build || std::string_view(build)!="1" ||
-       !compiler || !sdk || compiler[0]!='/' || sdk[0]!='/' ||
-       access(compiler,X_OK)!=0 || !RecordNativeSource(paths,source))return nil;
+static id<MTLLibrary> BuildNativeLibrary(id<MTLDevice> device,const NativeLibraryPaths& paths,
+                                         const char* compiler,const char* sdk) {
     static std::atomic<uint64_t> serial{0};
     NSString* temp=[NSString stringWithFormat:@"%@.%d.%llu.tmp.metallib",paths.binary,getpid(),(unsigned long long)serial.fetch_add(1)];
     std::vector<std::string> args{compiler,"-isysroot",sdk,paths.compiler_standard,"-fmetal-math-mode=safe",
@@ -1288,6 +1290,38 @@ static id<MTLLibrary> BuildNativeLibrary(id<MTLDevice> device,const NativeLibrar
         [[NSFileManager defaultManager] removeItemAtPath:temp error:nil];return nil;
     }
     return lib;
+}
+
+// Persist only exact, already recorded compiler inputs. This serial utility
+// queue never owns guest buffers, the renderer gates or an in-flight frame.
+// On exit or saturation the durable .metal remains for the offline builder.
+static void PersistNativeLibrary(id<MTLDevice> device, NativeLibraryPaths paths,
+                                 std::string compiler, std::string sdk) {
+    static dispatch_queue_t queue=dispatch_queue_create("org.prospero.library-cache",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_UTILITY,0));
+    if(g_library_pending.fetch_add(1)>=512) {
+        --g_library_pending;
+        return;
+    }
+    dispatch_async(queue, ^{
+        @autoreleasepool {
+            NSData* data=[NSData dataWithContentsOfFile:paths.source];
+            if(data.length && data.length<=16*1024*1024) {
+                std::string_view bytes(static_cast<const char*>(data.bytes),data.length);
+                const auto digest=NativeSourceDigest(bytes);
+                if([paths.source.lastPathComponent.stringByDeletingPathExtension isEqualToString:@(digest.c_str())] &&
+                   !LoadNativeLibrary(device,paths,bytes)) {
+                    auto lib=BuildNativeLibrary(device,paths,compiler.c_str(),sdk.c_str());
+                    static std::atomic<uint64_t> saved{0};
+                    const auto n=lib ? ++saved : saved.load();
+                    if(!lib || n<=3 || n%100==0)
+                        std::fprintf(stderr,"[NativePersist] saved=%llu ok=%u pending=%u\n",
+                            (unsigned long long)n,unsigned(lib!=nil),g_library_pending.load());
+                }
+            }
+        }
+        --g_library_pending;
+    });
 }
 
 MetalShaderCompileResult MetalShaderManager::CompileMslToFunction(
@@ -1427,26 +1461,36 @@ MetalShaderCompileResult MetalShaderManager::CompileMslToFunction(
                 result.function=m_function_cache.try_emplace(shader_hash,shared).first->second;result.success=true;return result;
             }
         }
-		CompileActivity compiling(CompileKind::Shader);
         id<MTLLibrary> library=LoadNativeLibrary(device,paths,result.msl_source);
         static std::atomic<uint64_t> hits{0},built{0},sources{0};
         if(library) {
+            ++g_library_reads;
+            ++g_shader_compiles.completed;
             const auto count=++hits;
             if(count<=10 || count%50==0)std::fprintf(stderr,"[NativeLibraryCache] hit=%llu hash=%016llx\n",(unsigned long long)count,(unsigned long long)shader_hash);
         } else {
-            library=BuildNativeLibrary(device,paths,result.msl_source);
+            CompileActivity compiling(CompileKind::Shader);
+            const char* build=KYTY_ENV("KYTY_METAL_NATIVE_CACHE_BUILD");
+            const char* compiler=KYTY_ENV("KYTY_METAL_NATIVE_COMPILER");
+            const char* sdk=KYTY_ENV("KYTY_METAL_NATIVE_SDK");
+            const bool can_build=paths.binary && paths.compiler_standard && build && compiler && sdk &&
+                compiler[0]=='/' && sdk[0]=='/' && access(compiler,X_OK)==0;
+            if(can_build && std::string_view(build)=="1" && RecordNativeSource(paths,result.msl_source))
+                library=BuildNativeLibrary(device,paths,compiler,sdk);
             if(library) {
                 const auto count=++built;
                 if(count<=10 || count%50==0)std::fprintf(stderr,"[NativeLibraryCache] built=%llu hash=%016llx\n",(unsigned long long)count,(unsigned long long)shader_hash);
             } else {
                 library=[device newLibraryWithSource:source_str options:compile_options error:&error];
                 if(library && RecordNativeSource(paths,result.msl_source)) {
+                    if(can_build && std::string_view(build)=="async")
+                        PersistNativeLibrary(device,paths,compiler,sdk);
                     const auto count=++sources;
                     if(count<=10 || count%100==0)std::fprintf(stderr,"[NativeLibraryCache] source=%llu hash=%016llx\n",(unsigned long long)count,(unsigned long long)shader_hash);
                 }
             }
+            compiling.Finish(library != nil);
         }
-		compiling.Finish(library != nil);
 		if (!library) {
 			result.error_log = error ? [[error localizedDescription] UTF8String]
 			                         : "MSL library compilation failed";

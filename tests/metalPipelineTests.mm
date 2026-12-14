@@ -945,6 +945,37 @@ static int TestForecastWindow() {
     using namespace Libs::Graphics::Metal;
     std::vector<uint64_t> tokens(20);std::iota(tokens.begin(),tokens.end(),100u);
     PipelineForecast f(tokens,4);std::atomic<uint32_t> foreground{1};std::stop_source stop;
+    {
+        PipelineForecast scene(tokens,2,6);
+        std::atomic<uint32_t> active{0};
+        std::stop_source cancel;
+        auto claim=[&]{return scene.Claim(cancel.get_token(),active);};
+        if(claim()!=0 || claim()!=1)return 1;
+        auto work=std::async(std::launch::async,claim);
+        if(work.wait_for(std::chrono::milliseconds(20))!=std::future_status::timeout){cancel.request_stop();return 1;}
+        active=1;
+        scene.Observe(100);
+        if(work.wait_for(std::chrono::milliseconds(20))!=std::future_status::timeout){cancel.request_stop();return 1;}
+        active=0;
+        if(work.get()!=2)return 1;
+        for(size_t i=3;i<7;++i)if(claim()!=i)return 1;
+        scene.Observe(111);scene.Observe(112);
+        for(size_t i=11;i<19;++i)if(claim()!=i)return 1;
+        for(size_t i=7;i<11;++i)if(claim()!=i)return 1;
+        if(scene.GetSnapshot().backfilled!=4)return 1;
+    }
+    {
+        PipelineForecast merged(tokens,2,8,6);
+        std::atomic<uint32_t> active{0};
+        auto claim=[&]{return merged.Claim(stop.get_token(),active);};
+        if(claim()!=0 || claim()!=1)return 1;
+        merged.Observe(100);
+        merged.Observe(111);merged.Observe(112);
+        // Preserve the last route, then use just the ordinary horizon
+        // in merged history. Every deferred index remains claimable once.
+        for(size_t i:{2,3,4,5,11,12,13,14,6,7,8,9,10})if(claim()!=i)return 1;
+        if(merged.GetSnapshot().backfilled!=5 || merged.GetSnapshot().next!=15)return 1;
+    }
     auto wait_claim=[&]{return std::async(std::launch::async,[&]{return f.Claim(stop.get_token(),foreground);});};
     auto first=wait_claim();if(first.wait_for(std::chrono::milliseconds(30))!=std::future_status::timeout){stop.request_stop();return 1;}
     foreground=0;if(first.get()!=0)return 1;

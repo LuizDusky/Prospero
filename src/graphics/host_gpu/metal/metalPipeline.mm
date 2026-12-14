@@ -458,11 +458,17 @@ id<MTLComputePipelineState> MetalPipelineManager::FindComputePipeline(uint64_t k
     if(note)journal.NotePipelineDemand(key);return state;
 }
 
+#ifdef PROSPERO_OFFLINE_ARCHIVE
+// The game binary never links the driver recording calls for render.
+void RecordOffline(MTLRenderPipelineDescriptor* desc);
+void RecordOffline(MTLComputePipelineDescriptor* desc);
+#endif
+
 static bool ShareNativePipelines() {
     const char* enabled=KYTY_ENV("KYTY_METAL_CONTENT_DEDUP");
     const char* only=KYTY_ENV("KYTY_MSL_ONLY");
     return enabled && std::string_view(enabled)=="1" && only && std::string_view(only)=="1" &&
-        KYTY_ENV("KYTY_METAL_NO_BINARY_ARCHIVE") && !KYTY_ENV("KYTY_DEBUG_PS") && !KYTY_ENV("KYTY_DEBUG_QUAD");
+        (KYTY_ENV("KYTY_METAL_NO_BINARY_ARCHIVE") || KYTY_ENV("KYTY_METAL_READONLY_ARCHIVE")) && !KYTY_ENV("KYTY_DEBUG_PS") && !KYTY_ENV("KYTY_DEBUG_QUAD");
 }
 static uint64_t FunctionToken(id<MTLFunction> fn) {return reinterpret_cast<uintptr_t>((__bridge void*)fn);}
 static void NoteSharedPipeline(bool render) {
@@ -662,10 +668,20 @@ id<MTLRenderPipelineState> MetalPipelineManager::GetOrCreateRenderPipeline(
 		NSError* error = nil;
 		const auto compile_begin=std::chrono::steady_clock::now();
         CompileActivity compiling(CompileKind::Pipeline);
-		id<MTLRenderPipelineState> pipeline = mesh_desc != nil
-		    ? [device newRenderPipelineStateWithMeshDescriptor:mesh_desc options:MTLPipelineOptionNone
-		                                         reflection:nil error:&error]
-		    : [device newRenderPipelineStateWithDescriptor:desc error:&error];
+        id<MTLRenderPipelineState> pipeline=nil;
+        if(!mesh_desc && !debug_ps_active && !s_debug_quad &&
+           KYTY_ENV("KYTY_METAL_READONLY_ARCHIVE")) {
+            MetalBinaryCache::Instance().AttachToRenderDescriptor(desc);
+            if(desc.binaryArchives.count) {
+                pipeline=[device newRenderPipelineStateWithDescriptor:desc options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&error];
+                if(pipeline)++g_archive_hits;else ++g_archive_misses;
+                desc.binaryArchives=@[];
+                error=nil;
+            }
+        }
+        if(!pipeline) pipeline = mesh_desc != nil
+            ? [device newRenderPipelineStateWithMeshDescriptor:mesh_desc options:MTLPipelineOptionNone reflection:nil error:&error]
+            : [device newRenderPipelineStateWithDescriptor:desc error:&error];
 		compiling.Finish(pipeline != nil);
         if(KYTY_ENV("KYTY_METAL_PSO_TRACE")) {
             const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-compile_begin).count();
@@ -698,7 +714,11 @@ id<MTLRenderPipelineState> MetalPipelineManager::GetOrCreateRenderPipeline(
 		}
 
 		if (!debug_ps_active && !s_debug_quad) {
-			MetalBinaryCache::Instance().AddRenderPipeline(desc, cache_key);
+#ifdef PROSPERO_OFFLINE_ARCHIVE
+            RecordOffline(desc);
+#else
+            MetalBinaryCache::Instance().AddRenderPipeline(desc, cache_key);
+#endif
 		}
         {std::unique_lock lock(m_render_pipeline_mutex);
             if(share)m_shared_render.try_emplace(shared_key,SharedRender{pipeline,vertex_function,fragment_function});
@@ -745,7 +765,14 @@ id<MTLComputePipelineState> MetalPipelineManager::GetOrCreateComputePipeline(
 		MetalBinaryCache::Instance().AttachToComputeDescriptor(desc);
 		const auto compile_begin=std::chrono::steady_clock::now();
         CompileActivity compiling(CompileKind::Pipeline);
-		id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&error];
+        id<MTLComputePipelineState> pipeline=nil;
+        if(desc.binaryArchives.count && KYTY_ENV("KYTY_METAL_READONLY_ARCHIVE")) {
+            pipeline=[device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&error];
+            if(pipeline)++g_archive_hits;else ++g_archive_misses;
+            desc.binaryArchives=@[];
+            error=nil;
+        }
+        if(!pipeline) pipeline=[device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&error];
 		compiling.Finish(pipeline != nil);
         if(KYTY_ENV("KYTY_METAL_PSO_TRACE")) {
             const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-compile_begin).count();
@@ -761,7 +788,11 @@ id<MTLComputePipelineState> MetalPipelineManager::GetOrCreateComputePipeline(
 			return nil;
 		}
 
-		MetalBinaryCache::Instance().AddComputePipeline(desc, cs_hash);
+#ifdef PROSPERO_OFFLINE_ARCHIVE
+        RecordOffline(desc);
+#else
+        MetalBinaryCache::Instance().AddComputePipeline(desc, cs_hash);
+#endif
         {std::unique_lock lock(m_compute_pipeline_mutex);
             if(share)m_shared_compute.try_emplace(token,SharedCompute{pipeline,compute_function});
             m_compute_pipeline_cache.try_emplace(cs_hash,pipeline);}
