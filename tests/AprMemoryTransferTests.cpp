@@ -3,6 +3,7 @@
 #include "common/logging/log.h"
 #include "common/subsystems.h"
 #include "common/threads.h"
+#include "kernel/extendedPrt.h"
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
 #include "libs/errno.h"
@@ -132,6 +133,70 @@ int main(){
     Check(queue().result==OK && std::memcmp(reinterpret_cast<void*>(va),data.data(),bytes)==0,"auto mapped real file");
     destroy(cb);Check(Mem::KernelMunmap(va,bytes)==OK && Mem::KernelReleaseDirectMemory(phys,donated)==OK,"release automatic backing");
     std::puts("PASS: actual APR MapBegin automatic allocation and real file bytes");
+
+#if KYTY_GUEST_CPU_EMULATED && defined(__APPLE__) && defined(__aarch64__)
+    {
+        // AMD CLZERO must clear exactly the 64-byte guest line even on 128-byte Apple hosts.
+        const auto code = Mem::AllocateRuntimeMemory(0, 0x4000, Common::VirtualMemory::Mode::ExecuteReadWrite,
+                                                     "AMD instruction test");
+        Check(code != 0, "guest instruction space");
+        constexpr uint8_t zero[] = {0x48,0x89,0xf8, 0x0f,0x01,0xfc, 0xc3}; // mov rax,rdi; clzero; ret
+        constexpr uint8_t wake[] = {0x48,0x89,0xf8, 0x31,0xc9, 0x31,0xd2, 0x0f,0x01,0xfa,
+                                    0x0f,0x01,0xfb, 0x48,0x8b,0x07, 0xc3}; // monitorx; mwaitx; load
+        std::memcpy(reinterpret_cast<void*>(code),zero,sizeof(zero));
+        std::memcpy(reinterpret_cast<void*>(code+64),wake,sizeof(wake));
+        alignas(128) std::array<uint8_t,256> lines{};
+        for (unsigned at: {75u,129u}) {
+            lines.fill(0xa5);
+            uint64_t arg=reinterpret_cast<uint64_t>(lines.data()+at);
+            Loader::GuestCpu::CallGuest(code,&arg,1);
+            for (size_t i=0;i<lines.size();++i)
+                Check(lines[i]==(i/64==at/64?0:0xa5),"CLZERO guest width and alignment");
+            arg=reinterpret_cast<uint64_t>(lines.data());
+            Check(Loader::GuestCpu::CallGuest(code+64,&arg,1)==0xa5a5a5a5a5a5a5a5ull,"monitor/wait and reload");
+        }
+        Check(Mem::FreeGuestMemory(code,0x4000),"release instruction fixture");
+        std::puts("PASS: guest CLZERO alignment, both neighboring lines and MONITORX/MWAITX reload");
+    }
+    {
+        auto reserve=bind.template operator()<int>("ZJCgt+aPHAU");
+        auto commit=bind.template operator()<int>("d3lKWPM6odc");
+        auto submit_amm=bind.template operator()<int>("OJf3vCckPAM");
+        auto wait_amm=bind.template operator()<int>("HXymib4T8gc");
+        auto flush=[&] {
+            Result r{1234,5678};
+            uint32_t id=0;
+            Check(submit_amm(b.records.data(),uint32_t(offset(cb)),2,&r,&id)==OK &&
+                  wait_amm(id)==OK && r.result==OK,"AMM submission and completion");
+            destroy(cb);
+        };
+        Check(Mem::AllocateDirectMemory(0,Mem::KernelGetDirectMemorySize(),donated,donated,0,&phys,true)==OK,
+              "donated sparse backing");
+        setup();
+        constexpr uint64_t span=donated+bytes;
+        Check(reserve(cb,va,span)==OK && commit(cb,va+bytes,bytes,12,3)==OK,"record sparse tile");
+        Check(Mem::CommitExtendedPrt(va+bytes,bytes,12,3)==KERNEL_ERROR_EINVAL,"commands deferred");
+        flush();
+        std::memcpy(reinterpret_cast<void*>(va+bytes),data.data(),bytes);
+        Check(Mem::CommitExtendedPrt(va+1,bytes,12,3)==KERNEL_ERROR_EINVAL,"misaligned sparse request");
+        Check(Mem::CommitExtendedPrt(va+span-bytes,2*bytes,12,3)==KERNEL_ERROR_EINVAL,"outside reservation");
+        Check(Mem::CommitExtendedPrt(va,2*bytes,11,3)==KERNEL_ERROR_EINVAL,"incompatible type");
+        Check(Mem::CommitExtendedPrt(va+bytes,bytes,12,1)==KERNEL_ERROR_EINVAL,"incompatible protection");
+        Check(!Mem::TryWriteAprFileData(va,data.data(),bytes),"failed commit preserved sparse hole");
+        Check(Mem::CommitExtendedPrt(va,span,12,3)==KERNEL_ERROR_EAGAIN,"donated memory exhaustion");
+        Check(!Mem::TryWriteAprFileData(va,data.data(),bytes),"roll back first hole on later failure");
+        setup();
+        Check(commit(cb,va+bytes,bytes,12,3)==OK && commit(cb,va,3*bytes,12,3)==OK,"overlapping requests");
+        flush();
+        Check(std::memcmp(reinterpret_cast<void*>(va+bytes),data.data(),bytes)==0,"existing tile preserved");
+        Check(Mem::TryWriteAprFileData(va,data.data(),bytes) &&
+              Mem::TryWriteAprFileData(va+2*bytes,data.data(),bytes) &&
+              !Mem::TryWriteAprFileData(va+3*bytes,data.data(),bytes),"only requested tiles backed");
+        Check(Mem::KernelMunmap(va,span)==OK && Mem::KernelReleaseDirectMemory(phys,donated)==OK,
+              "release sparse reservation and donated backing");
+        std::puts("PASS: deferred AMM sparse mapping, overlap, bounds, residency and release");
+    }
+#endif
 
 #if defined(__APPLE__)
     auto fault=[&](uint64_t address){

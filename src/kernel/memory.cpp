@@ -1,4 +1,5 @@
 #include "kernel/memory.h"
+#include "kernel/extendedPrt.h"
 
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -217,11 +218,13 @@ public:
 		int              memory_type    = 0;
 		VirtualRangeType type           = VirtualRangeType::Reserved;
 		bool             disallow_merge = false;
+		bool             extended_prt = false;
 		char             name[KERNEL_MAXIMUM_NAME_LENGTH];
 	};
 
 	bool Add(uint64_t start, uint64_t size, uint64_t offset, int protection, int memory_type,
-	         VirtualRangeType type, const char* name, bool disallow_merge = false) {
+	         VirtualRangeType type, const char* name, bool disallow_merge = false,
+	         bool extended_prt = false) {
 		Common::LockGuard lock(m_mutex);
 
 		if (start == 0 || size == 0) {
@@ -244,6 +247,7 @@ public:
 		r.memory_type    = memory_type;
 		r.type           = type;
 		r.disallow_merge = disallow_merge;
+		r.extended_prt = extended_prt;
 		CopyVirtualRangeName(r.name, name);
 		const auto index = static_cast<size_t>(position - m_ranges.begin());
 		m_ranges.insert(position, r);
@@ -342,6 +346,11 @@ public:
 		m_ranges.insert(position, replacement);
 		MergeAroundUnlocked(index);
 		return true;
+	}
+
+	void MarkPrtResident(uint64_t start, uint64_t size) {
+		Common::LockGuard lock(m_mutex);
+		EditUnlocked(start, size, [](Range* r) { r->extended_prt = true; });
 	}
 
 	void Rename(uint64_t start, uint64_t size, const char* name) {
@@ -3299,6 +3308,62 @@ int KYTY_SYSV_ABI KernelMapDirectMemory2(void** addr, size_t len, int type, int 
 	return ret;
 }
 
+// AMM virtual reservations use the extended address space, independent
+// of the conventional kernel PRT apertures. Never commit the whole span.
+static bool ValidExtendedPrt(uint64_t address, uint64_t size) {
+	constexpr auto end = kExtendedMemoryBase + kExtendedMemorySize;
+	return address >= kExtendedMemoryBase && address < end && size && size <= end - address &&
+	       ((address | size) & (PRT_PAGE_SIZE - 1)) == 0;
+}
+
+int ReserveExtendedPrt(uint64_t address, uint64_t size) {
+	if (!ValidExtendedPrt(address, size)) {
+		return KERNEL_ERROR_EINVAL;
+	}
+	std::lock_guard lock(g_memory_operation_mutex);
+	if (!g_guest_address_space->ReserveFixed(address, size) ||
+	    !g_virtual_ranges->Add(address, size, 0, 0, 0, VirtualRangeType::Reserved, "AMM PRT", true, true)) {
+		return KERNEL_ERROR_ENOMEM;
+	}
+	return OK;
+}
+
+int CommitExtendedPrt(uint64_t address, uint64_t size, int type, int prot) {
+	if (!ValidExtendedPrt(address, size)) {
+		return KERNEL_ERROR_EINVAL;
+	}
+	std::lock_guard lock(g_memory_operation_mutex);
+	std::vector<VirtualRanges::Range> ranges;
+	if (!g_virtual_ranges->QuerySpan(address, size, &ranges)) {
+		return KERNEL_ERROR_EINVAL;
+	}
+	// Streaming requests may include tiles already resident from an earlier batch.
+	// Validate the entire request before changing any mappings or consuming memory.
+	for (const auto& r: ranges) {
+		if (!r.extended_prt || (r.type != VirtualRangeType::Reserved &&
+		    (r.type != VirtualRangeType::Direct || r.memory_type != type || r.protection != prot))) {
+			return KERNEL_ERROR_EINVAL;
+		}
+	}
+	for (auto it = ranges.begin(); it != ranges.end(); ++it) {
+		if (it->type == VirtualRangeType::Direct) {
+			continue;
+		}
+		const int result = MapAutomaticMemory(it->start, it->size, type, prot);
+		if (result != OK) {
+			for (auto undo = ranges.begin(); undo != it; ++undo) {
+				if (undo->type == VirtualRangeType::Reserved) {
+					EXIT_IF(KernelMunmap(undo->start, undo->size) != OK);
+					EXIT_IF(ReserveExtendedPrt(undo->start, undo->size) != OK);
+				}
+			}
+			return result;
+		}
+		g_virtual_ranges->MarkPrtResident(it->start, it->size);
+	}
+	return OK;
+}
+
 int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot) {
 	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
 	constexpr uint64_t                    page_size = 0x4000;
@@ -3476,7 +3541,7 @@ static bool ReplaceFixedRangeWithReserved(uint64_t start, uint64_t size) {
 			const bool range_restored = g_virtual_ranges->Add(
 			    chunk.range.start, chunk.range.size, chunk.range.offset, chunk.range.protection,
 			    chunk.range.memory_type, chunk.range.type, chunk.range.name,
-			    chunk.range.disallow_merge);
+			    chunk.range.disallow_merge, chunk.range.extended_prt);
 			ok = range_restored && ok;
 		}
 		if (ok) {

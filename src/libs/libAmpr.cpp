@@ -6,6 +6,7 @@
 #include "kernel/eventQueue.h"
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
+#include "kernel/extendedPrt.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
@@ -642,6 +643,8 @@ enum class AmmCommandKind : uint32_t {
 	MapAuto,
 	MapDirect,
 	Unmap,
+	MapAsPrt,
+	AllocatePaForPrt,
 };
 
 struct CommandBufferState {
@@ -1139,6 +1142,13 @@ static int ExecuteAmmMapCommand(const CommandBufferState::AmmMapCommand& command
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
 
+	if (command.kind == AmmCommandKind::MapAsPrt) {
+		return LibKernel::Memory::ReserveExtendedPrt(command.va, command.size);
+	}
+	if (command.kind == AmmCommandKind::AllocatePaForPrt) {
+		return LibKernel::Memory::CommitExtendedPrt(command.va, command.size, command.type,
+		                                            NormalizeAmmProtection(command.prot));
+	}
 	if (command.kind == AmmCommandKind::MapAuto) {
 		return LibKernel::Memory::MapAutomaticMemory(command.va, command.size, command.type,
 		                                             NormalizeAmmProtection(command.prot));
@@ -2225,6 +2235,31 @@ static int KYTY_SYSV_ABI AprCommandBufferMapEnd(void* command_buffer) {
 	return OK;
 }
 
+static int RecordPrtCommand(void* buffer, AmmCommandKind kind, uint64_t va, uint64_t size,
+                            int32_t type, int32_t prot) {
+	if (buffer == nullptr || !ValidateAmmMapArgs(va, size)) {
+		return LibKernel::KERNEL_ERROR_EINVAL;
+	}
+	CommandBufferState::AmmMapCommand command {};
+	command.kind = kind;
+	command.va   = va;
+	command.size = size;
+	command.type = type;
+	command.prot = prot;
+	return AppendCommandRecord(reinterpret_cast<uint64_t>(buffer), command, AMM_MAP_RECORD_SIZE)
+	           ? OK
+	           : LibKernel::KERNEL_ERROR_EBUSY;
+}
+
+static int KYTY_SYSV_ABI AmmCommandBufferMapAsPrt(void* buffer, uint64_t va, uint64_t size) {
+	return RecordPrtCommand(buffer, AmmCommandKind::MapAsPrt, va, size, 0, 0);
+}
+
+static int KYTY_SYSV_ABI AmmCommandBufferAllocatePaForPrt(void* buffer, uint64_t va, uint64_t size,
+                                                         int32_t type, int32_t prot) {
+	return RecordPrtCommand(buffer, AmmCommandKind::AllocatePaForPrt, va, size, type, prot);
+}
+
 static int KYTY_SYSV_ABI AmmCommandBufferMap(void* command_buffer, uint64_t va, uint64_t size,
                                              int32_t type, int32_t prot) {
 	PRINT_NAME();
@@ -2515,6 +2550,8 @@ LIB_DEFINE(InitAmpr_1) {
 	LIB_FUNC("touqMEt6qXQ", Ampr::AmmSetPageTablePoolOccupancyNotificationThreshold);
 	LIB_FUNC("EDq5bqCqYpA", Ampr::AmmCommandBufferConstructor);
 	LIB_FUNC("pvUFDOHilnE", Ampr::AmmCommandBufferDestructor);
+	LIB_FUNC("ZJCgt+aPHAU", Ampr::AmmCommandBufferMapAsPrt);
+	LIB_FUNC("d3lKWPM6odc", Ampr::AmmCommandBufferAllocatePaForPrt);
 	LIB_FUNC("JEVYGhDc97M", Ampr::AmmCommandBufferMap);
 	LIB_FUNC("ojBkmG7+CgE", Ampr::AmmCommandBufferMapWithGpuMaskId);
 	LIB_FUNC("8TBE+9XCZbI", Ampr::AmmCommandBufferMapDirect);
