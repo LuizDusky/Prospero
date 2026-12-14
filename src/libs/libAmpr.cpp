@@ -645,6 +645,7 @@ enum class AmmCommandKind : uint32_t {
 	Unmap,
 	MapAsPrt,
 	AllocatePaForPrt,
+	UnmapToPrt,
 };
 
 // APR and AMM share 128 words. Serialize overlapping pair and subword accesses
@@ -1206,6 +1207,9 @@ static int ExecuteAmmMapCommand(const CommandBufferState::AmmMapCommand& command
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
 
+	if (command.kind == AmmCommandKind::UnmapToPrt) {
+		return LibKernel::Memory::UnmapToExtendedPrt(command.va, command.size);
+	}
 	if (command.kind == AmmCommandKind::MapAsPrt) {
 		return LibKernel::Memory::ReserveExtendedPrt(command.va, command.size);
 	}
@@ -2351,9 +2355,14 @@ static int RecordPrtCommand(void* buffer, AmmCommandKind kind, uint64_t va, uint
 	command.size = size;
 	command.type = type;
 	command.prot = prot;
-	return AppendCommandRecord(reinterpret_cast<uint64_t>(buffer), command, AMM_MAP_RECORD_SIZE)
+	const auto bytes = kind == AmmCommandKind::UnmapToPrt ? AMM_UNMAP_RECORD_SIZE : AMM_MAP_RECORD_SIZE;
+	return AppendCommandRecord(reinterpret_cast<uint64_t>(buffer), command, bytes)
 	           ? OK
 	           : LibKernel::KERNEL_ERROR_EBUSY;
+}
+
+static int KYTY_SYSV_ABI AmmCommandBufferUnmapToPrt(void* buffer, uint64_t va, uint64_t size) {
+	return RecordPrtCommand(buffer, AmmCommandKind::UnmapToPrt, va, size, 0, 0);
 }
 
 static int KYTY_SYSV_ABI AmmCommandBufferMapAsPrt(void* buffer, uint64_t va, uint64_t size) {
@@ -2655,6 +2664,7 @@ LIB_DEFINE(InitAmpr_1) {
 	LIB_FUNC("touqMEt6qXQ", Ampr::AmmSetPageTablePoolOccupancyNotificationThreshold);
 	LIB_FUNC("EDq5bqCqYpA", Ampr::AmmCommandBufferConstructor);
 	LIB_FUNC("pvUFDOHilnE", Ampr::AmmCommandBufferDestructor);
+	LIB_FUNC("3A2X6OCHtnA", Ampr::AmmCommandBufferUnmapToPrt);
 	LIB_FUNC("ZJCgt+aPHAU", Ampr::AmmCommandBufferMapAsPrt);
 	LIB_FUNC("d3lKWPM6odc", Ampr::AmmCommandBufferAllocatePaForPrt);
 	LIB_FUNC("JEVYGhDc97M", Ampr::AmmCommandBufferMap);

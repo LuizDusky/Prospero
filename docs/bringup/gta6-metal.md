@@ -95,3 +95,14 @@ There were 30394 logged reads and zero APR destination faults. The process
 then exited during pixel resource tracking at PC 0x318 in 955bd92d784aa7e2.
 A moving loading indicator alone is insufficient to verify the next scene.
 The outstanding Ampr import 3A2X6OCHtnA matches sceAmprAmmCommandBufferUnmapToPrt.
+
+## Returning tiles to sparse reservations
+
+Implemented the deferred UnmapToPrt command for extended AMM reservations.
+It rejects ranges crossing unrelated memory before changing any tile,
+preserves existing holes, unmaps resident spans and restores the virtual
+reservation under the memory operation lock. The integration check verifies
+that release is deferred, both neighbors survive a middle-tile release, the
+freed tile rejects APR writes and all donated backing can be committed again.
+The six regression tests passed. This fixture covers host memory semantics.
+It does not test concurrent rendering from resources still in flight.

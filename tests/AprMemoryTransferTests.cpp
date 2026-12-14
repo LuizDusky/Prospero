@@ -245,6 +245,23 @@ int main(){
         Check(Mem::TryWriteAprFileData(va,data.data(),bytes) &&
               Mem::TryWriteAprFileData(va+2*bytes,data.data(),bytes) &&
               !Mem::TryWriteAprFileData(va+3*bytes,data.data(),bytes),"only requested tiles backed");
+        auto unmap_tile=bind.template operator()<int>("3A2X6OCHtnA");
+        Check(Mem::UnmapToExtendedPrt(va-bytes,2*bytes)==KERNEL_ERROR_EINVAL,
+              "reject unmap that would cross the reservation");
+        setup();
+        Check(unmap_tile(cb,va+bytes,bytes)==OK &&
+              std::memcmp(reinterpret_cast<void*>(va+bytes),data.data(),bytes)==0,
+              "unmap remains deferred until submission");
+        flush();
+        Check(!Mem::TryWriteAprFileData(va+bytes,data.data(),bytes) &&
+              std::memcmp(reinterpret_cast<void*>(va),data.data(),bytes)==0 &&
+              std::memcmp(reinterpret_cast<void*>(va+2*bytes),data.data(),bytes)==0,
+              "release only the requested tile");
+        setup();
+        Check(unmap_tile(cb,va,span)==OK && commit(cb,va,donated,12,3)==OK,
+              "release across holes and reuse the entire physical donation");
+        flush();
+        Check(Mem::TryWriteAprFileData(va+bytes,data.data(),bytes),"tile can be committed again");
         Check(Mem::KernelMunmap(va,span)==OK && Mem::KernelReleaseDirectMemory(phys,donated)==OK,
               "release sparse reservation and donated backing");
         std::puts("PASS: deferred AMM sparse mapping, overlap, bounds, residency and release");

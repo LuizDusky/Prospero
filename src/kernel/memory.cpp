@@ -3328,6 +3328,37 @@ int ReserveExtendedPrt(uint64_t address, uint64_t size) {
 	return OK;
 }
 
+int UnmapToExtendedPrt(uint64_t address, uint64_t size) {
+	if (!ValidExtendedPrt(address, size)) {
+		return KERNEL_ERROR_EINVAL;
+	}
+	std::lock_guard lock(g_memory_operation_mutex);
+	std::vector<VirtualRanges::Range> ranges;
+	if (!g_virtual_ranges->QuerySpan(address, size, &ranges) ||
+	    !std::all_of(ranges.begin(), ranges.end(), [](const auto& r) {
+		    return r.extended_prt && (r.type == VirtualRangeType::Direct ||
+		                              r.type == VirtualRangeType::Reserved);
+	    })) {
+		return KERNEL_ERROR_EINVAL;
+	}
+	// Keep sparse holes untouched. Return each resident span to the automatic
+	// allocator and restore its reservation before dropping the operation lock.
+	for (const auto& r: ranges) {
+		if (r.type == VirtualRangeType::Reserved) {
+			continue;
+		}
+		const int result = KernelMunmap(r.start, r.size);
+		if (result != OK) {
+			return result;
+		}
+		const int reserved = ReserveExtendedPrt(r.start, r.size);
+		if (reserved != OK) {
+			return reserved;
+		}
+	}
+	return OK;
+}
+
 int CommitExtendedPrt(uint64_t address, uint64_t size, int type, int prot) {
 	if (!ValidExtendedPrt(address, size)) {
 		return KERNEL_ERROR_EINVAL;
