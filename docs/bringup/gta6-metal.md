@@ -67,3 +67,31 @@ dependencies between the independent APR and AMM workers before assigning
 causality. WaitOnCounter and WriteCounter currently append no-ops. Identify
 Ampr import 3A2X6OCHtnA as well. Preserve destination checks and fence
 ordering. Investigate the viewport and source extent separately.
+
+## AMPR counter ordering, 2026-12-14
+
+In r9 the game recorded a 32-bit store of the next sequence value and a
+greater-than wait on the previous value, with masking disabled. Before
+the fix a 2880-byte read at package offset 159533408 failed before the
+destination was mapped. This run failed earlier than r8.
+
+Both workers now use the same counter bank. Writes execute in the queue,
+and an unsatisfied wait leaves its cursor in place while other priorities
+can run. A mutex covers pair and subword updates. The existing scheduler
+rechecks pending waits at its 100 microsecond polling interval. The workers
+execute each read and map synchronously, so no additional overlap is
+modeled for the at-start and flush flags. The older unversioned completion
+export takes a word value. The pair-to-address exports remain unsupported.
+
+Verified the ABI and counter modes against the public AnyPS5
+[exports](https://github.com/boykopovar/AnyPS5/blob/main/core/libs/prx/libSceAmpr/Export.cpp)
+and [APR model](https://github.com/boykopovar/AnyPS5/blob/main/core/libs/prx/libkernel/Apr/src/Apr.cpp).
+The integration fixture submits APR first, verifies another priority can
+run, then maps and signals from AMM. It checks the actual file contents
+and completion, plus counter masks, comparisons and field operations.
+
+In r10 all three failing file offsets completed at their full lengths.
+There were 30394 logged reads and zero APR destination faults. The process
+then exited during pixel resource tracking at PC 0x318 in 955bd92d784aa7e2.
+A moving loading indicator alone is insufficient to verify the next scene.
+The outstanding Ampr import 3A2X6OCHtnA matches sceAmprAmmCommandBufferUnmapToPrt.

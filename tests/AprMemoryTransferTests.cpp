@@ -170,14 +170,67 @@ int main(){
                   wait_amm(id)==OK && r.result==OK,"AMM submission and completion");
             destroy(cb);
         };
+        auto publish=bind.template operator()<int>("jK+yuYCI7MA");
+        auto publish_word=bind.template operator()<int>("3wn42MWTzTs");
+        auto await_counter=bind.template operator()<int>("cQb8Zr8Q0Y0");
+        auto copy_word=bind.template operator()<int>("t4ExS+SwLjs");
+        setup();
+        Check(publish(cb,127,0,0,0,0)==KERNEL_ERROR_EINVAL &&
+              publish(cb,0,1,1,5,0)==KERNEL_ERROR_EINVAL &&
+              await_counter(cb,128,1,0,1,0,0,0)==KERNEL_ERROR_EINVAL &&
+              await_counter(cb,0,8,0,1,0,0,0)==KERNEL_ERROR_EINVAL &&
+              await_counter(cb,0,1,0,7,0,0,0)==KERNEL_ERROR_EINVAL &&
+              offset(cb)==0,"invalid counter fields rejected before recording");
+        uint64_t low=0,high=0;
+        Check(publish(cb,80,0,0x123456780000ffffull,0,0)==OK &&
+              publish(cb,80,2,1,4,0)==OK && publish(cb,80,7,0xab,1,0)==OK &&
+              publish(cb,80,7,0x0b,2,0)==OK && publish(cb,80,6,0xf0,3,0)==OK &&
+              await_counter(cb,80,7,0x20,0,1,0x7f,0)==OK &&
+              await_counter(cb,80,2,0xffff,4,0,0,0)==OK &&
+              await_counter(cb,80,6,0,6,0,0,0)==OK &&
+              copy_word(cb,&low,80,0)==OK && copy_word(cb,&high,81,0)==OK,
+              "record pair, subword, masked, wrapping and signed operations");
+        flush();
+        Check(low==0xa0f00000 && high==0x12345678,"counter pair and field contents");
+        setup();
+        Check(publish_word(cb,80,1234)==OK && copy_word(cb,&low,80,0)==OK,
+              "legacy word store and readback");
+        flush();
+        Check(low==1234,"completion ABI takes a single 32-bit value");
+        std::puts("PASS: AMPR counter fields, masks, comparisons, operations and readback");
         Check(Mem::AllocateDirectMemory(0,Mem::KernelGetDirectMemorySize(),donated,donated,0,&phys,true)==OK,
               "donated sparse backing");
+        // Submit the consumer first. A lower-priority APR marker proves that the
+        // worker visited the blocked queue before AMM could possibly map the tile.
+        Buffer consumer;
+        auto* reader=consumer.header.data();
+        construct(reader);
+        construct_apr(reader,&consumer.header[3],&consumer.header[4]);
+        Result pending{1234,5678},marker{};
+        uint32_t consumer_id=0,marker_id=0;
+        uint64_t before=0,after=0,other=0;
+        Check(set_buffer(reader,consumer.records.data(),sizeof(consumer.records))==OK &&
+              write(reader,&before,1)==OK && await_counter(reader,10,1,0,1,0,0,0)==OK &&
+              read(reader,reinterpret_cast<uint64_t>(&consumer.header[3]),
+                   reinterpret_cast<uint64_t>(&consumer.header[4]),file,reinterpret_cast<void*>(va+bytes),bytes,0)==OK &&
+              write(reader,&after,1)==OK && submit(reader,0,&pending,&consumer_id)==OK,
+              "queue read behind the counter before mapping");
+        setup();
+        Check(write(cb,&other,1)==OK && submit(cb,3,&marker,&marker_id)==OK &&
+              wait(marker_id)==OK && marker.result==OK && other==1 && before==1 &&
+              after==0 && pending.result==1234,"only the waiting queue stops");
+        destroy(cb);
         setup();
         constexpr uint64_t span=donated+bytes;
         Check(reserve(cb,va,span)==OK && commit(cb,va+bytes,bytes,12,3)==OK,"record sparse tile");
         Check(Mem::CommitExtendedPrt(va+bytes,bytes,12,3)==KERNEL_ERROR_EINVAL,"commands deferred");
+        Check(publish(cb,10,1,1,0,0)==OK,"publish after AMM map");
         flush();
-        std::memcpy(reinterpret_cast<void*>(va+bytes),data.data(),bytes);
+        Check(wait(consumer_id)==OK && pending.result==OK && after==1 &&
+              std::memcmp(reinterpret_cast<void*>(va+bytes),data.data(),bytes)==0,
+              "APR sees real data only after AMM has committed the tile");
+        destroy(reader);
+        std::puts("PASS: APR submitted first, AMM publishes after map, real read and completion");
         Check(Mem::CommitExtendedPrt(va+1,bytes,12,3)==KERNEL_ERROR_EINVAL,"misaligned sparse request");
         Check(Mem::CommitExtendedPrt(va+span-bytes,2*bytes,12,3)==KERNEL_ERROR_EINVAL,"outside reservation");
         Check(Mem::CommitExtendedPrt(va,2*bytes,11,3)==KERNEL_ERROR_EINVAL,"incompatible type");

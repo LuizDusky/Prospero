@@ -647,6 +647,54 @@ enum class AmmCommandKind : uint32_t {
 	AllocatePaForPrt,
 };
 
+// APR and AMM share 128 words. Serialize overlapping pair and subword accesses
+// together, including the entire read-modify-write, across both workers.
+static std::array<uint32_t, 128> g_counters {};
+static std::mutex g_counter_mutex;
+
+struct CounterField {
+	uint8_t index;
+	uint8_t access;
+
+	bool Valid() const {
+		return access < 8 && index < g_counters.size() && (access != 0 || index + 1u < g_counters.size());
+	}
+	unsigned Width() const { return access == 0 ? 64 : access == 1 ? 32 : access < 4 ? 16 : 8; }
+	unsigned Shift() const { return (access * Width()) % 32; }
+	uint64_t Mask() const { return UINT64_MAX >> (64 - Width()); }
+
+	uint64_t LoadLocked() const {
+		if (access == 0) {
+			return g_counters[index] | (uint64_t{g_counters[index + 1]} << 32);
+		}
+		return (g_counters[index] >> Shift()) & Mask();
+	}
+
+	uint64_t Load() const {
+		std::lock_guard lock(g_counter_mutex);
+		return LoadLocked();
+	}
+
+	void Write(uint8_t operation, uint64_t value) const {
+		std::lock_guard lock(g_counter_mutex);
+		const uint64_t previous = LoadLocked();
+		switch (operation) {
+			case 0: break;
+			case 1: value |= previous; break;
+			case 2: value = previous & ~value; break;
+			case 3: value ^= previous; break;
+			case 4: value += previous; break;
+		}
+		if (access == 0) {
+			g_counters[index] = static_cast<uint32_t>(value);
+			g_counters[index + 1] = static_cast<uint32_t>(value >> 32);
+		} else {
+			auto& word = g_counters[index];
+			word = (word & ~(uint32_t(Mask()) << Shift())) | (uint32_t(value & Mask()) << Shift());
+		}
+	}
+};
+
 struct CommandBufferState {
 	uint64_t buffer           = 0;
 	uint64_t size             = 0;
@@ -673,6 +721,21 @@ struct CommandBufferState {
 		uint64_t value;
 		uint8_t  compare;
 	};
+	struct WaitCounterCommand {
+		CounterField field;
+		uint8_t      compare;
+		uint64_t     reference;
+		uint64_t     mask;
+	};
+	struct WriteCounterCommand {
+		CounterField field;
+		uint8_t      operation;
+		uint64_t     value;
+	};
+	struct CopyCounterCommand {
+		CounterField field;
+		uint64_t     address;
+	};
 	struct AmmMapCommand {
 		AmmCommandKind kind        = AmmCommandKind::MapAuto;
 		uint64_t       va          = 0;
@@ -683,7 +746,8 @@ struct CommandBufferState {
 		uint8_t        gpu_mask_id = 0;
 	};
 	using CommandData = std::variant<ReadFileCommand, KernelEventCommand, WriteAddressCommand,
-	                                 AmmMapCommand, WaitAddressCommand>;
+	                                 AmmMapCommand, WaitAddressCommand, WaitCounterCommand,
+	                                 WriteCounterCommand, CopyCounterCommand>;
 	struct Command {
 		uint64_t record_offset;
 		CommandData data;
@@ -1225,6 +1289,11 @@ static int ExecuteCommand(const CommandBufferState::Command& entry) {
 		const auto& command = *payload;
 		std::atomic_ref(*reinterpret_cast<uint64_t*>(command.address))
 		    .store(command.value, std::memory_order_release);
+	} else if (const auto* write = std::get_if<CommandBufferState::WriteCounterCommand>(&entry.data)) {
+		write->field.Write(write->operation, write->value);
+	} else if (const auto* copy = std::get_if<CommandBufferState::CopyCounterCommand>(&entry.data)) {
+		std::atomic_ref(*reinterpret_cast<uint64_t*>(copy->address))
+		    .store(copy->field.Load(), std::memory_order_release);
 	} else if (const auto* payload = std::get_if<CommandBufferState::AmmMapCommand>(&entry.data)) {
 		const auto& command = *payload;
 		int         result  = OK;
@@ -1258,18 +1327,31 @@ struct Submission {
 	uint32_t                                 id     = 0;
 };
 
-static bool IsWaitSatisfied(const CommandBufferState::WaitAddressCommand& wait) {
-	const uint64_t value =
-	    std::atomic_ref(*reinterpret_cast<uint64_t*>(wait.address)).load(std::memory_order_acquire);
-	switch (wait.compare) {
-		case 0: return value == wait.value;
-		case 1: return value > wait.value;
-		case 2: return value < wait.value;
-		case 3: return value != wait.value;
-		case 4: return static_cast<int64_t>(value - wait.value) >= 0;
-		case 5: return static_cast<int64_t>(value) > static_cast<int64_t>(wait.value);
-		default: return static_cast<int64_t>(value) < static_cast<int64_t>(wait.value);
+static bool CompareWait(uint64_t value, uint64_t reference, uint8_t compare) {
+	switch (compare) {
+		case 0: return value == reference;
+		case 1: return value > reference;
+		case 2: return value < reference;
+		case 3: return value != reference;
+		case 4: return static_cast<int64_t>(value - reference) >= 0;
+		case 5: return static_cast<int64_t>(value) > static_cast<int64_t>(reference);
+		default: return static_cast<int64_t>(value) < static_cast<int64_t>(reference);
 	}
+}
+
+static bool IsReady(const CommandBufferState::CommandData& data) {
+	if (const auto* wait = std::get_if<CommandBufferState::WaitAddressCommand>(&data)) {
+		const auto value = std::atomic_ref(*reinterpret_cast<uint64_t*>(wait->address))
+		                       .load(std::memory_order_acquire);
+		return CompareWait(value, wait->value, wait->compare);
+	}
+	if (const auto* wait = std::get_if<CommandBufferState::WaitCounterCommand>(&data)) {
+		// Align the field sign bit for signed and wrapping comparisons.
+		const auto shift = 64 - wait->field.Width();
+		return CompareWait((wait->field.Load() & wait->mask) << shift,
+		                   (wait->reference & wait->mask) << shift, wait->compare);
+	}
+	return true;
 }
 
 class CommandEngine {
@@ -1301,12 +1383,9 @@ private:
 				}
 				pending          = true;
 				auto& submission = queue.front();
-				if (submission.cursor < submission.commands.size()) {
-					const auto* wait = std::get_if<CommandBufferState::WaitAddressCommand>(
-					    &submission.commands[submission.cursor].data);
-					if (wait != nullptr && !IsWaitSatisfied(*wait)) {
-						continue;
-					}
+				if (submission.cursor < submission.commands.size() &&
+				    !IsReady(submission.commands[submission.cursor].data)) {
+					continue;
 				}
 				ready = &queue;
 				break;
@@ -1963,11 +2042,18 @@ static int KYTY_SYSV_ABI CommandBufferWaitOnAddress(void*              command_b
 	           : LibKernel::KERNEL_ERROR_EBUSY;
 }
 
-static int KYTY_SYSV_ABI CommandBufferWaitOnCounter(void* command_buffer, uint8_t, uint8_t,
-                                                    uint64_t, uint8_t, uint8_t, uint64_t, uint8_t) {
+static int KYTY_SYSV_ABI CommandBufferWaitOnCounter(void* buffer, uint8_t index, uint8_t access,
+                                                    uint64_t reference, uint8_t compare,
+                                                    uint8_t masked, uint64_t mask, uint8_t flush) {
 	PRINT_NAME();
-
-	return AppendNoOpCommand(command_buffer, 0x20);
+	const CounterField field {index, access};
+	if (!buffer || !field.Valid() || compare > 6 || masked > 1 || flush > 1) {
+		return LibKernel::KERNEL_ERROR_EINVAL;
+	}
+	const CommandBufferState::WaitCounterCommand wait {field, compare, reference, masked ? mask : UINT64_MAX};
+	return AppendCommandRecord(reinterpret_cast<uint64_t>(buffer), wait, 0x20)
+	           ? OK
+	           : LibKernel::KERNEL_ERROR_EBUSY;
 }
 
 static int AppendWriteAddressCommand(void* command_buffer, volatile uint64_t* address,
@@ -1999,18 +2085,33 @@ static int KYTY_SYSV_ABI CommandBufferWriteAddressOnCompletion(void*            
 	return AppendWriteAddressCommand(command_buffer, address, value);
 }
 
-static int KYTY_SYSV_ABI CommandBufferWriteCounter(void* command_buffer, uint8_t, uint8_t, uint64_t,
-                                                   uint8_t, uint32_t) {
+static int KYTY_SYSV_ABI CommandBufferWriteCounter(void* buffer, uint8_t index, uint8_t access,
+                                                   uint64_t value, uint8_t operation, uint32_t at_start) {
 	PRINT_NAME();
-
-	return AppendNoOpCommand(command_buffer, 0x20);
+	const CounterField field {index, access};
+	if (!buffer || !field.Valid() || operation > 4) {
+		return LibKernel::KERNEL_ERROR_EINVAL;
+	}
+	const auto addr = reinterpret_cast<uint64_t>(buffer);
+	if (!at_start) {
+		uint32_t flags = 0;
+		if (!AprShared::ReadGuest(addr + COMMAND_BUFFER_TYPE_OFFSET, &flags)) {
+			return LibKernel::KERNEL_ERROR_EFAULT;
+		}
+		if (flags & APR_TYPE_MAP_ACTIVE) {
+			return LibKernel::KERNEL_ERROR_EPERM;
+		}
+	}
+	// Commands execute synchronously within each queue. All preceding I/O
+	// has completed when the worker reaches this record.
+	const CommandBufferState::WriteCounterCommand write {field, operation, value};
+	return AppendCommandRecord(addr, write, 0x20) ? OK : LibKernel::KERNEL_ERROR_EBUSY;
 }
 
-static int KYTY_SYSV_ABI CommandBufferWriteCounterOnCompletion(void* command_buffer, uint8_t,
-                                                               uint8_t, uint64_t, uint8_t) {
-	PRINT_NAME();
-
-	return AppendNoOpCommand(command_buffer, 0x20);
+// The unversioned completion export predates field and operation arguments.
+static int KYTY_SYSV_ABI CommandBufferWriteCounterOnCompletion(void* buffer, uint8_t index,
+                                                               uint32_t value) {
+	return CommandBufferWriteCounter(buffer, index, 1, value, 0, 0);
 }
 
 static int KYTY_SYSV_ABI CommandBufferWriteAddressFromTimeCounter(void*              command_buffer,
@@ -2028,19 +2129,23 @@ static int KYTY_SYSV_ABI CommandBufferWriteAddressFromTimeCounterOnCompletion(
 	return AppendWriteAddressCommand(command_buffer, address, uint64_t {0});
 }
 
-static int KYTY_SYSV_ABI CommandBufferWriteAddressFromCounter(void*              command_buffer,
-                                                              volatile uint64_t* address, uint8_t,
-                                                              uint32_t) {
+static int KYTY_SYSV_ABI CommandBufferWriteAddressFromCounter(void* buffer, volatile uint64_t* address,
+                                                              uint8_t index, uint32_t) {
 	PRINT_NAME();
-
-	return AppendWriteAddressCommand(command_buffer, address, uint64_t {0});
+	const auto dst = reinterpret_cast<uint64_t>(address);
+	const CounterField field {index, 1};
+	if (!buffer || !field.Valid() || !dst || (dst & 7)) {
+		return LibKernel::KERNEL_ERROR_EINVAL;
+	}
+	return AppendCommandRecord(reinterpret_cast<uint64_t>(buffer),
+	                           CommandBufferState::CopyCounterCommand {field, dst}, 0x20)
+	           ? OK
+	           : LibKernel::KERNEL_ERROR_EBUSY;
 }
 
 static int KYTY_SYSV_ABI CommandBufferWriteAddressFromCounterOnCompletion(
-    void* command_buffer, volatile uint64_t* address, uint8_t) {
-	PRINT_NAME();
-
-	return AppendWriteAddressCommand(command_buffer, address, uint64_t {0});
+    void* buffer, volatile uint64_t* address, uint8_t index) {
+	return CommandBufferWriteAddressFromCounter(buffer, address, index, 0);
 }
 
 static int KYTY_SYSV_ABI CommandBufferWriteAddressFromCounterPair(void*              command_buffer,
