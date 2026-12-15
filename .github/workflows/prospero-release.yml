@@ -1,0 +1,77 @@
+name: Prospero Apple Silicon release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Numeric version for the test package (X.Y.Z)"
+        required: true
+        default: "0.1.1"
+  push:
+    tags:
+      - "v*.*.*"
+permissions:
+  contents: read
+concurrency:
+  group: prospero-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Select toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          xcodebuild -version
+          brew install cmake ninja spirv-cross glslang
+      - name: Resolve package version
+        env:
+          DISPATCH_VERSION: ${{ inputs.version }}
+        run: |
+          version="$DISPATCH_VERSION"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then version="${GITHUB_REF_NAME#v}"; fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "PROSPERO_VERSION=$version" >> "$GITHUB_ENV"
+      - name: Checkout pinned FEXCore
+        run: |
+          git clone https://github.com/alamshafil/fexcore-darwin.git "$RUNNER_TEMP/fexcore"
+          git -C "$RUNNER_TEMP/fexcore" checkout --detach 89d8391616ad1127e0a4c60257cda191797e23cc
+          echo "KYTY_FEX_DIR=$RUNNER_TEMP/fexcore" >> "$GITHUB_ENV"
+      - name: Build ARM64 emulator
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: 2
+        run: bash tools/build_prospero_macos.sh "$RUNNER_TEMP/prospero-build"
+      - name: Build and run focused regressions
+        run: |
+          cmake --build "$RUNNER_TEMP/prospero-build/kytx" --parallel 2 --target shader_cfg_tests guest_queue_wake_tests pm4_root_snapshot_tests pm4_prepare_pool_tests resource_materialization_tests resource_tracking_tests
+          ctest --test-dir "$RUNNER_TEMP/prospero-build/kytx" --output-on-failure -R '^(shader_cfg|guest_queue_wake|pm4_root_snapshot|pm4_prepare_pool|resource_materialization|resource_tracking)$'
+      - name: Package and verify
+        run: bash tools/package_prospero_dmg.sh "$RUNNER_TEMP/prospero-build/kytx/kyty_emulator" "$RUNNER_TEMP/distribution" "$PROSPERO_VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Prospero-arm64
+          path: |
+            ${{ runner.temp }}/distribution/*.dmg
+            ${{ runner.temp }}/distribution/*.sha256
+          if-no-files-found: error
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Prospero-arm64
+          path: distribution
+      - name: Create experimental release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test -n "$(find distribution -name '*.dmg' -print -quit)"
+          gh release create "$GITHUB_REF_NAME" distribution/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "Prospero $GITHUB_REF_NAME" --notes "Experimental Apple Silicon build. Ad-hoc signed; not notarized. Compatibility varies by title. Built from the tagged source; no games or firmware included."

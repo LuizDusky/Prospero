@@ -3,6 +3,8 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:-"$(dirname "$root")/build/kytx"}
 bundle="$out/Prospero.app"
+version=${PROSPERO_VERSION:-0.1.0}
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid version" >&2; exit 1; }
 mkdir -p "$bundle/Contents/MacOS"
 cat > "$bundle/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -27,6 +29,8 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
 PLIST
 xcrun swiftc -parse-as-library -O -target arm64-apple-macos15.0 \
     "$root/src/prospero/Prospero.swift" -o "$bundle/Contents/MacOS/Prospero"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$bundle/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $version" "$bundle/Contents/Info.plist"
 plutil -lint "$bundle/Contents/Info.plist"
 codesign --force --sign - "$bundle"
 codesign --verify --strict "$bundle"
